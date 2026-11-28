@@ -145,9 +145,10 @@ class EigenstrainMap:
     body with stiffness weights w (n, n, n) (the volume fraction, in [0, 1]) and Lame constants over Young's modulus
     lam, mu (scalars or (n, n, n)), free of traction where it meets empty voxels. Use apply for the map and adjoint
     for its transpose. Each call solves the elastic problem once by conjugate gradients, from the last solution of the
-    same kind (warm start)."""
+    same kind (warm start), to the relative tolerance tol."""
 
-    def __init__(self, w, nu, dtype=torch.float64):
+    def __init__(self, w, nu, dtype=torch.float64, tol=CG_TOL):
+        self.tol = tol
         self.w = w.to(dtype).clamp(0, 1)
         self.lam = nu / ((1 + nu) * (1 - 2 * nu)); self.mu = 1 / (2 * (1 + nu))
         n = w.shape[0]; self.n = n; self.dtype = dtype; self.device = w.device
@@ -205,7 +206,7 @@ class EigenstrainMap:
         rz = float((r * z).sum()); f2 = float((f * f).sum())
         it = 0
         for it in range(CG_ITERS):
-            if not rz > 0 or float((r * r).sum()) <= CG_TOL ** 2 * f2:
+            if not rz > 0 or float((r * r).sum()) <= self.tol ** 2 * f2:
                 break
             q = self._K(d); a = rz / float((d * q).sum())
             u = u + a * d; r_new = r - a * q; z_new = self._precondition(r_new)
