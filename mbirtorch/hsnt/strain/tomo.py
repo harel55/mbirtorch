@@ -2528,13 +2528,14 @@ class TomoFit:
         return c
 
     @torch.no_grad()
-    def eigenstrain_step(self, spacing):
+    def eigenstrain_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
         """One Gauss-Newton step of the strain parametrized by an eigenstrain on a grid `spacing` voxels apart
         (eigenstrain.CoarseBasis): the strain is the elastic response of the sample to that eigenstrain
         (eigenstrain.EigenstrainMap, finite elements on the voxels, the stiffness weighted by the volume fraction over
         its median, zero below EIGEN_MIN_FILL), so it is in equilibrium and free of traction on the free surfaces by construction. The volume
         fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
-        the coefficients (EIGEN_RIDGE_SD) are minimized; the strain priors are not used. The first step starts from the
+        the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
+        are not used. The first step starts from the
         least-squares fit of the current strain. One material only. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease."""
         from .eigenstrain import EigenstrainMap, CoarseBasis
@@ -2589,7 +2590,7 @@ class TomoFit:
 
         Jc = state['Jc']
         x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); r = -g_c; dd = r.clone(); rr = float((r * r).sum()); rr0 = rr
-        for _ in range(EIGEN_CG_ITERS):
+        for _ in range(cg_iters):
             if not rr > 0 or rr <= 1e-12 * rr0:
                 break
             q, Jd = H(dd); a = rr / float((dd * q).sum())
