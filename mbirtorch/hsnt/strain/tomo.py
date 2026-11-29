@@ -90,6 +90,7 @@ EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried befor
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
+STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus)
 EIGEN_INIT_CG_ITERS = 40        # eigenstrain_step: conjugate-gradient iterations of the least-squares start from the strain
 CURVATURE_MODES = 24            # strain_curvature_modes: the smallest eigenpairs returned
 CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reorthogonalization)
@@ -2526,6 +2527,159 @@ class TomoFit:
             q = At(A(d)); al = rr / float((d * q).sum()); c = c + al * d; r = r - al * q
             rn = float((r * r).sum()); d = r + rn / rr * d; rr = rn
         return c
+
+    @staticmethod
+    def _coefficient_fit(A, At, T, shape, P=None, Pt=None):
+        """The coefficients c (shape) that minimize |A c - T|^2 (+ |P c|^2 when P is given), by EIGEN_INIT_CG_ITERS
+        conjugate-gradient iterations on the normal equations from zero."""
+        N = (lambda d: At(A(d))) if P is None else (lambda d: At(A(d)) + Pt(P(d)))
+        c = torch.zeros(shape, device=T.device, dtype=torch.float64)
+        r = At(T); d = r.clone(); rr = float((r * r).sum())
+        for _ in range(EIGEN_INIT_CG_ITERS):
+            if not rr > 0:
+                break
+            q = N(d); al = rr / float((d * q).sum()); c = c + al * d; r = r - al * q
+            rn = float((r * r).sum()); d = r + rn / rr * d; rr = rn
+        return c
+
+    @torch.no_grad()
+    def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None):
+        """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
+        (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
+        is given, the penalty rho |P c|^2. cg_iters conjugate-gradient iterations, then a line search. With col_J and
+        col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
+        approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
+        curvature product. Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
+        objective's decrease."""
+        fit, R = self.fit, self.R
+        V = self.V
+        ridge = float(self.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2) if hasattr(self, 'voxel_scale') else 0.5 / EIGEN_RIDGE_SD ** 2
+        if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
+            state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
+        if P is not None and state.get('Pc') is None:
+            state['Pc'] = P(state['c'])
+        self.refresh_spread()
+        fit.refresh_open_beam()
+        self._sync_if_needed()
+        cache = fit._state(fit.g)
+        nc = 3 * R if self.anisotropic else 2 * R
+        G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
+        F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
+        devs = []
+        for sl in fit.chunks():
+            G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
+        fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
+        G, F = G.float(), F.float()
+        gT = G[:, 2 * R:] if self.anisotropic else None
+        bU = self._back(G[:, :R], G[:, R:2 * R], gT)[1]
+        c = state['c']
+        g_c = Jt(V[..., None] * bU) + 2 * ridge * c
+        if P is not None:
+            g_c = g_c + 2 * rho * Pt(state['Pc'])
+
+        def H(d):                                                 # the curvature times d, the strain J d, and P d
+            Jd = J(d)
+            z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
+            y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
+            hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
+            Hd = Jt(V[..., None] * hU) + 2 * ridge * d
+            Pd = None
+            if P is not None:
+                Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
+            return Hd, Jd, Pd
+
+        Jc, Pc = state['Jc'], state.get('Pc')
+        Minv = None
+        if col_J is not None:                                     # the diagonal preconditioner
+            gen = torch.Generator(device=c.device).manual_seed(0)
+            v = torch.randn(c.shape, generator=gen, device=c.device, dtype=c.dtype)
+            Hv, _, Pv = H(v)
+            data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv))
+            delta = max(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), 0.0)
+            diag = delta * col_J + 2 * ridge + (0 if col_P is None else 2 * rho * col_P)
+            Minv = 1.0 / diag
+        x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); Px = None if P is None else torch.zeros_like(Pc)
+        r = -g_c; z = r if Minv is None else Minv * r; dd = z.clone()
+        rz = float((r * z).sum()); rr0 = float((r * r).sum()); rr = rr0
+        for _ in range(cg_iters):
+            if not rz > 0 or rr <= 1e-12 * rr0:
+                break
+            q, Jd, Pd = H(dd); a = rz / float((dd * q).sum())
+            x = x + a * dd; Jx = Jx + a * Jd
+            if P is not None:
+                Px = Px + a * Pd
+            r = r - a * q; z = r if Minv is None else Minv * r
+            rz_new = float((r * z).sum()); dd = z + (rz_new / rz) * dd; rz = rz_new; rr = float((r * r).sum())
+        dec = float(-(g_c * x).sum())
+        pen = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px) ** 2).sum()))
+        obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
+        tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
+        l1, lh = tried[1.0], tried[0.5]
+        cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
+        if cc_ > 0:
+            a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
+            if all(abs(a_star - k) > 1e-3 for k in tried):
+                tried[a_star] = obj(a_star)
+        alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
+        self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)))
+        if l_best < l0:
+            state['c'] = c + alpha * x; state['Jc'] = Jc + alpha * Jx
+            if P is not None:
+                state['Pc'] = Pc + alpha * Px
+            self.E = state['Jc'].contiguous()
+            self.sync()
+            return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best
+        return 0.0, 0.0
+
+    def _surface_traction(self, E):
+        """The traction on the sample's free surface at strain E (n, n, n, R, 6), (n, n, n, R, 3), with plane-fit
+        normals (traction_model 'planefit', whatever the fit's own traction model). Linear in E."""
+        held = getattr(self, 'traction_model', 'axis')
+        self.traction_model = 'planefit'
+        try:
+            return self._traction_normal(E)
+        finally:
+            self.traction_model = held
+
+    @torch.no_grad()
+    def stressfn_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
+        """One Gauss-Newton step of the strain parametrized by a stress function on cubic B-splines `spacing` voxels
+        apart over the whole grid (stressfn.StressFunctionMap): the stress is in equilibrium inside the sample by
+        construction, and a penalty (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
+        surface free of traction. The sample's shape and holes need no special treatment. Use it like
+        eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
+        coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface."""
+        from .stressfn import StressFunctionMap
+        if self.R != 1 or self.elastic is None:
+            raise ValueError('stressfn_step needs one material with elastic constants')
+        own = self.material_voxels()
+        key = (hash(own.cpu().numpy().tobytes()), int(spacing))
+        state = getattr(self, '_stressfn', None)
+        if state is None or state['key'] != key:
+            self._eq_inside = own
+            self._refresh_plane_fit_normal(own.any(-1))
+            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]))
+            J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
+            P = lambda c: self._surface_traction(smap.apply(c)[..., None, :])
+            Pt = lambda g: smap._vjp(P, g)
+            if state is not None and state['c'].shape == smap.shape():
+                c = state['c']
+            else:                                                 # the least-squares fit of the current strain
+                c = self._coefficient_fit(smap.apply, smap.adjoint, self.E[..., 0, :].double() * own,
+                                          smap.shape(), P, Pt)
+            state = self._stressfn = dict(key=key, map=smap, c=c, Jc=None, Pc=None, P=P, Pt=Pt,
+                                          col_J=smap.column_norms(smap.apply), col_P=smap.column_norms(P))
+        smap = state['map']
+        J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
+        Jt = lambda g: smap.adjoint(g[..., 0, :].double())
+        scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
+        rho = scale * 0.5 / STRESSFN_TRACTION_SD ** 2
+        out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
+                                     col_J=state['col_J'], col_P=state['col_P'])
+        n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
+        self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
+        return out
 
     @torch.no_grad()
     def eigenstrain_step(self, spacing, cg_iters=EIGEN_CG_ITERS):

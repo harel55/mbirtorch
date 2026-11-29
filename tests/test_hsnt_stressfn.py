@@ -1,0 +1,47 @@
+"""Tests of mbirtorch.hsnt.strain.stressfn: strain from a stress function on the whole voxel grid."""
+
+
+def _body(n=24):
+    import torch
+    b = torch.zeros(n, n, n, dtype=torch.bool)
+    b[4:20, 4:20, 4:20] = True
+    b[10:14, 10:14, :] = False                       # a through hole: the map needs no special treatment for it
+    return b
+
+
+def test_stress_has_zero_divergence():
+    """The stress inc Phi has zero divergence, up to the error of the finite differences used to check it."""
+    import torch
+    from mbirtorch.hsnt.strain.stressfn import StressFunctionMap, AXIS_OF, SYM
+
+    n = 24
+    M = StressFunctionMap(_body(n), 6, 0.3)
+    c = torch.randn(M.shape(), generator=torch.Generator().manual_seed(0), dtype=torch.float64)
+    sig = M.stress(c)
+    div = torch.zeros(n - 2, n - 2, n - 2, 3, dtype=torch.float64)
+    grad = 0.0
+    for i in range(3):
+        for j in range(3):
+            ax = AXIS_OF[j]
+            d = (sig[..., SYM[i][j]].narrow(ax, 2, n - 2) - sig[..., SYM[i][j]].narrow(ax, 0, n - 2)) / 2
+            sl = [slice(1, n - 1)] * 3; sl[ax] = slice(None)
+            div[..., i] += d[tuple(sl)]
+            grad += float(d.abs().mean())
+    assert float(div.abs().mean()) < 0.02 * grad
+
+
+def test_adjoint_and_column_norms():
+    """adjoint is the transpose of apply, and column_norms gives each coefficient's squared column norm."""
+    import torch
+    from mbirtorch.hsnt.strain.stressfn import StressFunctionMap
+
+    M = StressFunctionMap(_body(12), 3, 0.3)
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(M.shape(), generator=g, dtype=torch.float64)
+    y = torch.randn(12, 12, 12, 6, generator=g, dtype=torch.float64)
+    a, b = float((M.apply(x) * y).sum()), float((x * M.adjoint(y)).sum())
+    assert abs(a - b) < 1e-10 * abs(a)
+    cols = M.column_norms(M.apply)
+    for idx in ((0, 0, 0, 0), (3, 2, 4, 3), (5, 5, 5, 5)):
+        e = torch.zeros(M.shape(), dtype=torch.float64); e[idx] = 1
+        assert abs(float((M.apply(e) ** 2).sum()) - float(cols[idx])) < 1e-10 * (1 + float(cols[idx]))
