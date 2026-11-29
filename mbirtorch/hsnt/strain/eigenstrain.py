@@ -28,6 +28,7 @@ GAUSS = 0.5 / math.sqrt(3.0)   # the 2-point Gauss rule's offsets from the eleme
 MG_COARSEST = 4            # multigrid: the grid is halved while it has an even side of more than this many voxels
 MG_SMOOTH = 2              # multigrid: damped-Jacobi sweeps before and after each coarse-grid correction
 MG_OMEGA = 0.6             # multigrid: the Jacobi damping
+PROBE_COLORS = 3           # CoarseBasis.column_norms: coefficients this many grid points apart are probed together
 MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on the coarsest grid
 STENCIL_OFFSETS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]  # a coarse node's neighbours
 MG_DTYPE = torch.float32   # multigrid: the preconditioner's precision (the outer conjugate gradients stay in float64)
@@ -318,6 +319,33 @@ class CoarseBasis:
         x = c.permute(3, 0, 1, 2)[None]
         up = torch.nn.functional.interpolate(x, size=(span + 1,) * 3, mode='trilinear', align_corners=True)
         return up[0, :, :self.n, :self.n, :self.n].permute(1, 2, 3, 0)
+
+    def column_norms(self, fn):
+        """The squared norm of fn(e) for each coefficient's unit vector e, (m, m, m, 6), for a linear map fn from
+        coefficients to a field (n, n, n, ...). Coefficients PROBE_COLORS grid points apart are probed together, and
+        each voxel's share goes to the nearest probed coefficient. A map that reaches past a coefficient's own support
+        (such as an elastic solve) gets approximate norms, which serve a preconditioner."""
+        K = PROBE_COLORS
+        out = torch.zeros(self.shape(), device=self.device, dtype=self.dtype)
+        t = torch.arange(self.n, device=self.device, dtype=self.dtype) / self.s       # voxel positions, in grid points
+        own = []                                          # for each colour a: the probed coefficient nearest each voxel
+        for a in range(K):
+            j = a + K * torch.round((t - a) / K).long()
+            own.append(torch.where((j >= 0) & (j < self.m), j, torch.full_like(j, -1)))
+        for a in range(K):
+            for b in range(K):
+                for c in range(K):
+                    ja, jb, jc = own[a], own[b], own[c]
+                    valid = (ja[:, None, None] >= 0) & (jb[None, :, None] >= 0) & (jc[None, None, :] >= 0)
+                    flat = (ja[:, None, None] * self.m + jb[None, :, None]) * self.m + jc[None, None, :]
+                    for q in range(6):
+                        e = torch.zeros(self.shape(), device=self.device, dtype=self.dtype)
+                        e[a::K, b::K, c::K, q] = 1
+                        f2 = (fn(e) ** 2).reshape(self.n, self.n, self.n, -1).sum(-1).to(self.dtype)
+                        col = torch.zeros(self.m ** 3, device=self.device, dtype=self.dtype)
+                        col.index_add_(0, flat[valid], f2[valid])
+                        out[..., q] += col.reshape(self.m, self.m, self.m)
+        return out
 
     def adjoint(self, g):
         if self.s == 1:

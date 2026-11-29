@@ -91,3 +91,19 @@ def test_galerkin_coarse_level_matches_restricted_stiffness():
     f = M._force(es)
     u = M.solve(f, 'check')
     assert float((M._K(u) - f).norm()) <= 1e-6 * float(f.norm()) * 1.0001
+
+
+def test_coarse_basis_column_norms_match_brute_force():
+    """For a map local to each coefficient's support, the probed column norms equal the norms of each column."""
+    import itertools
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import CoarseBasis
+    basis = CoarseBasis(9, 2)
+    w = torch.linspace(0.5, 2.0, 9 ** 3, dtype=torch.float64).reshape(9, 9, 9, 1)
+    fn = lambda c: w * basis.apply(c)
+    got = basis.column_norms(fn)
+    want = torch.zeros(basis.shape(), dtype=torch.float64)
+    for idx in itertools.product(*(range(k) for k in basis.shape())):
+        e = torch.zeros(basis.shape(), dtype=torch.float64); e[idx] = 1
+        want[idx] = (fn(e) ** 2).sum()
+    assert torch.allclose(got, want, rtol=1e-10, atol=1e-12)

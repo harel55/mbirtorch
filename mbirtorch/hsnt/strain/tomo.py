@@ -2696,7 +2696,8 @@ class TomoFit:
         fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
         the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
         are not used. The first step starts from the
-        least-squares fit of the current strain. The map is built once, from the volume fractions of the first step,
+        least-squares fit of the current strain. With the attribute eigen_precond True, the conjugate gradients are
+        preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
         unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease."""
         from .eigenstrain import EigenstrainMap, CoarseBasis
@@ -2727,58 +2728,14 @@ class TomoFit:
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
         Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
-        ridge = float(self.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2) if hasattr(self, 'voxel_scale') else 0.5 / EIGEN_RIDGE_SD ** 2
-        self.refresh_spread()
-        fit.refresh_open_beam()
-        self._sync_if_needed()
-        cache = fit._state(fit.g)
-        nc = 3 * R if self.anisotropic else 2 * R
-        G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
-        F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
-        devs = []
-        for sl in fit.chunks():
-            G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
-        fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
-        G, F = G.float(), F.float()
-        gT = G[:, 2 * R:] if self.anisotropic else None
-        bU = self._back(G[:, :R], G[:, R:2 * R], gT)[1]
-        c = state['c']
-        g_c = Jt(V[..., None] * bU) + 2 * ridge * c
-
-        def H(d):                                                 # the curvature times d, and the strain J d
-            Jd = J(d)
-            z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
-            y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
-            hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
-            return Jt(V[..., None] * hU) + 2 * ridge * d, Jd
-
-        Jc = state['Jc']
-        x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); r = -g_c; dd = r.clone(); rr = float((r * r).sum()); rr0 = rr
-        for _ in range(cg_iters):
-            if not rr > 0 or rr <= 1e-12 * rr0:
-                break
-            q, Jd = H(dd); a = rr / float((dd * q).sum())
-            x = x + a * dd; Jx = Jx + a * Jd
-            r = r - a * q; rn = float((r * r).sum()); dd = r + (rn / rr) * dd; rr = rn
-        dec = float(-(g_c * x).sum())
-        obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum())
-        l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
-        tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
-        l1, lh = tried[1.0], tried[0.5]
-        cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
-        if cc_ > 0:
-            a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
-            if all(abs(a_star - k) > 1e-3 for k in tried):
-                tried[a_star] = obj(a_star)
-        alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
-        self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)),
-                               elastic_iters=dict(emap.last_iters))
-        if l_best < l0:
-            state['c'] = c + alpha * x; state['Jc'] = Jc + alpha * Jx
-            self.E = state['Jc'].contiguous()
-            self.sync()
-            return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best
-        return 0.0, 0.0
+        col_J = None
+        if getattr(self, 'eigen_precond', False):                 # the curvature's approximate diagonal, once per map
+            if state.get('col_J') is None:
+                state['col_J'] = basis.column_norms(lambda c: emap.apply(basis.apply(c)))
+            col_J = state['col_J']
+        out = self._coefficient_step(state, J, Jt, cg_iters, col_J=col_J)
+        self.last_eigen['elastic_iters'] = dict(emap.last_iters)
+        return out
 
     @torch.no_grad()
     def strain_curvature_modes(self, k=CURVATURE_MODES, steps=CURVATURE_LANCZOS_STEPS, equilibrium=True):
