@@ -28,6 +28,7 @@ MG_COARSEST = 4            # multigrid: the grid is halved while it has an even 
 MG_SMOOTH = 2              # multigrid: damped-Jacobi sweeps before and after each coarse-grid correction
 MG_OMEGA = 0.6             # multigrid: the Jacobi damping
 MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on the coarsest grid
+MG_DTYPE = torch.float32   # multigrid: the preconditioner's precision (the outer conjugate gradients stay in float64)
 AXIS_OF = (1, 0, 2)        # the volume axis along x, y, z
 
 
@@ -71,11 +72,37 @@ def element_strains(u):
     (n+1, n+1, n+1, 3) in (x, y, z) components. One einsum over the 8 corner slices (no cuDNN, whose float64 3-D kernels
     failed to load on the cluster, q1400/q1401)."""
     n = u.shape[0] - 1
-    cs = torch.stack([u[a:a + n, b:b + n, c:c + n] for (a, b, c) in _CORNERS])      # (8 corners, n, n, n, 3)
-    gr = torch.einsum('gak,kxyzc->gxyzac', _grad_coefs(u.device, u.dtype), cs)        # (8, n, n, n, axis, component)
-    dx, dy, dz = gr[..., AXIS_OF[0], :], gr[..., AXIS_OF[1], :], gr[..., AXIS_OF[2], :]
+    cs = torch.stack([u[a:a + n, b:b + n, c:c + n] for (a, b, c) in _CORNERS]).reshape(8, -1)   # (8 corners, n^3 * 3)
+    gr = (_grad_coefs(u.device, u.dtype).reshape(24, 8) @ cs).reshape(8, 3, n, n, n, 3)       # (8, axis, n, n, n, component)
+    dx, dy, dz = gr[:, AXIS_OF[0]], gr[:, AXIS_OF[1]], gr[:, AXIS_OF[2]]
     return torch.stack([dx[..., 0], dy[..., 1], dz[..., 2], 0.5 * (dy[..., 0] + dx[..., 1]),
                         0.5 * (dz[..., 1] + dy[..., 2]), 0.5 * (dz[..., 0] + dx[..., 2])], -1)
+
+
+def element_strains_T(sig):
+    """The transpose of element_strains: nodal values (n+1, n+1, n+1, 3) from per-Gauss-point strain-space values
+    sig (8, n, n, n, 6), such as the stress-like derivative of an energy."""
+    n = sig.shape[1]
+    h = 0.5 * sig
+    rows = [None] * 3                                         # the derivative along each spatial axis, by component
+    rows[AXIS_OF[0]] = torch.stack([sig[..., 0], h[..., 3], h[..., 5]], -1)
+    rows[AXIS_OF[1]] = torch.stack([h[..., 3], sig[..., 1], h[..., 4]], -1)
+    rows[AXIS_OF[2]] = torch.stack([h[..., 5], h[..., 4], sig[..., 2]], -1)
+    dG = torch.stack(rows, 1).reshape(24, -1)                 # (8 Gauss points x 3 volume axes, n^3 * 3)
+    cs = (_grad_coefs(sig.device, sig.dtype).reshape(24, 8).T @ dG).reshape(8, n, n, n, 3)
+    out = torch.zeros(n + 1, n + 1, n + 1, 3, device=sig.device, dtype=sig.dtype)
+    for j, (a, b, c) in enumerate(_CORNERS):
+        out[a:a + n, b:b + n, c:c + n] += cs[j]
+    return out
+
+
+def _stress(e, w, lam, mu):
+    """The derivative of the strain energy (1/2) sum w (e : C : e) / 8 over the Gauss points with respect to e
+    (8, n, n, n, 6), tensor shears: w/8 (mu e_ii + lam tr / 2) on the normal components and w/8 (2 mu e_ij) on the
+    shears. The energy is the one of _Level.energy and EigenstrainMap._energy."""
+    tr = e[..., 0] + e[..., 1] + e[..., 2]
+    wk = (w / 8)[None, ..., None]
+    return wk * torch.cat([mu * e[..., :3] + 0.5 * lam * tr[..., None], 2 * mu * e[..., 3:]], -1)
 
 
 class _Level:
@@ -98,11 +125,7 @@ class _Level:
         return 0.5 * (self.w[None] * dens).sum() / 8
 
     def K(self, u):
-        zero = torch.zeros(self.n, self.n, self.n, 6, device=u.device, dtype=u.dtype)
-        with torch.enable_grad():
-            x = u.detach().requires_grad_(True)
-            g = torch.autograd.grad(self.energy(x, zero), x)[0]
-        return g + self.ridge * u
+        return element_strains_T(_stress(element_strains(u), self.w, self.lam, self.mu)) + self.ridge * u
 
 
 def _prolong(uc):
@@ -156,7 +179,8 @@ class EigenstrainMap:
         for (a, b, c), _ in _corners(ones).items():
             ones[a:a + n, b:b + n, c:c + n] += self.w
         self.diag = ((self.lam + 2 * self.mu) * ones / 8 + STIFFNESS_RIDGE * float(self.lam + 2 * self.mu))[..., None]
-        self.levels = [_Level(self.w, self.lam, self.mu)]                   # the multigrid hierarchy
+        self.fine = _Level(self.w, self.lam, self.mu)                        # the operator, in dtype
+        self.levels = [_Level(self.w.to(MG_DTYPE), self.lam, self.mu)]       # the multigrid hierarchy, in MG_DTYPE
         while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
             wf = self.levels[-1].w; m = wf.shape[0] // 2
             self.levels.append(_Level(wf.reshape(m, 2, m, 2, m, 2).mean((1, 3, 5)), self.lam, self.mu))
@@ -172,17 +196,16 @@ class EigenstrainMap:
 
     def _K(self, u):
         """The stiffness matrix times u (plus the ridge)."""
-        zero = torch.zeros(self.n, self.n, self.n, 6, device=u.device, dtype=u.dtype)
-        with torch.enable_grad():
-            x = u.detach().requires_grad_(True)
-            g = torch.autograd.grad(self._energy(x, zero), x)[0]
-        return g + STIFFNESS_RIDGE * float(self.lam + 2 * self.mu) * u
+        return self.fine.K(u)
 
     def _force(self, es):
-        """The nodal forces of eigenstrain es: minus the energy's gradient at u = 0 (linear in es)."""
-        with torch.enable_grad():
-            x = torch.zeros(self.n + 1, self.n + 1, self.n + 1, 3, device=es.device, dtype=self.dtype, requires_grad=True)
-            return -torch.autograd.grad(self._energy(x, es.to(self.dtype)), x, create_graph=True)[0]
+        """The nodal forces of eigenstrain es (n, n, n, 6): minus the energy's gradient at u = 0 (linear in es)."""
+        es = es.to(self.dtype)
+        return element_strains_T(_stress(es[None].expand(8, *es.shape), self.w, self.lam, self.mu))
+
+    def _force_T(self, v):
+        """The transpose of _force at nodal v (n+1, n+1, n+1, 3)."""
+        return _stress(element_strains(v.to(self.dtype)), self.w, self.lam, self.mu).sum(0)
 
     def _linear_T(self, fn, v, shape):
         """The transpose of the linear function fn applied to v, by a vector-Jacobian product."""
@@ -196,7 +219,9 @@ class EigenstrainMap:
 
     def _precondition(self, r):
         """A multigrid V-cycle when the grid can be coarsened, Jacobi otherwise."""
-        return _vcycle(self.levels, 0, r) if len(self.levels) > 1 else r / self.diag
+        if len(self.levels) == 1:
+            return r / self.diag
+        return _vcycle(self.levels, 0, r.to(MG_DTYPE)).to(r.dtype)
 
     def solve(self, f, key):
         """u with K u = f, by flexible preconditioned conjugate gradients (multigrid) from the last solution under key."""
@@ -225,9 +250,9 @@ class EigenstrainMap:
     def adjoint(self, g):
         """The transpose of apply at g (n, n, n, 6)."""
         g = (g.to(self.dtype) * (self.w > 0)[..., None])
-        a = self._linear_T(self._mean_strain, g, (self.n + 1, self.n + 1, self.n + 1, 3))   # A^T g (nodal)
+        a = element_strains_T(g[None].expand(8, *g.shape) / 8)                              # A^T g (nodal)
         v = self.solve(a, 'adjoint')                                                         # K^-1 A^T g (K symmetric)
-        return self._linear_T(self._force, v, (self.n, self.n, self.n, 6)) - g
+        return self._force_T(v) - g
 
 
 class CoarseBasis:

@@ -55,3 +55,20 @@ def test_inclusion_stress_balances():
     mean = s[w > 0].mean(0)
     assert tr_in < -1e-4
     assert float(mean.abs().max()) < 0.02 * abs(tr_in)
+
+
+def test_stiffness_product_matches_energy_gradient():
+    """The explicit stiffness product and eigenstrain forces equal the energy's gradient by automatic differentiation."""
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import EigenstrainMap
+
+    w = _box()
+    w[4:6, 4:6, 4:6] = 0.6
+    M = EigenstrainMap(w, 0.3)
+    g = torch.Generator().manual_seed(2)
+    u = torch.randn(13, 13, 13, 3, generator=g, dtype=torch.float64)
+    es = torch.randn(12, 12, 12, 6, generator=g, dtype=torch.float64)
+    x = u.clone().requires_grad_(True)
+    grad = torch.autograd.grad(M._energy(x, es), x)[0]
+    explicit = M._K(u) - M.fine.ridge * u - M._force(es)
+    assert float((explicit - grad).abs().max()) < 1e-10 * float(grad.abs().max())

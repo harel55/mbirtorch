@@ -2556,9 +2556,11 @@ class TomoFit:
                 c = state['c']
             else:                                                 # the least-squares fit of the current strain
                 c = self._eigen_fit(emap, basis, self.E[..., 0, :].double() * (w > 0)[..., None])
-            state = self._eigen = dict(key=key, basis=basis, map=emap, c=c)
+            state = self._eigen = dict(key=key, basis=basis, map=emap, c=c, Jc=None)
         basis, emap = state['basis'], state['map']
         J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
+        if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
+            state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
         Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
         ridge = float(self.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2) if hasattr(self, 'voxel_scale') else 0.5 / EIGEN_RIDGE_SD ** 2
         self.refresh_spread()
@@ -2578,35 +2580,37 @@ class TomoFit:
         c = state['c']
         g_c = Jt(V[..., None] * bU) + 2 * ridge * c
 
-        def H(d):
-            x = J(d)
-            z = self._fwd(torch.zeros_like(V), V[..., None] * x, trace=self.anisotropic)
+        def H(d):                                                 # the curvature times d, and the strain J d
+            Jd = J(d)
+            z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
             y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
             hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
-            return Jt(V[..., None] * hU) + 2 * ridge * d
+            return Jt(V[..., None] * hU) + 2 * ridge * d, Jd
 
-        x = torch.zeros_like(c); r = -g_c; dd = r.clone(); rr = float((r * r).sum()); rr0 = rr
+        Jc = state['Jc']
+        x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); r = -g_c; dd = r.clone(); rr = float((r * r).sum()); rr0 = rr
         for _ in range(EIGEN_CG_ITERS):
             if not rr > 0 or rr <= 1e-12 * rr0:
                 break
-            q = H(dd); a = rr / float((dd * q).sum())
-            x = x + a * dd; r = r - a * q; rn = float((r * r).sum()); dd = r + (rn / rr) * dd; rr = rn
+            q, Jd = H(dd); a = rr / float((dd * q).sum())
+            x = x + a * dd; Jx = Jx + a * Jd
+            r = r - a * q; rn = float((r * r).sum()); dd = r + (rn / rr) * dd; rr = rn
         dec = float(-(g_c * x).sum())
-        obj = lambda cc: float(self.data_loss(V, J(cc))) + ridge * float((cc * cc).sum())
-        l0 = obj(c)                                               # at the current coefficients (the first step leaves the warm-up's strain)
-        tried = {al: obj(c + al * x) for al in EIGEN_LINE_ALPHAS}
+        obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum())
+        l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
+        tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
         l1, lh = tried[1.0], tried[0.5]
         cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
         if cc_ > 0:
             a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
             if all(abs(a_star - k) > 1e-3 for k in tried):
-                tried[a_star] = obj(c + a_star * x)
+                tried[a_star] = obj(a_star)
         alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
         self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)),
                                elastic_iters=dict(emap.last_iters))
         if l_best < l0:
-            state['c'] = c + alpha * x
-            self.E = J(state['c']).contiguous()
+            state['c'] = c + alpha * x; state['Jc'] = Jc + alpha * Jx
+            self.E = state['Jc'].contiguous()
             self.sync()
             return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best
         return 0.0, 0.0
