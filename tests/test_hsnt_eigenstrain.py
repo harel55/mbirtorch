@@ -72,3 +72,22 @@ def test_stiffness_product_matches_energy_gradient():
     grad = torch.autograd.grad(M._energy(x, es), x)[0]
     explicit = M._K(u) - M.fine.ridge * u - M._force(es)
     assert float((explicit - grad).abs().max()) < 1e-10 * float(grad.abs().max())
+
+
+def test_galerkin_coarse_level_matches_restricted_stiffness():
+    """The multigrid's coarse level equals the restricted fine stiffness R K P, and a solve meets its tolerance."""
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import EigenstrainMap, _restrict, _prolong
+
+    w = _box()
+    w[4:6, 4:6, 4:6] = 0.0
+    M = EigenstrainMap(w, 0.3, tol=1e-6)
+    fine, coarse = M.levels[0], M.levels[1]
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(coarse.n + 1, coarse.n + 1, coarse.n + 1, 3, generator=g).to(fine.w.dtype)
+    ref = _restrict(fine.K(_prolong(x)))
+    assert float((coarse.K(x) - ref).norm()) < 1e-5 * float(ref.norm())
+    es = torch.randn(12, 12, 12, 6, generator=g, dtype=torch.float64) * (w > 0)[..., None]
+    f = M._force(es)
+    u = M.solve(f, 'check')
+    assert float((M._K(u) - f).norm()) <= 1e-6 * float(f.norm()) * 1.0001

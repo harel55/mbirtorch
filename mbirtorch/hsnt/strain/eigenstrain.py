@@ -16,6 +16,7 @@ Arrays are on the tomography's volume axes (y, x, z), and strains are in COMPONE
 tensor shears.
 """
 import math
+import warnings
 
 import torch
 
@@ -28,6 +29,7 @@ MG_COARSEST = 4            # multigrid: the grid is halved while it has an even 
 MG_SMOOTH = 2              # multigrid: damped-Jacobi sweeps before and after each coarse-grid correction
 MG_OMEGA = 0.6             # multigrid: the Jacobi damping
 MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on the coarsest grid
+STENCIL_OFFSETS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]  # a coarse node's neighbours
 MG_DTYPE = torch.float32   # multigrid: the preconditioner's precision (the outer conjugate gradients stay in float64)
 AXIS_OF = (1, 0, 2)        # the volume axis along x, y, z
 
@@ -143,6 +145,39 @@ def _restrict(uf):
         return torch.autograd.grad(_prolong(x0), x0, grad_outputs=uf)[0]
 
 
+class _StencilLevel:
+    """A coarse grid of the multigrid hierarchy: the Galerkin operator R K P of the next finer grid's stiffness K, with P
+    the trilinear prolongation and R its transpose. It is stored as a 3 x 3 block for each node and each of its 27
+    neighbours, and found by applying R K P to probe vectors. Use it in place of a coarse grid with averaged weights,
+    which does not match the fine problem near holes and surfaces and makes the multigrid converge slowly."""
+
+    def __init__(self, K_fine, m, dtype, device):
+        self.n = m
+        N = m + 1
+        S = torch.zeros(N ** 3, 27, 3, 3, dtype=dtype, device=device)
+        idx = torch.arange(N, device=device)
+        rows = torch.arange(N ** 3, device=device)
+        for colour in STENCIL_OFFSETS:                        # the probe nodes are 3 apart, so each node meets one
+            o = [(colour[ax] % 3 - idx) % 3 for ax in range(3)]                  # its probe node's offset: 0, +1, -1
+            o = [torch.where(oa == 2, -1, oa) + 1 for oa in o]
+            j = (o[0][:, None, None] * 9 + o[1][None, :, None] * 3 + o[2][None, None, :]).reshape(-1)
+            for k in range(3):
+                e = torch.zeros(N, N, N, 3, dtype=dtype, device=device)
+                e[colour[0] % 3::3, colour[1] % 3::3, colour[2] % 3::3, k] = 1
+                S[rows, j, :, k] = _restrict(K_fine(_prolong(e))).reshape(-1, 3)
+        self.S = S.reshape(N, N, N, 27, 3, 3)
+        self.diag = torch.diagonal(self.S[..., 13, :, :], dim1=-2, dim2=-1).clone()
+
+    def K(self, u):
+        N = self.n + 1
+        up = torch.nn.functional.pad(u.permute(3, 0, 1, 2), (1, 1, 1, 1, 1, 1)).permute(1, 2, 3, 0)
+        out = torch.zeros_like(u)
+        for j, (a, b, c) in enumerate(STENCIL_OFFSETS):
+            out += torch.einsum('...ij,...j->...i', self.S[..., j, :, :],
+                                up[1 + a:1 + a + N, 1 + b:1 + b + N, 1 + c:1 + c + N])
+        return out
+
+
 def _vcycle(levels, i, r):
     """One multigrid V-cycle for K_i x = r from x = 0: damped Jacobi, the coarse-grid correction, damped Jacobi."""
     L = levels[i]
@@ -182,8 +217,7 @@ class EigenstrainMap:
         self.fine = _Level(self.w, self.lam, self.mu)                        # the operator, in dtype
         self.levels = [_Level(self.w.to(MG_DTYPE), self.lam, self.mu)]       # the multigrid hierarchy, in MG_DTYPE
         while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
-            wf = self.levels[-1].w; m = wf.shape[0] // 2
-            self.levels.append(_Level(wf.reshape(m, 2, m, 2, m, 2).mean((1, 3, 5)), self.lam, self.mu))
+            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, MG_DTYPE, self.device))
         self._warm = {}
         self.last_iters = {}
 
@@ -231,8 +265,18 @@ class EigenstrainMap:
         rz = float((r * z).sum()); f2 = float((f * f).sum())
         it = 0
         for it in range(CG_ITERS):
-            if not rz > 0 or float((r * r).sum()) <= self.tol ** 2 * f2:
+            if float((r * r).sum()) <= self.tol ** 2 * f2:
                 break
+            if not rz > 0:
+                if len(self.levels) == 1:
+                    break
+                warnings.warn('EigenstrainMap: the multigrid preconditioner broke down (it is not positive definite '
+                              'for this body), so the elastic solves of this map continue with Jacobi preconditioning. '
+                              'The strains are the same to the solver tolerance, but these solves take several times '
+                              'longer. Lower MG_OMEGA in mbirtorch.hsnt.strain.eigenstrain if this warning repeats.')
+                self.levels = self.levels[:1]
+                z = self._precondition(r); d = z.clone(); rz = float((r * z).sum())
+                continue
             q = self._K(d); a = rz / float((d * q).sum())
             u = u + a * d; r_new = r - a * q; z_new = self._precondition(r_new)
             beta = float((r_new * (z_new - z)).sum()) / rz                  # Polak-Ribiere: robust to a varying preconditioner
