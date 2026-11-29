@@ -1,4 +1,5 @@
 """Tests of mbirtorch.hsnt.strain.stressfn: strain from a stress function on the whole voxel grid."""
+import pytest
 
 
 def _body(n=24):
@@ -9,13 +10,14 @@ def _body(n=24):
     return b
 
 
-def test_stress_has_zero_divergence():
+@pytest.mark.parametrize('diagonal', [False, True])
+def test_stress_has_zero_divergence(diagonal):
     """The stress inc Phi has zero divergence, up to the error of the finite differences used to check it."""
     import torch
     from mbirtorch.hsnt.strain.stressfn import StressFunctionMap, AXIS_OF, SYM
 
     n = 24
-    M = StressFunctionMap(_body(n), 6, 0.3)
+    M = StressFunctionMap(_body(n), 6, 0.3, diagonal=diagonal)
     c = torch.randn(M.shape(), generator=torch.Generator().manual_seed(0), dtype=torch.float64)
     sig = M.stress(c)
     div = torch.zeros(n - 2, n - 2, n - 2, 3, dtype=torch.float64)
@@ -30,12 +32,13 @@ def test_stress_has_zero_divergence():
     assert float(div.abs().mean()) < 0.02 * grad
 
 
-def test_adjoint_and_column_norms():
+@pytest.mark.parametrize('diagonal', [False, True])
+def test_adjoint_and_column_norms(diagonal):
     """adjoint is the transpose of apply, and column_norms gives each coefficient's squared column norm."""
     import torch
     from mbirtorch.hsnt.strain.stressfn import StressFunctionMap
 
-    M = StressFunctionMap(_body(12), 3, 0.3)
+    M = StressFunctionMap(_body(12), 3, 0.3, diagonal=diagonal)
     g = torch.Generator().manual_seed(1)
     x = torch.randn(M.shape(), generator=g, dtype=torch.float64)
     y = torch.randn(12, 12, 12, 6, generator=g, dtype=torch.float64)
@@ -43,5 +46,6 @@ def test_adjoint_and_column_norms():
     assert abs(a - b) < 1e-10 * abs(a)
     cols = M.column_norms(M.apply)
     for idx in ((0, 0, 0, 0), (3, 2, 4, 3), (5, 5, 5, 5)):
+        idx = idx[:3] + (idx[3] % M.shape()[-1],)
         e = torch.zeros(M.shape(), dtype=torch.float64); e[idx] = 1
         assert abs(float((M.apply(e) ** 2).sum()) - float(cols[idx])) < 1e-10 * (1 + float(cols[idx]))

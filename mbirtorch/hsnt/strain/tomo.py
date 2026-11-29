@@ -91,6 +91,8 @@ EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
 STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus)
+STRESSFN_MULTIPLIER = False    # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
+STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only the diagonal of Phi) instead of all six entries
 EIGEN_INIT_CG_ITERS = 40        # eigenstrain_step: conjugate-gradient iterations of the least-squares start from the strain
 CURVATURE_MODES = 24            # strain_curvature_modes: the smallest eigenpairs returned
 CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reorthogonalization)
@@ -2543,10 +2545,10 @@ class TomoFit:
         return c
 
     @torch.no_grad()
-    def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None):
+    def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
         (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
-        is given, the penalty rho |P c|^2. cg_iters conjugate-gradient iterations, then a line search. With col_J and
+        is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
         col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
         approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
         curvature product. Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
@@ -2575,7 +2577,7 @@ class TomoFit:
         c = state['c']
         g_c = Jt(V[..., None] * bU) + 2 * ridge * c
         if P is not None:
-            g_c = g_c + 2 * rho * Pt(state['Pc'])
+            g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
 
         def H(d):                                                 # the curvature times d, the strain J d, and P d
             Jd = J(d)
@@ -2611,7 +2613,8 @@ class TomoFit:
             r = r - a * q; z = r if Minv is None else Minv * r
             rz_new = float((r * z).sum()); dd = z + (rz_new / rz) * dd; rz = rz_new; rr = float((r * r).sum())
         dec = float(-(g_c * x).sum())
-        pen = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px) ** 2).sum()))
+        s0 = 0.0 if shift is None else shift
+        pen = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
         obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
         l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
         tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
@@ -2659,7 +2662,7 @@ class TomoFit:
         if state is None or state['key'] != key:
             self._eq_inside = own
             self._refresh_plane_fit_normal(own.any(-1))
-            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]))
+            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]), diagonal=STRESSFN_DIAGONAL)
             J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
             P = lambda c: self._surface_traction(smap.apply(c)[..., None, :])
             Pt = lambda g: smap._vjp(P, g)
@@ -2675,8 +2678,11 @@ class TomoFit:
         Jt = lambda g: smap.adjoint(g[..., 0, :].double())
         scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
         rho = scale * 0.5 / STRESSFN_TRACTION_SD ** 2
+        shift = state.get('shift') if STRESSFN_MULTIPLIER else None
         out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
-                                     col_J=state['col_J'], col_P=state['col_P'])
+                                     col_J=state['col_J'], col_P=state['col_P'], shift=shift)
+        if STRESSFN_MULTIPLIER:                                   # the multiplier update: the shift collects the traction
+            state['shift'] = state['Pc'] if shift is None else shift + state['Pc']
         n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
         return out

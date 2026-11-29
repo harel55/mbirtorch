@@ -49,10 +49,11 @@ class StressFunctionMap:
     """The linear map from stress-function coefficients (m, m, m, 6) to the elastic strain per voxel (n, n, n, 6) in
     the sample's voxels (zero elsewhere), with apply and adjoint. body (n, n, n) is True in the sample's voxels, and nu
     is Poisson's ratio. Derivatives are taken in units of the spacing, which keeps the coefficients near the
-    size of the strains."""
+    size of the strains. With diagonal=True, Phi has only its diagonal entries (Maxwell's stress functions, (m, m, m, 3)
+    coefficients). This removes the fields Phi that give no stress, which makes the fit better conditioned."""
 
-    def __init__(self, body, spacing, nu, dtype=torch.float64):
-        self.n = body.shape[0]; self.s = int(spacing); self.nu = float(nu)
+    def __init__(self, body, spacing, nu, dtype=torch.float64, diagonal=False):
+        self.n = body.shape[0]; self.s = int(spacing); self.nu = float(nu); self.diagonal = bool(diagonal)
         self.m = int(math.ceil(self.n / self.s)) + 3
         self.device, self.dtype = body.device, dtype
         self.body = body.to(dtype)[..., None]
@@ -62,7 +63,7 @@ class StressFunctionMap:
         self.eps = _levi_civita(body.device, dtype)
 
     def shape(self):
-        return (self.m, self.m, self.m, 6)
+        return (self.m, self.m, self.m, 3 if self.diagonal else 6)
 
     def _hessian(self, c):
         """d_k d_l of each component of Phi at the voxel centres: (3, 3, n, n, n, 6) on physical axes k, l."""
@@ -80,6 +81,8 @@ class StressFunctionMap:
 
     def stress(self, c):
         """The stress inc Phi at every voxel, (n, n, n, 6)."""
+        if self.diagonal:
+            c = torch.cat([c, torch.zeros_like(c)], -1)
         H = self._hessian(c)
         Hf = H[..., list(SYM[0]) + list(SYM[1]) + list(SYM[2])].reshape(3, 3, self.n, self.n, self.n, 3, 3)
         full = torch.einsum('ikl,jmn,kmxyzln->xyzij', self.eps, self.eps, Hf)
@@ -117,7 +120,7 @@ class StressFunctionMap:
                     ja, jb, jc = own[a], own[b], own[c]
                     valid = (ja[:, None, None] >= 0) & (jb[None, :, None] >= 0) & (jc[None, None, :] >= 0)
                     flat = (ja[:, None, None] * self.m + jb[None, :, None]) * self.m + jc[None, None, :]
-                    for q in range(6):
+                    for q in range(self.shape()[-1]):
                         e = torch.zeros(self.shape(), device=self.device, dtype=self.dtype)
                         e[a::SUPPORT, b::SUPPORT, c::SUPPORT, q] = 1
                         f2 = (fn(e) ** 2).reshape(self.n, self.n, self.n, -1).sum(-1)
