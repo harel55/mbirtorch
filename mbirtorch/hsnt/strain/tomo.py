@@ -2696,7 +2696,8 @@ class TomoFit:
         fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
         the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
         are not used. The first step starts from the
-        least-squares fit of the current strain. One material only. Returns the
+        least-squares fit of the current strain. The map is built once, from the volume fractions of the first step,
+        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease."""
         from .eigenstrain import EigenstrainMap, CoarseBasis
         if self.R != 1 or self.elastic is None:
@@ -2709,8 +2710,11 @@ class TomoFit:
         fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
         w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
         key = (hash(own.cpu().numpy().tobytes()), int(spacing))
+        if getattr(self, 'eigen_refresh', False):                 # the map also follows the stiffness weights
+            key = key + (hash(w.cpu().numpy().tobytes()),)
         state = getattr(self, '_eigen', None)
-        if state is None or state['key'] != key:                  # a new map when the mask or the spacing changes
+        if state is None or state['key'] != key:                  # a new map when the mask, the spacing or (with
+            #                                                       eigen_refresh) the weights change
             basis = CoarseBasis(v.shape[0], spacing, device=v.device)
             emap = EigenstrainMap(w.double(), float(self.elastic[0][1]), tol=EIGEN_SOLVE_TOL)
             if state is not None and state['c'].shape == basis.shape():
