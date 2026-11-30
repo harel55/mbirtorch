@@ -2699,11 +2699,14 @@ class TomoFit:
         J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
         Jt = lambda g: smap.adjoint(g[..., 0, :].double())
         scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
-        rho = scale * 0.5 / STRESSFN_TRACTION_SD ** 2
-        shift = state.get('shift') if STRESSFN_MULTIPLIER else None
+        sd = getattr(self, 'stressfn_traction_sd', None) or STRESSFN_TRACTION_SD    # attributes override the constants
+        multiplier = getattr(self, 'stressfn_multiplier', None)
+        multiplier = STRESSFN_MULTIPLIER if multiplier is None else bool(multiplier)
+        rho = scale * 0.5 / sd ** 2
+        shift = state.get('shift') if multiplier else None
         out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
                                      col_J=state['col_J'], col_P=state['col_P'], shift=shift)
-        if STRESSFN_MULTIPLIER:                                   # the multiplier update: the shift collects the traction
+        if multiplier:                                            # the multiplier update: the shift collects the traction
             state['shift'] = state['Pc'] if shift is None else shift + state['Pc']
         n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
