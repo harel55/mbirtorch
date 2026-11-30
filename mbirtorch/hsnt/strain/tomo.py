@@ -2566,13 +2566,15 @@ class TomoFit:
         return c
 
     @torch.no_grad()
-    def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None):
+    def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None,
+                          Q=None, Qt=None, rho_q=0.0):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
         (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
         is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
         col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
         approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
-        curvature product. Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
+        curvature product. With Q (a linear map on the coefficients, Qt its transpose), the penalty rho_q |Q c|^2 is added
+        as well (a smoothness prior; its curvature is left out of the preconditioner). Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
         objective's decrease."""
         fit, R = self.fit, self.R
         V = self.V
@@ -2600,6 +2602,9 @@ class TomoFit:
         g_c = Jt(V[..., None] * bU) + 2 * ridge * c
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
+        Qc = Q(c) if Q is not None else None
+        if Q is not None:
+            g_c = g_c + 2 * rho_q * Qt(Qc)
 
         def H(d):                                                 # the curvature times d, the strain J d, and P d
             Jd = J(d)
@@ -2610,6 +2615,8 @@ class TomoFit:
             Pd = None
             if P is not None:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
+            if Q is not None:
+                Hd = Hd + 2 * rho_q * Qt(Q(d))
             return Hd, Jd, Pd
 
         Jc, Pc = state['Jc'], state.get('Pc')
@@ -2618,7 +2625,7 @@ class TomoFit:
             gen = torch.Generator(device=c.device).manual_seed(0)
             v = torch.randn(c.shape, generator=gen, device=c.device, dtype=c.dtype)
             Hv, _, Pv = H(v)
-            data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv))
+            data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv)) - (0 if Q is None else 2 * rho_q * Qt(Q(v)))
             delta = max(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), 0.0)
             diag = delta * col_J + 2 * ridge + (0 if col_P is None else 2 * rho * col_P)
             Minv = 1.0 / diag
@@ -2636,7 +2643,9 @@ class TomoFit:
             rz_new = float((r * z).sum()); dd = z + (rz_new / rz) * dd; rz = rz_new; rr = float((r * r).sum())
         dec = float(-(g_c * x).sum())
         s0 = 0.0 if shift is None else shift
-        pen = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
+        pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
+        Qx = Q(x) if Q is not None else None
+        pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
         l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
         tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
@@ -2707,8 +2716,14 @@ class TomoFit:
         multiplier = STRESSFN_MULTIPLIER if multiplier is None else bool(multiplier)
         rho = scale * 0.5 / sd ** 2
         shift = state.get('shift') if multiplier else None
+        Q = Qt = None; rho_q = 0.0
+        ssd = getattr(self, 'stressfn_smooth_sd', None)
+        if ssd:                                                   # a fixed smoothness prior on the coefficients
+            shape = smap.shape()
+            Q, Qt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+            rho_q = scale * 0.5 / ssd ** 2
         out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
-                                     col_J=state['col_J'], col_P=state['col_P'], shift=shift)
+                                     col_J=state['col_J'], col_P=state['col_P'], shift=shift, Q=Q, Qt=Qt, rho_q=rho_q)
         if multiplier:                                            # the multiplier update: the shift collects the traction
             state['shift'] = state['Pc'] if shift is None else shift + state['Pc']
         n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
