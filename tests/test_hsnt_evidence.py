@@ -18,6 +18,7 @@ SLQ_PROBES_TEST = 64            # probes of the log-determinant tests
 SLQ_SE_TOL = 4.0                # a log-determinant with as many Lanczos steps as unknowns errs only by its probes: within
 #                                 this many of its standard errors
 GRID_SIDE = 5                   # the cosine-transform test's grid
+EXACT_SOLVE_TOL = 1e-12          # the Newton correction solved to rounding (the exactness test)
 
 
 def problem(seed=0):
@@ -46,7 +47,7 @@ def laplace(A, y, P, theta, logdet=torch.logdet):
     r = y - A @ theta
     nll = float(r @ r) / (2 * NOISE_SD ** 2) + 0.5 * len(y) * math.log(2 * math.pi * NOISE_SD ** 2)
     g = -A.T @ r / NOISE_SD ** 2 + P @ theta
-    gain, _, _ = ev.newton_gain(lambda x: (F + P) @ x, g)
+    gain, _, _ = ev.newton_gain(lambda x: (F + P) @ x, g, tol=EXACT_SOLVE_TOL)
     return ev.laplace_log_evidence(nll, 0.5 * float(theta @ P @ theta), gain, float(logdet(P)), float(logdet(F + P)))
 
 
