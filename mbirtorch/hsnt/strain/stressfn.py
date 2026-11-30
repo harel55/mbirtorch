@@ -136,3 +136,55 @@ class StressFunctionMap:
     def adjoint(self, g):
         """The transpose of apply at g (n, n, n, 6)."""
         return self._vjp(self.apply, g)
+
+
+def _compliance(sig, lamw, muw):
+    """The strain C^-1 sig of the stress sig (..., 6) for the isotropic stiffness with Lame fields lamw, muw (...),
+    tensor shears. lamw and muw must be positive."""
+    tr = sig[..., 0] + sig[..., 1] + sig[..., 2]
+    a = 1 / (2 * muw)
+    b = lamw / (2 * muw * (3 * lamw + 2 * muw))
+    return torch.cat([a[..., None] * sig[..., :3] - (b * tr)[..., None], a[..., None] * sig[..., 3:]], -1)
+
+
+class BondedStressFunctionMap(StressFunctionMap):
+    """One stress function over the union of several bonded materials, so the stress is in equilibrium everywhere,
+    with continuous traction across the faces between materials. Each voxel's stiffness mixes the materials by their
+    fills (Voigt: C = sum_r f_r s_r C(nu_r), with fills (R, n, n, n) in [0, 1], stiffness ratios s (R,) relative to the
+    first material, and Poisson's ratios nu (R,)), and its strain is C^-1 sigma, the same for every material in it.
+    apply gives (n, n, n, R, 6): each material's strain in the voxels it fills. dparams gives its derivative with
+    respect to the materials' Lame constants. Stresses are in units of the first material's Young's modulus."""
+
+    def __init__(self, fills, spacing, ratios, nus, dtype=torch.float64, diagonal=False):
+        from .eigenstrain import lame
+        super().__init__(fills.sum(0) > 0, spacing, nus[0], dtype=dtype, diagonal=diagonal)
+        self.f = fills.to(dtype).clamp(0, 1); self.R = fills.shape[0]
+        self.lam_r = [float(s) * lame(float(v))[0] for s, v in zip(ratios, nus)]
+        self.mu_r = [float(s) * lame(float(v))[1] for s, v in zip(ratios, nus)]
+        self.union = self.f.sum(0) > 0
+
+    def _fields(self, lam_r, mu_r):
+        """The Lame fields of the mixed stiffness, with ones outside the union (where the strain is set to zero)."""
+        lamw = sum(self.f[r] * lam_r[r] for r in range(self.R))
+        muw = sum(self.f[r] * mu_r[r] for r in range(self.R))
+        return torch.where(self.union, lamw, torch.ones_like(lamw)), torch.where(self.union, muw, torch.ones_like(muw))
+
+    def _per_material(self, e):
+        return torch.stack([e * (self.f[r] > 0)[..., None] for r in range(self.R)], -2)
+
+    def apply(self, c):
+        """Each material's strain (n, n, n, R, 6) of the coefficients c."""
+        lamw, muw = self._fields(self.lam_r, self.mu_r)
+        return self._per_material(_compliance(self.stress(c.to(self.dtype)), lamw, muw))
+
+    def adjoint(self, g):
+        """The transpose of apply at g (n, n, n, R, 6)."""
+        return self._vjp(self.apply, g)
+
+    def dparams(self, c, dlam, dmu):
+        """The change of apply(c) per unit change of the materials' Lame constants along dlam, dmu (R numbers each)."""
+        sig = self.stress(c.to(self.dtype))
+        lamw, muw = self._fields(self.lam_r, self.mu_r)
+        dl = sum(self.f[r] * dlam[r] for r in range(self.R)); dm = sum(self.f[r] * dmu[r] for r in range(self.R))
+        _, de = torch.func.jvp(lambda L, M: _compliance(sig, L, M), (lamw, muw), (dl, dm))
+        return self._per_material(de * self.union[..., None])

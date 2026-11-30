@@ -353,3 +353,105 @@ class CoarseBasis:
         x0 = torch.zeros(self.shape(), device=g.device, dtype=g.dtype)
         _, vjp = torch.func.vjp(self.apply, x0)
         return vjp(g)[0]
+
+
+def lame(nu):
+    """The Lame constants over Young's modulus, (lambda, mu), of an isotropic material with Poisson's ratio nu."""
+    return nu / ((1 + nu) * (1 - 2 * nu)), 1 / (2 * (1 + nu))
+
+
+def lame_dnu(nu):
+    """The derivatives of lame(nu) with respect to nu, (d lambda / d nu, d mu / d nu)."""
+    return (1 + 2 * nu * nu) / ((1 + nu) ** 2 * (1 - 2 * nu) ** 2), -1 / (2 * (1 + nu) ** 2)
+
+
+def _stress_field(e, lamw, muw):
+    """The derivative of the strain energy (1/2) sum e : C(x) : e / 8 over the Gauss points with respect to e
+    (8, n, n, n, 6), tensor shears, for the stiffness-weighted Lame fields lamw, muw (n, n, n)."""
+    tr = e[..., 0] + e[..., 1] + e[..., 2]
+    lk, mk = (lamw / 8)[None, ..., None], (muw / 8)[None, ..., None]
+    return torch.cat([mk * e[..., :3] + 0.5 * lk * tr[..., None], 2 * mk * e[..., 3:]], -1)
+
+
+class _FieldLevel:
+    """One grid of a bonded elastic problem whose stiffness varies by voxel: the stiffness-weighted Lame fields lamw,
+    muw (n, n, n), the stiffness matrix times a nodal displacement, and its approximate diagonal (for Jacobi). ref is
+    the typical stiffness lambda + 2 mu that sets the ridge."""
+
+    def __init__(self, lamw, muw, ref):
+        self.lamw, self.muw = lamw, muw
+        n = lamw.shape[0]; self.n = n
+        around = torch.zeros(n + 1, n + 1, n + 1, device=lamw.device, dtype=lamw.dtype)
+        for (a, b, c) in _corners(around):
+            around[a:a + n, b:b + n, c:c + n] += lamw + 2 * muw
+        self.ridge = STIFFNESS_RIDGE * float(ref)
+        self.diag = (around / 8 + self.ridge)[..., None]
+
+    def K(self, u):
+        return element_strains_T(_stress_field(element_strains(u), self.lamw, self.muw)) + self.ridge * u
+
+
+class BondedEigenstrainMap(EigenstrainMap):
+    """The linear map from each material's eigenstrain (R, n, n, n, 6) to each material's elastic strain
+    (n, n, n, R, 6) in one bonded body: the union of the materials. Each voxel's stiffness mixes the materials by their
+    fills (Voigt: C = sum_r f_r s_r C(nu_r), with fills f (R, n, n, n) in [0, 1], stiffness ratios s (R,) relative to
+    the first material, and Poisson's ratios nu (R,)), and the union is free of traction where it meets empty voxels.
+    All materials of a voxel share its total strain, so material r's elastic strain is the total strain less its own
+    eigenstrain, in the voxels it fills. Use apply, adjoint and dparams (the derivative with respect to the stiffness).
+    The solves work like EigenstrainMap's."""
+
+    def __init__(self, fills, ratios, nus, dtype=torch.float64, tol=CG_TOL):
+        self.tol = tol
+        self.f = fills.to(dtype).clamp(0, 1)
+        self.R, n = fills.shape[0], fills.shape[1]; self.n = n; self.dtype = dtype; self.device = fills.device
+        self.ratios = [float(s) for s in ratios]; self.nus = [float(v) for v in nus]
+        self.lam_r = [s * lame(v)[0] for s, v in zip(self.ratios, self.nus)]
+        self.mu_r = [s * lame(v)[1] for s, v in zip(self.ratios, self.nus)]
+        lamw = sum(self.f[r] * self.lam_r[r] for r in range(self.R))
+        muw = sum(self.f[r] * self.mu_r[r] for r in range(self.R))
+        ref = max(lr + 2 * mr for lr, mr in zip(self.lam_r, self.mu_r))
+        self.w = self.f.sum(0)                                   # the union's total fill (its body is w > 0)
+        self.fine = _FieldLevel(lamw, muw, ref)
+        self.diag = self.fine.diag
+        self.levels = [_FieldLevel(lamw.to(MG_DTYPE), muw.to(MG_DTYPE), ref)]
+        while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
+            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, MG_DTYPE, self.device))
+        self._warm = {}
+        self.last_iters = {}
+
+    def _K(self, u):
+        return self.fine.K(u)
+
+    def _forces(self, es, lam_r, mu_r):
+        """The nodal forces of the materials' eigenstrains es (R, n, n, n, 6) for the Lame constants lam_r, mu_r (R
+        numbers): the sum of each material's, with its own stiffness f_r C_r."""
+        es = es.to(self.dtype)
+        return sum(element_strains_T(_stress_field(es[r][None].expand(8, *es[r].shape), self.f[r] * lam_r[r],
+                                                   self.f[r] * mu_r[r])) for r in range(self.R))
+
+    def apply(self, es):
+        """Each material's elastic strain (n, n, n, R, 6) of the eigenstrains es (R, n, n, n, 6)."""
+        es = es.to(self.dtype)
+        u = self.solve(self._forces(es, self.lam_r, self.mu_r).detach(), 'apply')
+        total = self._mean_strain(u)
+        return torch.stack([(total - es[r]) * (self.f[r] > 0)[..., None] for r in range(self.R)], -2)
+
+    def adjoint(self, g):
+        """The transpose of apply at g (n, n, n, R, 6): eigenstrain-shaped (R, n, n, n, 6)."""
+        g = torch.stack([g[..., r, :].to(self.dtype) * (self.f[r] > 0)[..., None] for r in range(self.R)])
+        gs = g.sum(0)
+        v = self.solve(element_strains_T(gs[None].expand(8, *gs.shape) / 8), 'adjoint')
+        ev = element_strains(v)
+        return torch.stack([_stress_field(ev, self.f[r] * self.lam_r[r], self.f[r] * self.mu_r[r]).sum(0) - g[r]
+                            for r in range(self.R)])
+
+    def dparams(self, es, dlam, dmu):
+        """The change of apply(es) (n, n, n, R, 6) per unit change of the materials' Lame constants (over the first
+        material's Young's modulus) along the direction dlam, dmu (R numbers each), with es held: one more solve."""
+        es = es.to(self.dtype)
+        u = self.solve(self._forces(es, self.lam_r, self.mu_r).detach(), 'apply')
+        dl = sum(self.f[r] * dlam[r] for r in range(self.R)); dm = sum(self.f[r] * dmu[r] for r in range(self.R))
+        rhs = self._forces(es, dlam, dmu) - element_strains_T(_stress_field(element_strains(u), dl, dm))
+        du = self.solve(rhs, 'dparams')
+        total = self._mean_strain(du)
+        return torch.stack([total * (self.f[r] > 0)[..., None] for r in range(self.R)], -2)
