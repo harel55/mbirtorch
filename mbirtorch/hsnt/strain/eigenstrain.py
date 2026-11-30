@@ -255,8 +255,8 @@ class EigenstrainMap:
     lam, mu (scalars or (n, n, n)), free of traction where it meets empty voxels. Use apply for the map and adjoint
     for its transpose. Each call solves the elastic problem once by conjugate gradients to the relative tolerance tol.
     The speed options are warm (the start of each solve, as WARM_START), coarse_direct (as MG_COARSE_DIRECT), fused
-    (as MG_FUSED), graph (as MG_CUDA_GRAPH) and mg_dtype (the multigrid preconditioner's precision, as MG_DTYPE). They change the solutions only
-    within tol."""
+    (as MG_FUSED), graph (as MG_CUDA_GRAPH) and mg_dtype (the multigrid preconditioner's precision, as MG_DTYPE).
+    They change the solutions only within tol. stats counts the solves, their iterations and their seconds."""
 
     def __init__(self, w, nu, dtype=torch.float64, tol=CG_TOL, warm=WARM_START, coarse_direct=MG_COARSE_DIRECT,
                  mg_dtype=MG_DTYPE, fused=MG_FUSED, graph=MG_CUDA_GRAPH):
