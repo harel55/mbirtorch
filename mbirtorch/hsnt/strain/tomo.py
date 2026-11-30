@@ -2517,13 +2517,13 @@ class TomoFit:
         return moved
 
     @staticmethod
-    def _eigen_fit(emap, basis, T):
-        """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by
-        EIGEN_INIT_CG_ITERS conjugate-gradient iterations on the normal equations from zero. Zero when T is zero."""
+    def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS):
+        """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by `iters`
+        conjugate-gradient iterations on the normal equations from zero. Zero when T is zero."""
         A = lambda c: emap.apply(basis.apply(c)); At = lambda g: basis.adjoint(emap.adjoint(g))
         c = torch.zeros(basis.shape(), device=T.device, dtype=torch.float64)
         r = At(T); d = r.clone(); rr = float((r * r).sum())
-        for _ in range(EIGEN_INIT_CG_ITERS):
+        for _ in range(iters):
             if not rr > 0:
                 break
             q = At(A(d)); al = rr / float((d * q).sum()); c = c + al * d; r = r - al * q
@@ -2687,23 +2687,10 @@ class TomoFit:
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
         return out
 
-    @torch.no_grad()
-    def eigenstrain_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
-        """One Gauss-Newton step of the strain parametrized by an eigenstrain on a grid `spacing` voxels apart
-        (eigenstrain.CoarseBasis): the strain is the elastic response of the sample to that eigenstrain
-        (eigenstrain.EigenstrainMap, finite elements on the voxels, the stiffness weighted by the volume fraction over
-        its median, zero below EIGEN_MIN_FILL), so it is in equilibrium and free of traction on the free surfaces by construction. The volume
-        fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
-        the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
-        are not used. The first step starts from the
-        least-squares fit of the current strain. With the attribute eigen_precond True, the conjugate gradients are
-        preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
-        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
-        Newton decrement per coefficient (deviance units) and the objective's decrease."""
+    def _eigen_state(self, spacing):
+        """The eigenstrain map, its basis and the coefficients (self._eigen), built when the mask, the spacing or (with
+        eigen_refresh) the stiffness weights change. A new state starts from the least-squares fit of the current strain."""
         from .eigenstrain import EigenstrainMap, CoarseBasis
-        if self.R != 1 or self.elastic is None:
-            raise ValueError('eigenstrain_step needs one material with elastic constants')
-        fit, R = self.fit, self.R
         V = self.V
         own = self.material_voxels()[..., 0]
         v = V.detach()[..., 0]
@@ -2721,8 +2708,30 @@ class TomoFit:
             if state is not None and state['c'].shape == basis.shape():
                 c = state['c']
             else:                                                 # the least-squares fit of the current strain
-                c = self._eigen_fit(emap, basis, self.E[..., 0, :].double() * (w > 0)[..., None])
+                c = self._eigen_fit(emap, basis, self.E[..., 0, :].double() * (w > 0)[..., None],
+                                    getattr(self, 'eigen_init_cg_iters', None) or EIGEN_INIT_CG_ITERS)
             state = self._eigen = dict(key=key, basis=basis, map=emap, c=c, Jc=None)
+        return state
+
+    @torch.no_grad()
+    def eigenstrain_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
+        """One Gauss-Newton step of the strain parametrized by an eigenstrain on a grid `spacing` voxels apart
+        (eigenstrain.CoarseBasis): the strain is the elastic response of the sample to that eigenstrain
+        (eigenstrain.EigenstrainMap, finite elements on the voxels, the stiffness weighted by the volume fraction over
+        its median, zero below EIGEN_MIN_FILL), so it is in equilibrium and free of traction on the free surfaces by construction. The volume
+        fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
+        the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
+        are not used. The first step starts from the
+        least-squares fit of the current strain (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
+        default). With the attribute eigen_precond True, the conjugate gradients are
+        preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
+        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
+        Newton decrement per coefficient (deviance units) and the objective's decrease."""
+        if self.R != 1 or self.elastic is None:
+            raise ValueError('eigenstrain_step needs one material with elastic constants')
+        fit, R = self.fit, self.R
+        V = self.V
+        state = self._eigen_state(spacing)
         basis, emap = state['basis'], state['map']
         J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
@@ -2770,14 +2779,20 @@ class TomoFit:
                     h = h + self.eq_w * torch.func.vjp(r_, x)[1](r_(x))[0]
             return (h * own).to(x.dtype)
 
-        g = torch.Generator(device=self.E.device).manual_seed(CURVATURE_SEED)
+        return self._lanczos_smallest(H, lambda gen: torch.randn(self.E.shape, generator=gen, device=self.E.device, dtype=torch.float64) * own, k, steps)
+
+    def _lanczos_smallest(self, H, draw, k, steps):
+        """The k smallest eigenvalues and eigenvectors of the symmetric positive semi-definite operator H, by Lanczos with
+        full reorthogonalization on (shift - H), the shift just above H's largest eigenvalue (from power steps). draw(gen)
+        returns a random start vector. Returns (eigenvalues (k,), eigenvectors (k, ...), largest eigenvalue)."""
+        g = torch.Generator(device=self.V.device).manual_seed(CURVATURE_SEED)
         unit = lambda x: x / x.norm().clamp_min(1e-300)
-        x = unit(torch.randn(self.E.shape, generator=g, device=self.E.device, dtype=torch.float64) * own)
+        x = unit(draw(g))
         for _ in range(CURVATURE_POWER_STEPS):                    # the largest eigenvalue, for the shift
             x = unit(H(x))
         lam_max = float((x * H(x)).sum())
         shift = CURVATURE_SHIFT_MARGIN * lam_max
-        Q = [unit(torch.randn(self.E.shape, generator=g, device=self.E.device, dtype=torch.float64) * own)]
+        Q = [unit(draw(g))]
         alpha, beta = [], []
         for j in range(steps):                                    # Lanczos on B = shift - H
             w = shift * Q[j] - H(Q[j])
@@ -2799,6 +2814,48 @@ class TomoFit:
         vecs = torch.stack([sum(float(U[i, t]) * Q[i] for i in range(m)) for t in top.tolist()])
         lams = torch.stack([(v * H(v)).sum() / (v * v).sum() for v in vecs])   # Rayleigh quotients
         return lams.cpu(), vecs.cpu(), lam_max
+
+    @torch.no_grad()
+    def eigen_curvature_modes(self, spacing, k=CURVATURE_MODES, steps=CURVATURE_LANCZOS_STEPS):
+        """The k smallest eigenvalues and eigenvectors of the data's Gauss-Newton curvature in the eigenstrain
+        coefficients (the eigenstrain_step's curvature without its ridge; volume fractions held), at the current state.
+        Use it to find the strain patterns that the data leave nearly undetermined, and the condition number that sets
+        how many conjugate-gradient iterations an eigenstrain step needs. Returns (eigenvalues (k,), coefficient
+        eigenvectors (k, m, m, m, 6), largest eigenvalue). The strain of a coefficient vector c is eigen_strain(c)."""
+        state = self._eigen_state(spacing)
+        basis, emap = state['basis'], state['map']
+        fit, R, V = self.fit, self.R, self.V
+        self.refresh_spread()
+        fit.refresh_open_beam()
+        self._sync_if_needed()
+        cache = fit._state(fit.g)
+        nc = 3 * R if self.anisotropic else 2 * R
+        F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
+        for sl in fit.chunks():
+            F[sl] = fit.ray_system(sl, cache, deviance=[])[1]
+        F = F.float()
+        J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
+        Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
+
+        def H(d):
+            z = self._fwd(torch.zeros_like(V), V[..., None] * J(d), trace=self.anisotropic)
+            y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
+            hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
+            return Jt(V[..., None] * hU)
+
+        shape = basis.shape()
+        return self._lanczos_smallest(H, lambda gen: torch.randn(shape, generator=gen, device=V.device, dtype=torch.float64), k, steps)
+
+    def eigen_strain(self, c, spacing):
+        """The strain (n, n, n, 6) of eigenstrain coefficients c on the current eigenstrain map."""
+        state = self._eigen_state(spacing)
+        return state['map'].apply(state['basis'].apply(c.to(self.V.device).double()))
+
+    def eigen_coefficients(self, E, spacing, iters=EIGEN_INIT_CG_ITERS):
+        """The eigenstrain coefficients whose strain is nearest to the strain E (n, n, n, 6) on the current map, by
+        `iters` conjugate-gradient iterations."""
+        state = self._eigen_state(spacing)
+        return self._eigen_fit(state['map'], state['basis'], E.to(self.V.device).double(), iters)
 
     def support_mask(self):
         """(n, n, n, R, 1): where each material's strain is free (its 3 x 3 x 3 mean density above SUPPORT_REL of the
