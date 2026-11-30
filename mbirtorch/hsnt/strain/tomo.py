@@ -42,6 +42,7 @@ MASK_FLOOR_REL = 0.1            # the material mask ('median'): the typical dens
                                 # density exceeds this fraction of the maximum
 MASK_MEDIAN_REL = 0.5           # ... and the mask is the voxels whose density exceeds this fraction of it
 OTSU_BINS = 256                 # histogram bins of the 'otsu' material mask
+EDGE_SKEW_MAX = 1.0             # edge_skew: a ray's third cumulant of strain is clamped to this many times its spread cubed
 VOLUME_FRACTION_MAX = 1.0       # with fraction=True, a voxel holds at most all of a material (a physical bound)
 SUPPORT_REL = 0.1               # the support: voxels whose 3 x 3 x 3 mean density exceeds this fraction of the maximum
 EQUILIBRIUM_SD = 1e-5           # the equilibrium prior's standard deviation of div(stress) / Young's modulus per voxel
@@ -583,6 +584,32 @@ def _geometry_key(proj):
     return (proj.n, proj.kind, proj.angles.tobytes(), proj.channel_offset, vo, proj.row_offset, bool(proj.ror_mask))
 
 
+def _spread_monomials(C, order):
+    """Returns the distinct products of order strain components out of C, as a list of index tuples (c <= d <= ...),
+    and the multiplicity of each product, which is the number of orderings of its indices. TomoFit.refresh_spread
+    projects these products. The beam strain's power (sum_c w_c E_c)^order is the sum over the products of the
+    multiplicity times w_c w_d ... times E_c E_d ...."""
+    tuples = _sorted_tuples(C, order)
+    mult = [math.factorial(order) / math.prod(math.factorial(cs.count(c)) for c in set(cs)) for cs in tuples]
+    return tuples, mult
+
+
+def _sorted_tuples(C, order, start=0):
+    """Returns the nondecreasing index tuples of length order with entries in start..C-1."""
+    if order == 0:
+        return [()]
+    return [(c,) + rest for c in range(start, C) for rest in _sorted_tuples(C, order - 1, c)]
+
+
+def _weight_product(w, cs, k):
+    """Returns k w_c w_d ... (rays,) for the view weights w (rays, C) and the index tuple cs. The factors are multiplied
+    from the left, so a pair gives the same rounding as (k w_c) w_d."""
+    out = k * w[:, cs[0]]
+    for c in cs[1:]:
+        out = out * w[:, c]
+    return out
+
+
 def _otsu_threshold(x):
     """Otsu's threshold of the values x: the cut of their histogram (OTSU_BINS bins) that maximizes the variance
     between the two classes."""
@@ -774,6 +801,10 @@ class TomoFit:
         # spread_grouped=True makes refresh_spread compute the same spread with much less memory. Use it for large
         # volumes and many rays. It is on by default, and it applies only with edge_spread.
         self.spread_grouped = True
+        # edge_skew=True makes refresh_spread also compute each ray's third central moment of the strain along the beam
+        # (fit.eps_k3). The model's edges then carry edge_step's skew term. It applies only with edge_spread. Each
+        # refresh then projects 56 more products per material. It is off by default.
+        self.edge_skew = False
         self.sync()
 
     # ---- projections
@@ -996,21 +1027,43 @@ class TomoFit:
         mean squared. The model then sums each ray's shifted edges (model.edge_step) instead of placing one edge at the
         mean strain. It is held fixed within a step and recomputed at the start of each volume and texture step. A no-op
         unless edge_spread is set."""
+        # With edge_skew, it also sets each ray's third central moment of that strain (fit.eps_k3, (rays, R)) from the
+        # 56 products E_c E_d E_e, and the edges carry edge_step's skew term (_set_spread).
         if not getattr(self, 'edge_spread', False):
             return
         if getattr(self, 'spread_grouped', False):             # The option gives the same spread with less memory.
             return self._refresh_spread_grouped()
         n, R, C = self.V.shape[0], self.R, self.C
-        iu = [(c, d) for c in range(C) for d in range(c, C)]
+        acc = {}
         with torch.no_grad():
-            EE = torch.stack([self.E[..., c] * self.E[..., d] for c, d in iu], -1)                 # (n, n, n, R, 21)
-            M2 = self.proj.with_q(R * len(iu)).fwd((self.V[..., None] * EE).reshape(n, n, n, R * len(iu)))
-            M2 = M2.reshape(-1, R, len(iu))
-            w = self.w_ray
-            ww = torch.stack([(1.0 if c == d else 2.0) * w[:, c] * w[:, d] for c, d in iu], -1)  # (P, 21)
-            W, eps = self.fit.W, self.fit.eps[:, :R]
-            m2 = torch.where(W > EPS_W_MIN, (M2 * ww[:, None, :]).sum(-1) / W.clamp_min(EPS_W_MIN), torch.zeros_like(W))
-            self.fit.eps_sd = (m2 - eps ** 2).clamp_min(0).sqrt()
+            for order in ((2, 3) if getattr(self, 'edge_skew', False) else (2,)):
+                iu, mult = _spread_monomials(C, order)
+                EE = torch.stack([math.prod(self.E[..., c] for c in cs) for cs in iu], -1)       # (n, n, n, R, 21 or 56)
+                M = self.proj.with_q(R * len(iu)).fwd((self.V[..., None] * EE).reshape(n, n, n, R * len(iu)))
+                del EE
+                M = M.reshape(-1, R, len(iu))
+                w = self.w_ray
+                ww = torch.stack([_weight_product(w, cs, k) for cs, k in zip(iu, mult)], -1)  # (P, 21 or 56)
+                acc[order] = (M * ww[:, None, :]).sum(-1)
+                del M
+            self._set_spread(acc[2], acc.get(3))
+
+    def _set_spread(self, acc2, acc3):
+        """Sets fit.eps_sd from each ray's sums acc2 (rays, R) of w_c w_d proj(V E_c E_d) over the pairs (c, d). With
+        acc3, the sums of w_c w_d w_e proj(V E_c E_d E_e) over the triples, it also sets fit.eps_k3 to each ray's third
+        central moment of the strain along the beam, m3 - 3 eps m2 + 2 eps^3. That moment is clamped to EDGE_SKEW_MAX
+        times eps_sd cubed. Without acc3, fit.eps_k3 is None."""
+        fit = self.fit
+        W, eps = fit.W, fit.eps[:, :self.R]
+        live = W > EPS_W_MIN
+        m2 = torch.where(live, acc2 / W.clamp_min(EPS_W_MIN), torch.zeros_like(W))
+        fit.eps_sd = (m2 - eps ** 2).clamp_min(0).sqrt()
+        if acc3 is None:
+            fit.eps_k3 = None
+            return
+        m3 = torch.where(live, acc3 / W.clamp_min(EPS_W_MIN), torch.zeros_like(W))
+        cap = EDGE_SKEW_MAX * fit.eps_sd ** 3
+        fit.eps_k3 = torch.minimum(torch.maximum(m3 - 3 * eps * m2 + 2 * eps ** 3, -cap), cap)
 
     def _refresh_spread_grouped(self):
         """refresh_spread when spread_grouped is set. It gives the default path's spread up to float rounding with much
@@ -1020,7 +1073,10 @@ class TomoFit:
             self.spread_skips = getattr(self, 'spread_skips', 0) + 1
             return
         fit, proj, n, R, C = self.fit, self.proj, self.V.shape[0], self.R, self.C
-        iu = [(c, d) for c in range(C) for d in range(c, C)]
+        # The products of two strain components come first. With edge_skew, the products of three follow. Each
+        # product's sum goes to the accumulator of its order.
+        orders = (2, 3) if getattr(self, 'edge_skew', False) else (2,)
+        terms = [(cs, k, o) for o in orders for cs, k in zip(*_spread_monomials(C, o))]
         # The fit's own projector takes R * group channels. Each projection therefore carries group products per material.
         group = proj.Q // R
         # Each series is projected on its own. Only one series' rays are then held at a time.
@@ -1033,26 +1089,28 @@ class TomoFit:
         with torch.no_grad():
             w = self.w_ray
             W, eps = fit.W, fit.eps[:, :R]
-            # acc holds each ray's sum over the pairs (c, d) of w_c w_d proj(V E_c E_d), for each material.
-            acc = torch.zeros_like(W)
-            for g0 in range(0, len(iu), group):
-                pairs = iu[g0:g0 + group]
+            # acc[o] holds each ray's sum over the products of o components of w_c w_d ... proj(V E_c E_d ...), for each
+            # material.
+            acc = {o: torch.zeros_like(W) for _, _, o in terms}
+            for g0 in range(0, len(terms), group):
+                part = terms[g0:g0 + group]
                 # The channels are ordered as in the default path's stack. The last group's unused channels stay zero.
                 vols = torch.zeros(n, n, n, R, group, device=self.V.device, dtype=self.V.dtype)
-                for j, (c, d) in enumerate(pairs):
-                    vols[..., j] = self.V * (self.E[..., c] * self.E[..., d])
+                for j, (cs, _, _) in enumerate(part):
+                    vols[..., j] = self.V * math.prod(self.E[..., c] for c in cs)
                 vols = vols.reshape(n, n, n, R * group)
                 for sl, project in parts:
                     rays = project(vols).reshape(-1, R, group)
-                    for j, (c, d) in enumerate(pairs):
-                        acc[sl] += rays[:, :, j] * ((1.0 if c == d else 2.0) * w[sl, c] * w[sl, d])[:, None]
+                    for j, (cs, k, o) in enumerate(part):
+                        acc[o][sl] += rays[:, :, j] * _weight_product(w[sl], cs, k)[:, None]
                     del rays
                 del vols
-            m2 = torch.where(W > EPS_W_MIN, acc / W.clamp_min(EPS_W_MIN), torch.zeros_like(W))
-            fit.eps_sd = (m2 - eps ** 2).clamp_min(0).sqrt()
+            self._set_spread(acc[2], acc.get(3))
         # Weak references let the old volumes be freed.
         tensors, key = self._spread_inputs()
-        self._spread_state = ([weakref.ref(t) for t in tensors], key, weakref.ref(fit.eps_sd), fit.eps_sd._version)
+        k3 = fit.eps_k3
+        self._spread_state = ([weakref.ref(t) for t in tensors], key, weakref.ref(fit.eps_sd), fit.eps_sd._version,
+                              None if k3 is None else (weakref.ref(k3), k3._version))
 
     def _spread_inputs(self):
         """Returns the inputs of refresh_spread's result: a list of the tensors it reads, and a key made of their
@@ -1070,6 +1128,12 @@ class TomoFit:
         old = getattr(self, '_spread_state', None)
         sd = self.fit.eps_sd
         if old is None or sd is None or old[2]() is not sd or old[3] != sd._version:
+            return False
+        # The kept result must also have the third moment that edge_skew asks for, unchanged since it was made.
+        k3, kept = getattr(self.fit, 'eps_k3', None), old[4]
+        if getattr(self, 'edge_skew', False) != (kept is not None) or (k3 is None) != (kept is None):
+            return False
+        if k3 is not None and (kept[0]() is not k3 or kept[1] != k3._version):
             return False
         tensors, key = self._spread_inputs()
         return key == old[1] and len(tensors) == len(old[0]) and all(r() is t for r, t in zip(old[0], tensors))

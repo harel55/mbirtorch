@@ -1771,7 +1771,7 @@ def test_texture_field_global_grad():
 
 
 @pytest.mark.parametrize('case', ['powder', 'views', 'field', 'anisotropic'])
-@pytest.mark.parametrize('spread', [False, True])
+@pytest.mark.parametrize('spread', [False, True, 'skew'])         # 'skew' adds a third cumulant (edge_step's skew)
 def test_ray_spectrum_matches_dense(case, spread):
     """The windowed per-ray spectra (Hybrid2._ray_spectrum) equal the sum of every edge over every fine bin, with and
     without the strain's spread along the rays, and so do their derivatives with respect to the global parameters and
@@ -1802,6 +1802,8 @@ def test_ray_spectrum_matches_dense(case, spread):
         q = torch.rand(P, generator=gen, dtype=torch.float64)
         views = RayTexture(views, [torch.stack([q, 1 - q], 1)])
     sd = 3e-4 * torch.rand(P, 1, generator=gen, dtype=torch.float64) if spread else None
+    if spread == 'skew':
+        sd = (sd, _skew_k3(sd, gen))
 
     def run(dense, gg, ee):
         M.dense_spectra = dense
@@ -2173,6 +2175,138 @@ def test_spread_grouped(kind, n, R, rows, C):
     new = grouped()
     assert new is not out and tf.spread_skips == skips + 2
     compare(new)
+
+
+SKEW_STD_MAX = 0.8              # _skew_k3: the largest standardized skewness k3 / sd^3 of the test strains
+SKEW_MIXTURES = [(0.2, 0.015, 0.01), (0.1, 0.02, 0.008), (0.3, -0.012, 0.007)]   # test_edge_skew_mixture: the second
+                                # Gaussian's weight, its shift of the edge and both Gaussians' spread (the first at 0)
+SKEW_MC_SAMPLES = 1_000_000     # test_edge_skew_mixture: the Monte-Carlo edge positions per mixture
+SKEW_MC_CHUNK = 50_000          # ... averaged this many at a time
+SKEW_GAIN_MIN = 2.0             # ... the skew term cuts the largest error of the step by at least this factor
+SKEW_FD_STEP = 1e-7             # test_edge_skew_strain_slopes: the central differences' step in strain
+SKEW_FD_TOL = 1e-6              # ... and their tolerance, relative to the largest derivative
+SKEW_CLAMP_ROUND = 1e-6         # test_spread_skew: the relative rounding allowed on the clamp of the third moment
+SPREAD_REPEAT_TOL = 1e-5        # test_spread_skew: two refreshes of the same spread differ by float rounding up to this
+                                # fraction of the largest spread (the projector does not sum in a fixed order)
+
+
+def _skew_k3(sd, gen):
+    """Returns third cumulants of strain for the spreads sd: sd^3 times a random standardized skewness of at most
+    SKEW_STD_MAX in magnitude."""
+    u = 2 * torch.rand(sd.shape, generator=gen, dtype=torch.float64) - 1
+    return (SKEW_STD_MAX * u).to(sd.dtype) * sd ** 3
+
+
+def test_edge_skew_mixture():
+    """edge_step's skew term: for edge positions drawn from a mixture of two Gaussians, the Monte-Carlo average of the
+    shifted sharp steps is much closer to edge_step with the positions' spread and third cumulant than to edge_step
+    with the spread alone."""
+    from mbirtorch.hsnt.strain.model import edge_step
+    off = torch.linspace(-0.06, 0.08, 200, dtype=torch.float64); hf = 0.01
+    gen = torch.Generator().manual_seed(21)
+    for p, d, s1 in SKEW_MIXTURES:
+        x = s1 * torch.randn(SKEW_MC_SAMPLES, generator=gen, dtype=torch.float64) \
+            + d * (torch.rand(SKEW_MC_SAMPLES, generator=gen, dtype=torch.float64) < p).double()
+        mc = sum(((off[:, None] + x[None, i:i + SKEW_MC_CHUNK]) / hf).clamp(0, 1).sum(1)
+                 for i in range(0, SKEW_MC_SAMPLES, SKEW_MC_CHUNK)) / SKEW_MC_SAMPLES
+        mean = float(x.mean()); sd = float(x.std()); k3 = float(((x - mean) ** 3).mean())
+        err_width = float((edge_step(off + mean, hf, sd) - mc).abs().max())
+        err_skew = float((edge_step(off + mean, hf, sd, skew=k3) - mc).abs().max())
+        print(f"mixture {p, d, s1}: skewness {k3 / sd ** 3:.3f}, largest error {err_width:.2e} with the spread alone, "
+              f"{err_skew:.2e} with the skew term")
+        assert err_skew * SKEW_GAIN_MIN < err_width, (p, d, s1, err_width, err_skew)
+
+
+def test_edge_skew_strain_slopes():
+    """Hybrid2.spectra_de and spectra_da with a third cumulant of strain (edge_step's skew) equal central differences
+    of the spectra in the strain, the mean trace and the lattice parameter. The check has elastic anisotropy and a
+    nonzero edge slope, and it runs with and without a window plan. The skew term changes the derivatives."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, WindowPlan
+    lam = np.linspace(1.6, 4.4, 400)
+    M = Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=5, n_contam=1,
+                device='cpu', dtype=torch.float64, edge_slope=True)
+    gen = torch.Generator().manual_seed(23)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]; ne = sl['h'][1] - sl['h'][0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.2 + 0.1 * torch.rand(ne, generator=gen, dtype=torch.float64)
+    g[sl['t'][0]:sl['t'][1]] = torch.linspace(-0.2, 0.3, ne, dtype=torch.float64)
+    M.set_dec(0, 0.8 + 0.4 * torch.rand(ne, generator=gen, dtype=torch.float64),
+              0.05 * torch.randn(ne, generator=gen, dtype=torch.float64))
+    P = 20
+    eps = 1e-3 * torch.randn(P, 2, generator=gen, dtype=torch.float64)
+    sd = 1e-4 + 3e-4 * torch.rand(P, 1, generator=gen, dtype=torch.float64)
+    spread = (sd, _skew_k3(sd, gen))
+    for plan in (None, [WindowPlan(64, False)]):
+        mu, d_eps, d_tau = M.spectra_de(g, eps, 0, None, spread, plan=plan)
+        for col, got in ((0, d_eps), (1, d_tau)):
+            step = torch.zeros_like(eps); step[:, col] = SKEW_FD_STEP
+            fd = (M.spectra(g, eps + step, sd=spread)[:, 0] - M.spectra(g, eps - step, sd=spread)[:, 0]) / (2 * SKEW_FD_STEP)
+            assert torch.allclose(got, fd, rtol=0, atol=SKEW_FD_TOL * float(fd.abs().max())), col
+        plain = M.spectra_de(g, eps, 0, None, sd, plan=plan)[1]
+        assert not torch.allclose(plain, d_eps, rtol=0, atol=SKEW_FD_TOL * float(d_eps.abs().max()))
+        _, d_a = M.spectra_da(g, eps, 0, None, spread, plan=plan)
+        da = SKEW_FD_STEP * float(g[sl['a']])
+        gp, gm = g.clone(), g.clone(); gp[sl['a']] += da; gm[sl['a']] -= da
+        fd = (M.spectra(gp, eps, sd=spread)[:, 0] - M.spectra(gm, eps, sd=spread)[:, 0]) / (2 * da)
+        assert torch.allclose(d_a, fd, rtol=0, atol=SKEW_FD_TOL * float(fd.abs().max()))
+
+
+@pytest.mark.parametrize("kind,n,R,C", [("plain", 16, 1, 1), ("multi", 16, 2, 6), ("fine", 12, 2, 6)])
+def test_spread_skew(kind, n, R, C):
+    """TomoFit.edge_skew: refresh_spread sets each ray's third central moment of the strain along the beam
+    (fit.eps_k3), clamped to EDGE_SKEW_MAX times the spread cubed. The default and the grouped paths agree up to float
+    rounding, and with one strain component the moment equals one computed from plain projections. The option leaves
+    the spread unchanged up to float rounding. The grouped path keeps its result only while edge_skew is unchanged, and
+    without edge_skew fit.eps_k3 is None."""
+    from mbirtorch.hsnt.strain.tomo import EPS_W_MIN, EDGE_SKEW_MAX, _spread_monomials
+    tf = _spread_fit(kind, n, R, SPREAD_MOUNTS, C)
+    fit = tf.fit
+    m = tf.V.shape[0]
+    # A slab of the material at a higher strain skews the strain along the rays that cross it.
+    tf.E[: m // 2 + 1] += 1e-3 * (tf.V[: m // 2 + 1, ..., None] > 0)
+    tf.sync()
+    tf.spread_grouped = False
+    tf.refresh_spread()
+    sd0 = fit.eps_sd
+    assert fit.eps_k3 is None
+    tf.edge_skew = True
+    tf.refresh_spread()
+    assert torch.allclose(fit.eps_sd, sd0, rtol=0, atol=SPREAD_REPEAT_TOL * float(sd0.max()))
+    ref = fit.eps_k3
+    keep = fit.W > EPS_W_MIN
+    assert bool((ref.abs() <= EDGE_SKEW_MAX * fit.eps_sd ** 3 * (1 + SKEW_CLAMP_ROUND)).all())
+    assert float(ref[keep].abs().max()) > 0
+    # The moment's float rounding scales with the sums of the absolute values of its terms.
+    eps = fit.eps[:, :R].abs()
+
+    def scale(order):
+        iu, mult = _spread_monomials(C, order)
+        prods = torch.stack([(tf.V * math.prod(tf.E[..., c] for c in cs)).abs() for cs in iu], -1)
+        ww = torch.stack([k * math.prod(tf.w_ray[:, c].abs() for c in cs) for cs, k in zip(iu, mult)], -1)
+        proj = tf.proj.with_q(R * len(iu)).fwd(prods.reshape(m, m, m, R * len(iu))).reshape(-1, R, len(iu))
+        return (proj * ww[:, None, :]).sum(-1) / fit.W.clamp_min(EPS_W_MIN)
+    tol = SPREAD_TOL * (scale(3) + 3 * eps * scale(2) + 2 * eps ** 3)
+    if C == 1:
+        pr = tf.proj.with_q(R)
+        W = pr.fwd(tf.V).clamp_min(EPS_W_MIN)
+        mu, m2, m3 = (pr.fwd(tf.V * tf.E[..., 0] ** k) / W for k in (1, 2, 3))
+        direct = m3 - 3 * mu * m2 + 2 * mu ** 3
+        free = keep & (direct.abs() < EDGE_SKEW_MAX * fit.eps_sd ** 3)
+        assert bool(free.any())
+        assert bool(((ref - direct).abs() <= tol)[free].all())
+    tf.spread_grouped = True
+    tf.refresh_spread()
+    got = fit.eps_k3
+    assert bool(((got - ref).abs() <= tol)[keep].all()), float(((got - ref).abs() / tol.clamp_min(1e-30))[keep].max())
+    skips = getattr(tf, 'spread_skips', 0)
+    tf.refresh_spread()
+    assert fit.eps_k3 is got and tf.spread_skips == skips + 1          # nothing changed: the result is kept
+    tf.edge_skew = False
+    tf.refresh_spread()
+    assert fit.eps_k3 is None and tf.spread_skips == skips + 1          # the option changed: a new result
+    tf.edge_skew = True
+    tf.refresh_spread()
+    assert fit.eps_k3 is not None and tf.spread_skips == skips + 1
 
 
 def test_tabulated_spectrum():
@@ -2801,8 +2935,9 @@ def _close(got, ref, tol):
     return torch.allclose(a, b, rtol=tol, atol=tol * float(b.abs().max()))
 
 
+@pytest.mark.parametrize('skew', [False, True])                  # True adds a third cumulant (edge_step's skew)
 @pytest.mark.parametrize('dtype', [torch.float64, torch.float32])
-def test_closed_form_strain_matches_jvp(dtype):
+def test_closed_form_strain_matches_jvp(dtype, skew):
     """Hybrid2.spectra_de gives the spectra and their forward-mode derivatives with respect to each ray's strain along
     the beam and its mean trace. The check has two materials (one with elastic anisotropy), a nonzero edge slope, a
     global cubic4 texture and a strain spread, and it runs with and without a window plan. ray_jacobian with
@@ -2830,6 +2965,9 @@ def test_closed_form_strain_matches_jvp(dtype):
     P = 40
     eps = (1e-3 * torch.randn(P, 4, generator=gen, dtype=torch.float64)).to(dtype)    # strains (R), mean traces (R)
     sd = (3e-4 * torch.rand(P, 2, generator=gen, dtype=torch.float64)).to(dtype)
+    sd_only = sd
+    if skew:
+        sd = (sd, _skew_k3(sd, gen))
     views = torch.arange(P) // 5
     tol = 1e-9 if dtype == torch.float64 else 1e-4
     for plan in (None, [WindowPlan(64, False), WindowPlan(64, False)]):
@@ -2848,7 +2986,9 @@ def test_closed_form_strain_matches_jvp(dtype):
     g[x0:x1] = torch.linalg.pinv(Y) @ torch.tensor([-3.0, 0.1, 0.2, -0.1, 0.0, 0.1, -0.2, 0.3], dtype=torch.float64)
     W = (0.5 + torch.rand(P, 2, generator=gen, dtype=torch.float64)).to(dtype)
     fit = FitB(M, torch.ones(P, M.K, dtype=dtype), g, W, torch.zeros(1, M.K, dtype=dtype), eps=eps, chunk=16)
-    fit.ray_view = views; fit.eps_sd = sd
+    fit.ray_view = views; fit.eps_sd = sd_only
+    if skew:
+        fit.eps_k3 = sd[1]
     with torch.no_grad():
         m = torch.cat([fit.mean(s)[0] for s in fit.chunks()])
     fit.T = torch.poisson(50.0 * m.double(), generator=gen).to(dtype) / 50.0
