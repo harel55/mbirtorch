@@ -302,19 +302,27 @@ class EigenstrainMap:
 
 class CoarseBasis:
     """An eigenstrain on a grid `spacing` voxels apart, interpolated trilinearly to every voxel: coefficients
-    (m, m, m, 6) with m = ceil((n - 1) / spacing) + 1. spacing 1 is the identity."""
+    (m, m, m, 6) with m = ceil((n - 1) / spacing) + 1. spacing 1 is the identity. With diagonal True, the coefficients
+    are the 3 normal components only (m, m, m, 3), and the shear components of the eigenstrain are zero. On the voxel
+    grid, diagonal eigenstrains do not reach all the elastic strains that full ones reach (2026-11-30: the best diagonal fit
+    to a random elastic strain misses it by 50 to 60 percent of its norm), so the fits use full eigenstrains."""
 
-    def __init__(self, n, spacing, device='cpu', dtype=torch.float64):
+    def __init__(self, n, spacing, device='cpu', dtype=torch.float64, diagonal=False):
         self.n, self.s = n, int(spacing)
         self.m = n if self.s == 1 else int(math.ceil((n - 1) / self.s)) + 1
         self.device, self.dtype = device, dtype
+        self.diagonal = bool(diagonal)
 
     def shape(self):
-        return (self.m, self.m, self.m, 6)
+        return (self.m, self.m, self.m, 3 if self.diagonal else 6)
 
     def apply(self, c):
-        if self.s == 1:
-            return c
+        if self.diagonal:                                           # the shear components are zero
+            c = torch.cat([c, torch.zeros_like(c)], -1)
+        return c if self.s == 1 else self._interpolate(c)
+
+    def _interpolate(self, c):
+        """The trilinear interpolation of full coefficients c (m, m, m, 6) to every voxel."""
         span = (self.m - 1) * self.s                                # the coarse grid covers voxels 0 .. span
         x = c.permute(3, 0, 1, 2)[None]
         up = torch.nn.functional.interpolate(x, size=(span + 1,) * 3, mode='trilinear', align_corners=True)
@@ -338,7 +346,7 @@ class CoarseBasis:
                     ja, jb, jc = own[a], own[b], own[c]
                     valid = (ja[:, None, None] >= 0) & (jb[None, :, None] >= 0) & (jc[None, None, :] >= 0)
                     flat = (ja[:, None, None] * self.m + jb[None, :, None]) * self.m + jc[None, None, :]
-                    for q in range(6):
+                    for q in range(self.shape()[-1]):
                         e = torch.zeros(self.shape(), device=self.device, dtype=self.dtype)
                         e[a::K, b::K, c::K, q] = 1
                         f2 = (fn(e) ** 2).reshape(self.n, self.n, self.n, -1).sum(-1).to(self.dtype)
@@ -348,8 +356,8 @@ class CoarseBasis:
         return out
 
     def adjoint(self, g):
-        if self.s == 1:
-            return g
-        x0 = torch.zeros(self.shape(), device=g.device, dtype=g.dtype)
-        _, vjp = torch.func.vjp(self.apply, x0)
-        return vjp(g)[0]
+        if self.s != 1:
+            x0 = torch.zeros(self.shape()[:3] + (6,), device=g.device, dtype=g.dtype)
+            _, vjp = torch.func.vjp(self._interpolate, x0)
+            g = vjp(g)[0]
+        return g[..., :3] if self.diagonal else g

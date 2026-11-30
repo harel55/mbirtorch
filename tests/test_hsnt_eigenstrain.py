@@ -8,6 +8,14 @@ def _box(n=12):
     return w
 
 
+def _small_box():
+    """A smaller body (side 8), for the tests that run many elastic solves."""
+    import torch
+    w = torch.zeros(8, 8, 8, dtype=torch.float64)
+    w[1:7, 2:6, 1:7] = 1.0
+    return w
+
+
 def test_uniform_eigenstrain_is_stress_free():
     """A uniform eigenstrain over a free body only expands it: the elastic strain is zero."""
     import torch
@@ -152,3 +160,88 @@ def test_noise_bounds_match_dense_traces():
         for key, exact in (('crb', crb), ('bayes', bayes), ('map_noise', mapn)):
             assert abs(est[comp][key] / float(exact) ** 0.5 - 1) < 0.08, (comp, key, est[comp][key], float(exact) ** 0.5)
     assert est['cg_residual'] < 1e-8
+
+
+def test_diagonal_basis_adjoint_and_column_norms():
+    """A diagonal CoarseBasis gives zero shears, its adjoint is its transpose, and its probed column norms match."""
+    import itertools
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import CoarseBasis
+    g = torch.Generator().manual_seed(4)
+    for spacing in (1, 2):
+        B = CoarseBasis(7, spacing, diagonal=True)
+        assert B.shape()[-1] == 3
+        c = torch.randn(B.shape(), generator=g, dtype=torch.float64)
+        z = torch.randn(7, 7, 7, 6, generator=g, dtype=torch.float64)
+        e = B.apply(c)
+        assert float(e[..., 3:].abs().max()) == 0.0
+        assert abs(float((e * z).sum()) - float((c * B.adjoint(z)).sum())) < 1e-9 * float(e.norm() * z.norm())
+    B = CoarseBasis(7, 2, diagonal=True)
+    w = torch.linspace(0.5, 2.0, 7 ** 3 * 6, dtype=torch.float64).reshape(7, 7, 7, 6)
+    fn = lambda c: w * B.apply(c)
+    want = torch.zeros(B.shape(), dtype=torch.float64)
+    for idx in itertools.product(*(range(k) for k in B.shape())):
+        e = torch.zeros(B.shape(), dtype=torch.float64); e[idx] = 1
+        want[idx] = (fn(e) ** 2).sum()
+    assert torch.allclose(B.column_norms(fn), want, rtol=1e-10, atol=1e-12)
+
+
+def test_body_differences_adjoint():
+    """The differences restricted to pairs inside a body and their transpose agree, and pairs that leave the body are zero."""
+    import torch
+    from mbirtorch.hsnt.strain.tomo import _grid_differences, _grid_differences_adjoint, body_pairs
+    gen = torch.Generator().manual_seed(5)
+    body = _box(12) > 0
+    pairs = body_pairs(body)
+    c = torch.randn(12, 12, 12, 6, generator=gen, dtype=torch.float64)
+    d = _grid_differences(c, pairs)
+    g = torch.randn(d.shape, generator=gen, dtype=torch.float64)
+    assert torch.allclose((d * g).sum(), (c * _grid_differences_adjoint(g, c.shape, pairs)).sum())
+    outside = c.clone(); outside[~body] = 7.0                  # values outside the body do not change the differences
+    assert torch.equal(_grid_differences(outside, pairs), d)
+
+
+def test_strain_prior_gradient_matches_finite_difference():
+    """The smoothness prior on the elastic strain, rho |D S U c|^2, has the gradient 2 rho U^T S^T D^T D S U c that
+    eigenstrain_step uses (checked by a central difference along a random direction)."""
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import EigenstrainMap, CoarseBasis
+    from mbirtorch.hsnt.strain.tomo import _grid_differences, _grid_differences_adjoint, body_pairs
+    w = _small_box()
+    M = EigenstrainMap(w, 0.3, tol=1e-9)
+    for diagonal in (False, True):
+        B = CoarseBasis(8, 4, diagonal=diagonal)
+        pairs = body_pairs(w > 0); rho = 0.7
+        f = lambda c: rho * float((_grid_differences(M.apply(B.apply(c)), pairs) ** 2).sum())
+        grad = lambda c: 2 * rho * B.adjoint(M.adjoint(_grid_differences_adjoint(
+            _grid_differences(M.apply(B.apply(c)), pairs), (8, 8, 8, 6), pairs)))
+        gen = torch.Generator().manual_seed(6)
+        c = 1e-3 * torch.randn(B.shape(), generator=gen, dtype=torch.float64)
+        v = torch.randn(B.shape(), generator=gen, dtype=torch.float64)
+        h = 1e-4
+        fd = (f(c + h * v) - f(c - h * v)) / (2 * h)
+        an = float((grad(c) * v).sum())
+        assert abs(fd - an) < 1e-5 * abs(an), (diagonal, fd, an)
+
+
+def test_projection_keeps_a_strain_in_the_range():
+    """The projection's least squares (TomoFit._eigen_fit) returns a strain in the map's range unchanged, stops at its
+    tolerance, and reports the iterations and the residual. A dense random map with a null space stands in for the
+    elastic map, which the other tests check."""
+    import types
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import CoarseBasis
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    gen = torch.Generator().manual_seed(7)
+    n = 4
+    B = CoarseBasis(n, 1)
+    k = n ** 3 * 6
+    A = torch.randn(k, k // 2, generator=gen, dtype=torch.float64)
+    A = A @ torch.randn(k // 2, k, generator=gen, dtype=torch.float64) / k      # rank k / 2, like the elastic map
+    emap = types.SimpleNamespace(apply=lambda e: (A @ e.reshape(-1)).reshape(e.shape),
+                                 adjoint=lambda g: (A.T @ g.reshape(-1)).reshape(g.shape))
+    T = emap.apply(torch.randn(B.shape(), generator=gen, dtype=torch.float64))
+    info = {}
+    c = TomoFit._eigen_fit(emap, B, T, 2000, 1e-8, info)
+    assert info['iters'] < 2000 and info['normal_residual'] <= 1e-8
+    assert float((emap.apply(c) - T).norm()) < 1e-5 * float(T.norm())

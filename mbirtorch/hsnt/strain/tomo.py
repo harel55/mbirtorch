@@ -94,6 +94,8 @@ STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sam
 STRESSFN_MULTIPLIER = False    # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
 STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only the diagonal of Phi) instead of all six entries
 EIGEN_INIT_CG_ITERS = 40        # eigenstrain_step: conjugate-gradient iterations of the least-squares start from the strain
+EIGEN_PROJECT_CG_ITERS = 400    # eigen_project: conjugate-gradient iterations of the projection, at most
+EIGEN_PROJECT_TOL = 1e-3        # ... until the normal equations' residual falls below this fraction of its start
 CURVATURE_MODES = 24            # strain_curvature_modes: the smallest eigenpairs returned
 CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reorthogonalization)
 CURVATURE_POWER_STEPS = 40      # ... after this many power steps for the largest eigenvalue (the spectral shift)
@@ -163,24 +165,36 @@ def _view_offset_body(body):
 
 
 
-def _grid_differences(c):
+def _grid_differences(c, pairs=None):
     """The differences of neighbouring coefficients along each grid axis of c (m, m, m, C), flattened and joined (the
-    eigenstrain step's smoothness prior)."""
-    return torch.cat([(c[1:] - c[:-1]).reshape(-1), (c[:, 1:] - c[:, :-1]).reshape(-1),
-                      (c[:, :, 1:] - c[:, :, :-1]).reshape(-1)])
+    eigenstrain step's smoothness prior). With pairs (body_pairs), only the differences between two voxels of the body
+    are kept, and the others are zero."""
+    d = [c[1:] - c[:-1], c[:, 1:] - c[:, :-1], c[:, :, 1:] - c[:, :, :-1]]
+    if pairs is not None:
+        d = [x * p[..., None] for x, p in zip(d, pairs)]
+    return torch.cat([x.reshape(-1) for x in d])
 
 
-def _grid_differences_adjoint(g, shape):
-    """The transpose of _grid_differences at g, for coefficients of the given shape (m, m, m, C)."""
+def _grid_differences_adjoint(g, shape, pairs=None):
+    """The transpose of _grid_differences at g, for coefficients of the given shape (m, m, m, C), with the same pairs."""
     m, C = shape[0], shape[-1]
     k = (m - 1) * m * m * C
     out = torch.zeros(shape, device=g.device, dtype=g.dtype)
     for axis in range(3):
         d = g[axis * k:(axis + 1) * k].reshape(*[m - 1 if a == axis else m for a in range(3)], C)
+        if pairs is not None:
+            d = d * pairs[axis][..., None]
         lo = [slice(None)] * 3; hi = [slice(None)] * 3
         lo[axis] = slice(0, m - 1); hi[axis] = slice(1, m)
         out[tuple(lo)] -= d; out[tuple(hi)] += d
     return out
+
+
+def body_pairs(body):
+    """For each grid axis, a boolean mask that says whether both voxels of each neighbouring pair are in the body
+    (n, n, n). _grid_differences takes these masks as its pairs."""
+    b = body.bool()
+    return (b[1:] & b[:-1], b[:, 1:] & b[:, :-1], b[:, :, 1:] & b[:, :, :-1])
 
 class MultiAxisModelWithViewOffsets(MultiAxisParallelModel):
     """A MultiAxisParallelModel whose views each have their own detector channel offset. Its view parameters ('angles',
@@ -2580,17 +2594,24 @@ class TomoFit:
         return moved
 
     @staticmethod
-    def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS):
+    def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS, tol=0.0, info=None):
         """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by `iters`
-        conjugate-gradient iterations on the normal equations from zero. Zero when T is zero."""
+        conjugate-gradient iterations on the normal equations from zero. Zero when T is zero. The iterations stop early
+        when the normal equations' residual falls below tol times its starting value. A dict passed as info receives
+        the iterations run and that relative residual."""
         A = lambda c: emap.apply(basis.apply(c)); At = lambda g: basis.adjoint(emap.adjoint(g))
         c = torch.zeros(basis.shape(), device=T.device, dtype=torch.float64)
-        r = At(T); d = r.clone(); rr = float((r * r).sum())
-        for _ in range(iters):
-            if not rr > 0:
+        r = At(T); d = r.clone(); rr = float((r * r).sum()); rr0 = rr
+        k = 0
+        for k in range(iters):
+            if not rr > tol ** 2 * rr0:
                 break
             q = At(A(d)); al = rr / float((d * q).sum()); c = c + al * d; r = r - al * q
             rn = float((r * r).sum()); d = r + rn / rr * d; rr = rn
+        else:
+            k = iters
+        if info is not None:
+            info.update(iters=k, normal_residual=math.sqrt(rr / rr0) if rr0 > 0 else 0.0)
         return c
 
     @staticmethod
@@ -2609,15 +2630,17 @@ class TomoFit:
 
     @torch.no_grad()
     def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None,
-                          Q=None, Qt=None, rho_q=0.0):
+                          Q=None, Qt=None, rho_q=0.0, S=None, St=None, rho_s=0.0):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
         (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
         is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
         col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
         approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
         curvature product. With Q (a linear map on the coefficients, Qt its transpose), the penalty rho_q |Q c|^2 is added
-        as well (a smoothness prior; its curvature is left out of the preconditioner). Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
-        objective's decrease."""
+        as well (a smoothness prior; its curvature is left out of the preconditioner). With S (a linear map on the strain
+        (n, n, n, R, 6), St its transpose), the penalty rho_s |S J c|^2 on the strain is added (a smoothness prior on the
+        strain; the preconditioner counts its curvature with the data's). Sets self.E and self.last_eigen. Returns the
+        Newton decrement per coefficient and the objective's decrease."""
         fit, R = self.fit, self.R
         V = self.V
         sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD    # the attribute eigen_ridge_sd overrides it
@@ -2641,7 +2664,8 @@ class TomoFit:
         gT = G[:, 2 * R:] if self.anisotropic else None
         bU = self._back(G[:, :R], G[:, R:2 * R], gT)[1]
         c = state['c']
-        g_c = Jt(V[..., None] * bU) + 2 * ridge * c
+        Sc = S(state['Jc'].double()) if S is not None else None
+        g_c = Jt(V[..., None] * bU + (0 if S is None else 2 * rho_s * St(Sc))) + 2 * ridge * c
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
         Qc = Q(c) if Q is not None else None
@@ -2653,7 +2677,7 @@ class TomoFit:
             z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
             y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
             hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
-            Hd = Jt(V[..., None] * hU) + 2 * ridge * d
+            Hd = Jt(V[..., None] * hU + (0 if S is None else 2 * rho_s * St(S(Jd.double())))) + 2 * ridge * d
             Pd = None
             if P is not None:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
@@ -2687,7 +2711,9 @@ class TomoFit:
         s0 = 0.0 if shift is None else shift
         pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
         Qx = Q(x) if Q is not None else None
-        pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
+        pen_q = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
+        Sx = S(Jx.double()) if S is not None else None
+        pen = pen_q if S is None else (lambda al: pen_q(al) + rho_s * float(((Sc + al * Sx) ** 2).sum()))
         obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
         l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
         tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
@@ -2841,7 +2867,9 @@ class TomoFit:
         are not used. The first step starts from the
         least-squares fit of the current strain. With the attribute eigen_smooth_sd set, a smoothness prior on the
         coefficients is added: the sum of squared differences of neighbouring grid coefficients over 2 eigen_smooth_sd^2
-        (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
+        (fixed strength, so the data outweigh it as the counts grow). With the attribute eigen_smooth_strain True as well,
+        the prior acts on the elastic strain instead: the squared differences of neighbouring voxels' strains inside the
+        body over 2 eigen_smooth_sd^2, so eigenstrains that cause no stress are not penalized. The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
         unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
@@ -2861,13 +2889,18 @@ class TomoFit:
             if state.get('col_J') is None:
                 state['col_J'] = basis.column_norms(lambda c: emap.apply(basis.apply(c)))
             col_J = state['col_J']
-        P = Pt = None; rho = 0.0
+        P = Pt = S = St = None; rho = 0.0
         sd = getattr(self, 'eigen_smooth_sd', None)
-        if sd:                                                    # a fixed smoothness prior on the coefficients
-            shape = basis.shape()
-            P, Pt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+        if sd:                                                    # a fixed smoothness prior
             rho = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
-        out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
+            if getattr(self, 'eigen_smooth_strain', False):       # on the elastic strain, inside the body
+                pairs = body_pairs(emap.w > 0); n = emap.n
+                S = lambda e: _grid_differences(e[..., 0, :], pairs)
+                St = lambda g: _grid_differences_adjoint(g, (n, n, n, 6), pairs)[..., None, :]
+            else:                                                 # on the coefficients
+                shape = basis.shape()
+                P, Pt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+        out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J, S=S, St=St, rho_s=rho)
         self.last_eigen['elastic_iters'] = dict(emap.last_iters)
         return out
 
@@ -3023,7 +3056,11 @@ class TomoFit:
         scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
         ssd = getattr(self, 'eigen_smooth_sd', None)
         Q = Qt = None
-        if ssd:
+        if ssd and getattr(self, 'eigen_smooth_strain', False):   # the prior on the elastic strain (eigenstrain_step)
+            pairs = body_pairs(emap.w > 0); n = emap.n
+            Q = lambda c: _grid_differences(emap.apply(basis.apply(c)), pairs)
+            Qt = lambda q: basis.adjoint(emap.adjoint(_grid_differences_adjoint(q, (n, n, n, 6), pairs)))
+        elif ssd:
             Q, Qt = _grid_differences, (lambda q: _grid_differences_adjoint(q, shape))
         g = torch.Generator(device=self.V.device).manual_seed(CURVATURE_SEED)
         return _noise_bounds(H, lambda e: basis.adjoint(emap.adjoint(e)),
@@ -3040,6 +3077,22 @@ class TomoFit:
         `iters` conjugate-gradient iterations."""
         state = self._eigen_state(spacing)
         return self._eigen_fit(state['map'], state['basis'], E.to(self.V.device).double(), iters)
+
+    def eigen_project(self, E, spacing, iters=EIGEN_PROJECT_CG_ITERS, tol=EIGEN_PROJECT_TOL):
+        """The least-squares projection of the strain E (n, n, n, 6) onto the strains that an eigenstrain on a grid
+        `spacing` voxels apart produces on the current map. These strains are in equilibrium and free of traction (with
+        spacing 1, they are all such strains on the voxel grid). Use it to turn a per-voxel strain into a physically
+        admissible one without further data steps. The conjugate gradients run until their relative residual falls
+        below tol, for at most iters iterations. Returns the projected strain (n, n, n, 6) and a dict with the
+        iterations, that residual, and the relative distance |projection - E| / |E| inside the body."""
+        state = self._eigen_state(spacing)
+        emap, basis = state['map'], state['basis']
+        inside = (emap.w > 0)[..., None]
+        T = E.to(self.V.device).double() * inside
+        info = {}
+        P = emap.apply(basis.apply(self._eigen_fit(emap, basis, T, iters, tol, info)))
+        info['distance'] = float((P - T).norm() / T.norm().clamp_min(1e-300))
+        return P, info
 
     def support_mask(self):
         """(n, n, n, R, 1): where each material's strain is free (its 3 x 3 x 3 mean density above SUPPORT_REL of the
