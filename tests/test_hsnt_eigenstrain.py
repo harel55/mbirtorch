@@ -118,3 +118,37 @@ def test_grid_differences_adjoint():
     d = _grid_differences(c)
     g = torch.randn(d.shape, generator=gen, dtype=torch.float64)
     assert torch.allclose((d * g).sum(), (c * _grid_differences_adjoint(g, c.shape)).sum())
+
+
+def test_speed_options_keep_the_solutions():
+    """The elastic map's speed options (warm starts, the coarsest grid's direct solve, the fused stencil and a float64
+    preconditioner) give the same strains as the defaults to the solver's tolerance, and the direct coarse operator
+    equals the coarse stencil."""
+    import torch
+    import mbirtorch.hsnt.strain.eigenstrain as eig
+
+    w = torch.zeros(16, 16, 16, dtype=torch.float64)
+    w[3:13, 2:14, 4:11] = 1.0
+    ref = eig.EigenstrainMap(w, 0.3, tol=1e-11)
+    g = torch.Generator().manual_seed(4)
+    es = [torch.randn(16, 16, 16, 6, generator=g, dtype=torch.float64) * (w > 0)[..., None] for _ in range(3)]
+    es.append(es[0] + 0.01 * es[1])                          # a right-hand side near an earlier one
+    want = [ref.apply(e) for e in es]
+    L = ref.levels[-1]
+    x = torch.randn(L.n + 1, L.n + 1, L.n + 1, 3, generator=g).to(L.S.dtype)
+    Kx = L.K(x)
+    assert float((L.dense().to(x.dtype) @ x.reshape(-1) - Kx.reshape(-1)).norm()) < 1e-5 * float(Kx.norm())
+    tol = 1e-6
+    options = [dict(warm='none'), dict(warm='span'), dict(coarse_direct=True), dict(mg_dtype=torch.float64)]
+    for kw in options:
+        M = eig.EigenstrainMap(w, 0.3, tol=tol, **kw)
+        for e, y in zip(es, want):
+            assert float((M.apply(e) - y).norm()) < 100 * tol * float(y.norm()), kw
+            ya = ref.adjoint(e)
+            assert float((M.adjoint(e) - ya).norm()) < 100 * tol * float(ya.norm()), kw
+    held = eig.STENCIL_FUSED
+    try:
+        eig.STENCIL_FUSED = True
+        assert float((L.K(x) - Kx).norm()) < 1e-5 * float(Kx.norm())
+    finally:
+        eig.STENCIL_FUSED = held

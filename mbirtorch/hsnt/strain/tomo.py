@@ -159,6 +159,17 @@ def _view_offset_body(body):
     return _VIEW_OFFSET_BODIES[body]
 
 
+def _elastic_profile(emap, before, t0):
+    """The cost of one eigenstrain step for its diagnostics: the elastic solves of the map emap since its counts were
+    `before`, their conjugate-gradient iterations and seconds, and the step's seconds since t0."""
+    if emap.device.type == 'cuda':
+        torch.cuda.synchronize(emap.device)
+    step = time.perf_counter() - t0
+    solves, iters = emap.stats['solves'] - before['solves'], emap.stats['iters'] - before['iters']
+    sec = emap.stats['seconds'] - before['seconds']
+    return dict(elastic_solves=solves, elastic_cg_iters=iters, elastic_seconds=sec, step_seconds=step,
+                elastic_share=sec / step if step > 0 else 0.0)
+
 
 def _grid_differences(c):
     """The differences of neighbouring coefficients along each grid axis of c (m, m, m, C), flattened and joined (the
@@ -2779,7 +2790,8 @@ class TomoFit:
         if state is None or state['key'] != key:                  # a new map when the mask, the spacing or (with
             #                                                       eigen_refresh) the weights change
             basis = CoarseBasis(v.shape[0], spacing, device=v.device)
-            emap = EigenstrainMap(w.double(), float(self.elastic[0][1]), tol=EIGEN_SOLVE_TOL)
+            emap = EigenstrainMap(w.double(), float(self.elastic[0][1]), tol=EIGEN_SOLVE_TOL,
+                                  **(getattr(self, 'eigen_map_options', None) or {}))
             if state is not None and state['c'].shape == basis.shape():
                 c = state['c']
             else:                                                 # the least-squares fit of the current strain
@@ -2802,14 +2814,19 @@ class TomoFit:
         (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
-        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
+        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. The attribute
+        eigen_map_options (a dict) passes speed options to EigenstrainMap. last_eigen reports the step's elastic solves,
+        their conjugate-gradient iterations and seconds, and the step's seconds. One material only. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease."""
         if self.R != 1 or self.elastic is None:
             raise ValueError('eigenstrain_step needs one material with elastic constants')
         fit, R = self.fit, self.R
         V = self.V
+        t0 = time.perf_counter()
+        held = getattr(self, '_eigen', None)
         state = self._eigen_state(spacing)
         basis, emap = state['basis'], state['map']
+        before = dict(emap.stats) if held is not None and held['map'] is emap else dict(solves=0, iters=0, seconds=0.0)
         J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
@@ -2827,6 +2844,7 @@ class TomoFit:
             rho = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
         out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
         self.last_eigen['elastic_iters'] = dict(emap.last_iters)
+        self.last_eigen.update(_elastic_profile(emap, before, t0))
         return out
 
     @torch.no_grad()
