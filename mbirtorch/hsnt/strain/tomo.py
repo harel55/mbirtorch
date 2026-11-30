@@ -93,6 +93,8 @@ EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative
 STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus)
 STRESSFN_MULTIPLIER = False    # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
 STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only the diagonal of Phi) instead of all six entries
+STRESSFN_PRECOND = 'diag'       # stressfn_step: the conjugate gradients' preconditioner: 'none', 'diag' (the curvature's
+                                # approximate diagonal) or 'fft' (the inverse of the stress function's normal operator)
 EIGEN_INIT_CG_ITERS = 40        # eigenstrain_step: conjugate-gradient iterations of the least-squares start from the strain
 CURVATURE_MODES = 24            # strain_curvature_modes: the smallest eigenpairs returned
 CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reorthogonalization)
@@ -2565,21 +2567,29 @@ class TomoFit:
             rn = float((r * r).sum()); d = r + rn / rr * d; rr = rn
         return c
 
+    def _coef_ridge(self):
+        """The weight of the coefficient step's weak ridge on the coefficients (EIGEN_RIDGE_SD, or the attribute
+        eigen_ridge_sd)."""
+        sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD
+        return float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
+
     @torch.no_grad()
     def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None,
-                          Q=None, Qt=None, rho_q=0.0):
+                          Q=None, Qt=None, rho_q=0.0, make_precond=None):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
         (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
         is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
         col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
         approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
         curvature product. With Q (a linear map on the coefficients, Qt its transpose), the penalty rho_q |Q c|^2 is added
-        as well (a smoothness prior; its curvature is left out of the preconditioner). Sets self.E and self.last_eigen. Returns the Newton decrement per coefficient and the
-        objective's decrease."""
+        as well (a smoothness prior; its curvature is left out of the preconditioner). With make_precond (and col_J), the
+        preconditioner is make_precond(factor, diagonal) in place of the diagonal: a function from a residual to its
+        preconditioned residual. With the attribute coef_cg_trace True, last_eigen also holds each iteration's relative residual and the
+        quadratic model's decrease, the step length and the update's factor (cg_trace). Sets self.E and self.last_eigen. Returns the Newton decrement per
+        coefficient and the objective's decrease."""
         fit, R = self.fit, self.R
         V = self.V
-        sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD    # the attribute eigen_ridge_sd overrides it
-        ridge = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
+        ridge = self._coef_ridge()
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
         if P is not None and state.get('Pc') is None:
@@ -2628,10 +2638,11 @@ class TomoFit:
             data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv)) - (0 if Q is None else 2 * rho_q * Qt(Q(v)))
             delta = max(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), 0.0)
             diag = delta * col_J + 2 * ridge + (0 if col_P is None else 2 * rho * col_P)
-            Minv = 1.0 / diag
+            Minv = (lambda r_, d_=diag: r_ / d_) if make_precond is None else make_precond(delta, diag)
         x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); Px = None if P is None else torch.zeros_like(Pc)
-        r = -g_c; z = r if Minv is None else Minv * r; dd = z.clone()
+        r = -g_c; z = r if Minv is None else Minv(r); dd = z.clone()
         rz = float((r * z).sum()); rr0 = float((r * r).sum()); rr = rr0
+        trace = [] if getattr(self, 'coef_cg_trace', False) else None
         for _ in range(cg_iters):
             if not rz > 0 or rr <= 1e-12 * rr0:
                 break
@@ -2639,8 +2650,11 @@ class TomoFit:
             x = x + a * dd; Jx = Jx + a * Jd
             if P is not None:
                 Px = Px + a * Pd
-            r = r - a * q; z = r if Minv is None else Minv * r
-            rz_new = float((r * z).sum()); dd = z + (rz_new / rz) * dd; rz = rz_new; rr = float((r * r).sum())
+            r = r - a * q; z = r if Minv is None else Minv(r)
+            rz_new = float((r * z).sum()); beta = rz_new / rz
+            dd = z + beta * dd; rz = rz_new; rr = float((r * r).sum())
+            if trace is not None:
+                trace.append((math.sqrt(rr / max(rr0, 1e-300)), float(-(g_c * x).sum()), a, beta))
         dec = float(-(g_c * x).sum())
         s0 = 0.0 if shift is None else shift
         pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
@@ -2657,6 +2671,8 @@ class TomoFit:
                 tried[a_star] = obj(a_star)
         alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
         self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)))
+        if trace is not None:
+            self.last_eigen['cg_trace'] = trace
         if l_best < l0:
             state['c'] = c + alpha * x; state['Jc'] = Jc + alpha * Jx
             if P is not None:
@@ -2688,7 +2704,12 @@ class TomoFit:
         (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
         surface free of traction. The sample's shape and holes need no special treatment. Use it like
         eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
-        coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface."""
+        coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface. The
+        attribute stressfn_precond (STRESSFN_PRECOND by default) picks the conjugate gradients' preconditioner: 'none',
+        'diag' (the curvature's approximate diagonal) or 'fft' (the exact inverse, by FFT, of the curvature of a
+        sample that fills the grid, with the data taken as one factor times the strain's squared norm). On a laptop
+        coupon (2026-11-30), 'fft' halved the first step's error but did not speed up the later steps. With the default
+        penalty, none of the three makes the conjugate gradients converge."""
         from .stressfn import StressFunctionMap
         if self.R != 1 or self.elastic is None:
             raise ValueError('stressfn_step needs one material with elastic constants')
@@ -2732,13 +2753,32 @@ class TomoFit:
             shape = smap.shape()
             Q, Qt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
             rho_q = scale * 0.5 / ssd ** 2
+        kind = getattr(self, 'stressfn_precond', None) or STRESSFN_PRECOND
+        if kind not in ('none', 'diag', 'fft'):
+            raise ValueError(f'stressfn_precond must be none, diag or fft, not {kind!r}')
+        col_J, col_P = (None, None) if kind == 'none' else (state['col_J'], state['col_P'])
+        make = self._stressfn_fft_precond(state) if kind == 'fft' else None
         out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
-                                     col_J=state['col_J'], col_P=state['col_P'], shift=shift, Q=Q, Qt=Qt, rho_q=rho_q)
+                                     col_J=col_J, col_P=col_P, shift=shift, Q=Q, Qt=Qt, rho_q=rho_q, make_precond=make)
         if multiplier:                                            # the multiplier update: the shift collects the traction
             state['shift'] = state['Pc'] if shift is None else shift + state['Pc']
         n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
         return out
+
+    def _stressfn_fft_precond(self, state):
+        """The FFT preconditioner of stressfn_step (stressfn_precond 'fft'), as _coefficient_step's make_precond: the
+        exact inverse of factor x the normal operator of a sample that fills the grid plus the ridge, applied by FFT."""
+        smap = state['map']
+        if state.get('symbol') is None:                           # once per map
+            state['symbol'] = smap.normal_symbol()
+        S, ridge = state['symbol'], self._coef_ridge()
+        eye = torch.eye(S.shape[-1], device=S.device, dtype=S.dtype)
+
+        def make(delta, diag):
+            inv = torch.linalg.inv(delta * S + 2 * ridge * eye)
+            return lambda r: smap.fft_apply(inv, r)
+        return make
 
     def _largest_piece(self, w):
         """The stiffness weights w (n, n, n) kept only on their largest face-connected piece. A piece that touches no
