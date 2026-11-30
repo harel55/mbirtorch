@@ -2689,13 +2689,16 @@ class TomoFit:
     def stressfn_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
         """One Gauss-Newton step of the strain parametrized by a stress function on cubic B-splines `spacing` voxels
         apart over the whole grid (stressfn.StressFunctionMap): the stress is in equilibrium inside the sample by
-        construction, and a penalty (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
+        construction (with the attribute stressfn_match, on the eigenstrain's body: voxels filled at least
+        EIGEN_MIN_FILL of the median, the largest connected piece, stiffness weighted by the fill), and a penalty
+        (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
         surface free of traction. The sample's shape and holes need no special treatment. Use it like
         eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
         coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface.
 
         With several materials, each material has its own stress function on its own voxels, with its own Poisson's
-        ratio and its own traction penalty (and multipliers). The coefficients are (R, m, m, m, C), one block per
+        ratio and its own traction penalty (and multipliers). With stressfn_match, each material uses its own
+        eigenstrain body and fill weights. The coefficients are (R, m, m, m, C), one block per
         material, and one step solves all blocks together, since rays that cross several materials couple them.
         Materials are treated as separate bodies: a face between two materials gets no bonding condition. When two
         materials' voxels touch, a warning says so once, and the step treats them as separate anyway."""
@@ -2704,14 +2707,18 @@ class TomoFit:
             raise ValueError('stressfn_step needs elastic constants')
         R = self.R
         own = self.material_voxels()
+        weights = None
+        if getattr(self, 'stressfn_match', False):              # each material's eigenstrain body and stiffness weights
+            weights = self._stiffness_weights(own)
+            own = torch.stack([w > 0 for w in weights], -1)
         key = (hash(own.cpu().numpy().tobytes()), int(spacing))
         state = getattr(self, '_stressfn', None)
         if state is None or state['key'] != key:
             self._eq_inside = own
             self._refresh_plane_fit_normal(own.any(-1))
             self._warn_touching([own[..., r] for r in range(R)])
-            maps = [StressFunctionMap(own[..., r], spacing, float(self.elastic[r][1]), diagonal=STRESSFN_DIAGONAL)
-                    for r in range(R)]
+            maps = [StressFunctionMap(own[..., r], spacing, float(self.elastic[r][1]), diagonal=STRESSFN_DIAGONAL,
+                                      weights=None if weights is None else weights[r]) for r in range(R)]
             shape = (R,) + tuple(maps[0].shape())
             A = lambda c: _stack_blocks([smap.apply(c[r]) for r, smap in enumerate(maps)], -2)
             At = lambda g: _stack_blocks([smap.adjoint(g[..., r, :].double()) for r, smap in enumerate(maps)])
@@ -2823,6 +2830,20 @@ class TomoFit:
                   flush=True)
         return w * keep
 
+    def _stiffness_weights(self, own_all):
+        """Each material's stiffness weights for the eigenstrain map (and for stressfn_match), a list of (n, n, n), from
+        the material's own voxels own_all (n, n, n, R): its volume fraction over its median on those voxels, clipped to
+        [0, 1], zero below EIGEN_MIN_FILL, and kept only on its largest connected piece."""
+        ws = []
+        for r in range(own_all.shape[-1]):
+            own = own_all[..., r]
+            v = self.V.detach()[..., r]
+            typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
+            fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
+            w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
+            ws.append(self._largest_piece(w, r))                  # islands would make the elastic problem singular
+        return ws
+
     def _eigen_state(self, spacing):
         """The eigenstrain maps (one per material, None for a material with no stiff voxels), their shared basis and the
         coefficients (R, m, m, m, 6) (self._eigen), built when the masks, the spacing or (with eigen_refresh) the
@@ -2831,14 +2852,7 @@ class TomoFit:
         from .eigenstrain import EigenstrainMap, CoarseBasis
         V, R = self.V, self.R
         own_all = self.material_voxels()
-        ws = []
-        for r in range(R):                                        # each material's stiffness weights, from its own voxels
-            own = own_all[..., r]
-            v = V.detach()[..., r]
-            typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
-            fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
-            w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
-            ws.append(self._largest_piece(w, r))                  # islands would make the elastic problem singular
+        ws = self._stiffness_weights(own_all)
         key = (hash(own_all.cpu().numpy().tobytes()), int(spacing))
         if getattr(self, 'eigen_refresh', False):                 # the maps also follow the stiffness weights
             key = key + tuple(hash(w.cpu().numpy().tobytes()) for w in ws)

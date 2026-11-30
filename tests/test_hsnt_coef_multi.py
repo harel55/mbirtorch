@@ -15,6 +15,7 @@ ELASTIC = [(211e9, 0.29), (200e9, 0.31)]             # each material's Young's m
 BLOCKS = [(slice(2, 6), slice(2, 10), slice(2, 10)),  # each material's voxels; a one-voxel gap keeps them apart
           (slice(7, 10), slice(3, 10), slice(2, 9))]
 FILL = 0.05                                          # the volume fraction in each block
+PARTIAL_FILL = 0.7                                   # a partly filled layer's volume fraction, relative to FILL (above EIGEN_MIN_FILL)
 STRAIN_SD = 1e-4                                     # the random starting strain's standard deviation
 SMOOTH_SD = 1e-3                                     # the coefficients' smoothness prior, when a test turns it on
 CG_ITERS = 8                                         # conjugate-gradient iterations of each coefficient step
@@ -82,19 +83,31 @@ def test_eigen_blocks_match_single_material():
         assert float((E2[..., r, :] - E1).norm() / E1.norm()) < SOLVE_REL * EIGEN_SOLVE_TOL
 
 
-def test_stressfn_blocks_match_single_material():
+@pytest.mark.parametrize('match', [False, True])
+def test_stressfn_blocks_match_single_material(match):
     """Each material's strain and surface traction under the two-material stress function equal the one-material
-    ones of that block alone."""
-    st2 = _stressfn_ops(_fit([0, 1]))
+    ones of that block alone. With stressfn_match, each block uses its own fill weights: one face layer of each block
+    is partly filled, so the weights differ from one there."""
+    def build(materials):
+        tf = _fit(materials)
+        tf.stressfn_match = match
+        with torch.no_grad():
+            for k, r in enumerate(materials):
+                sl = BLOCKS[r]
+                tf.V[(slice(sl[0].start, sl[0].start + 1),) + sl[1:] + (k,)] *= PARTIAL_FILL
+        return _stressfn_ops(tf)
+    st2 = build([0, 1])
     gen = torch.Generator().manual_seed(2)
     c = STRAIN_SD * torch.randn(st2['c'].shape, generator=gen, dtype=torch.float64)
     E2, T2 = st2['A'](c), st2['P'](c)
     for r in range(2):
-        st1 = _stressfn_ops(_fit([r]))
+        st1 = build([r])
         E1, T1 = st1['A'](c[r][None]), st1['P'](c[r][None])
         assert _rel(E2[..., r, :], E1[..., 0, :]) < SAME_TOL
         assert float(T1.abs().max()) > 0
         assert _rel(T2[..., r, :], T1[..., 0, :]) < SAME_TOL
+        if match:                                 # the map holds 1 / w, which is above one in the partly filled layer
+            assert not torch.equal(st1['maps'][0].body, (st1['maps'][0].body > 0).to(st1['maps'][0].body.dtype))
 
 
 @pytest.mark.parametrize('kind', ['eigen', 'stressfn'])
