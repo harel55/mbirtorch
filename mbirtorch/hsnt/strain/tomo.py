@@ -159,6 +159,26 @@ def _view_offset_body(body):
     return _VIEW_OFFSET_BODIES[body]
 
 
+
+def _grid_differences(c):
+    """The differences of neighbouring coefficients along each grid axis of c (m, m, m, C), flattened and joined (the
+    eigenstrain step's smoothness prior)."""
+    return torch.cat([(c[1:] - c[:-1]).reshape(-1), (c[:, 1:] - c[:, :-1]).reshape(-1),
+                      (c[:, :, 1:] - c[:, :, :-1]).reshape(-1)])
+
+
+def _grid_differences_adjoint(g, shape):
+    """The transpose of _grid_differences at g, for coefficients of the given shape (m, m, m, C)."""
+    m, C = shape[0], shape[-1]
+    k = (m - 1) * m * m * C
+    out = torch.zeros(shape, device=g.device, dtype=g.dtype)
+    for axis in range(3):
+        d = g[axis * k:(axis + 1) * k].reshape(*[m - 1 if a == axis else m for a in range(3)], C)
+        lo = [slice(None)] * 3; hi = [slice(None)] * 3
+        lo[axis] = slice(0, m - 1); hi[axis] = slice(1, m)
+        out[tuple(lo)] -= d; out[tuple(hi)] += d
+    return out
+
 class MultiAxisModelWithViewOffsets(MultiAxisParallelModel):
     """A MultiAxisParallelModel whose views each have their own detector channel offset. Its view parameters ('angles',
     shape (views, 3)) hold each view's azimuth, elevation and channel offset. A view's channel offset adds to the
@@ -2724,7 +2744,9 @@ class TomoFit:
         fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
         the coefficients (EIGEN_RIDGE_SD, or the attribute eigen_ridge_sd) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
         are not used. The first step starts from the
-        least-squares fit of the current strain (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
+        least-squares fit of the current strain. With the attribute eigen_smooth_sd set, a smoothness prior on the
+        coefficients is added: the sum of squared differences of neighbouring grid coefficients over 2 eigen_smooth_sd^2
+        (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
         unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
@@ -2744,7 +2766,13 @@ class TomoFit:
             if state.get('col_J') is None:
                 state['col_J'] = basis.column_norms(lambda c: emap.apply(basis.apply(c)))
             col_J = state['col_J']
-        out = self._coefficient_step(state, J, Jt, cg_iters, col_J=col_J)
+        P = Pt = None; rho = 0.0
+        sd = getattr(self, 'eigen_smooth_sd', None)
+        if sd:                                                    # a fixed smoothness prior on the coefficients
+            shape = basis.shape()
+            P, Pt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+            rho = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
+        out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
         self.last_eigen['elastic_iters'] = dict(emap.last_iters)
         return out
 

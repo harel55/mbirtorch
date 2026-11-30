@@ -107,3 +107,14 @@ def test_coarse_basis_column_norms_match_brute_force():
         e = torch.zeros(basis.shape(), dtype=torch.float64); e[idx] = 1
         want[idx] = (fn(e) ** 2).sum()
     assert torch.allclose(got, want, rtol=1e-10, atol=1e-12)
+
+
+def test_grid_differences_adjoint():
+    """The smoothness prior's difference operator and its transpose agree: <D c, g> = <c, D^T g>."""
+    import torch
+    from mbirtorch.hsnt.strain.tomo import _grid_differences, _grid_differences_adjoint
+    gen = torch.Generator().manual_seed(0)
+    c = torch.randn(5, 5, 5, 6, generator=gen, dtype=torch.float64)
+    d = _grid_differences(c)
+    g = torch.randn(d.shape, generator=gen, dtype=torch.float64)
+    assert torch.allclose((d * g).sum(), (c * _grid_differences_adjoint(g, c.shape)).sum())
