@@ -100,6 +100,8 @@ STIFFNESS_DAMPING = 1e-6        # stiffness_step: Levenberg damping, relative to
 STIFFNESS_ALPHAS = (1.0, 0.5, 0.25)   # stiffness_step: the step lengths tried, longest first
 STIFFNESS_MAX_FACTOR = 2.0      # stiffness_step: one step changes a stiffness ratio by at most this factor
 POISSON_MAX_STEP = 0.05         # stiffness_step: one step changes a Poisson's ratio by at most this much
+STIFFNESS_PRIOR_REL = 0.1       # stiffness_step: a known material's stiffness ratio prior, the SD of its log
+POISSON_PRIOR_SD = 0.02         # stiffness_step: a known material's Poisson's ratio prior SD
 CURVATURE_MODES = 24            # strain_curvature_modes: the smallest eigenpairs returned
 CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reorthogonalization)
 CURVATURE_POWER_STEPS = 40      # ... after this many power steps for the largest eigenvalue (the spectral shift)
@@ -2863,9 +2865,16 @@ class TomoFit:
         every material's Poisson's ratio. kind is 'eigen' (eigenstrain_step's model) or 'stressfn' (stressfn_step's). The
         fitted values replace self.elastic (Young's modulus as the ratio times the first material's), so the next
         coefficient step uses them. Ratios stay within STIFFNESS_RATIO_BOUNDS and Poisson's ratios within
-        POISSON_BOUNDS. Returns a dict with the ratios, the Poisson's ratios, the step length and the data loss's
+        POISSON_BOUNDS. Returns a dict with the ratios, the Poisson's ratios, the step length and the objective's
         decrease, or None when the step does not apply (separate bodies or one material), which warns once. One step
-        changes a ratio by at most a factor STIFFNESS_MAX_FACTOR and a Poisson's ratio by at most POISSON_MAX_STEP."""
+        changes a ratio by at most a factor STIFFNESS_MAX_FACTOR and a Poisson's ratio by at most POISSON_MAX_STEP.
+
+        The attribute stiffness_known (one bool per material) marks materials with tabulated constants: the values in
+        self.elastic at the first stiffness step are the table. A known material's Poisson's ratio gets a Gaussian prior
+        (POISSON_PRIOR_SD, or the attribute poisson_prior_sd) centred on the table, and its stiffness ratio, when the
+        first material is known too, gets one on the log ratio (STIFFNESS_PRIOR_REL, or the attribute
+        stiffness_prior_rel). The priors are in the Gauss-Newton system and in the objective, so each accepted step
+        lowers the data loss plus the priors."""
         from .eigenstrain import lame, lame_dnu
         if not self._bonded():
             self._warn_stiffness('not_bonded', 'stiffness_step fits the stiffness of bonded materials only (the attribute '
@@ -2895,6 +2904,25 @@ class TomoFit:
         hs = [V[..., None] * self._data_curvature_strain(F, D) for D in cols]
         H = torch.tensor([[float((Dk * h).sum()) for h in hs] for Dk in cols], dtype=torch.float64)
         H = 0.5 * (H + H.T)
+        known = list(getattr(self, 'stiffness_known', None) or [False] * R)
+        if getattr(self, '_stiffness_table', None) is None:      # the tabulated values: those of the first step
+            self._stiffness_table = (list(ratios), list(nus))
+        r0s, n0s = self._stiffness_table
+        w_ratio = 0.5 / (getattr(self, 'stiffness_prior_rel', None) or STIFFNESS_PRIOR_REL) ** 2
+        w_nu = 0.5 / (getattr(self, 'poisson_prior_sd', None) or POISSON_PRIOR_SD) ** 2
+        has_prior = lambda what, r: known[r] and (what == 'poisson' or known[0])
+
+        def prior(rs, ns):
+            return sum(w_ratio * (math.log(rs[r]) - math.log(r0s[r])) ** 2 for r in range(1, R) if has_prior('ratio', r)) \
+                + sum(w_nu * (ns[r] - n0s[r]) ** 2 for r in range(R) if has_prior('poisson', r))
+        for k, (what, r) in enumerate(params):                    # the priors' gradient and curvature
+            if not has_prior(what, r):
+                continue
+            if what == 'ratio':
+                g[k] += 2 * w_ratio * (math.log(ratios[r]) - math.log(r0s[r])) / ratios[r]
+                H[k, k] += 2 * w_ratio / ratios[r] ** 2
+            else:
+                g[k] += 2 * w_nu * (nus[r] - n0s[r]); H[k, k] += 2 * w_nu
         top = float(H.diagonal().max())
         if not top > 0:
             self._warn_stiffness('flat', 'stiffness_step: the data carry no information about the stiffness at this '
@@ -2933,11 +2961,11 @@ class TomoFit:
                            **(dict(tol=EIGEN_SOLVE_TOL) if kind == 'eigen' else dict(diagonal=STRESSFN_DIAGONAL)))
             return m.apply(x).to(self.E.dtype)
 
-        l0 = float(self.data_loss(V, Jc))
+        l0 = float(self.data_loss(V, Jc)) + prior(ratios, nus)
         best = None
         for al in STIFFNESS_ALPHAS:
             rs, ns = bounded(al)
-            l1 = float(self.data_loss(V, strain_at(rs, ns)))
+            l1 = float(self.data_loss(V, strain_at(rs, ns))) + prior(rs, ns)
             if l1 < l0:
                 best = (al, rs, ns, l1)
                 break

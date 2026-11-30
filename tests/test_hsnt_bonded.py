@@ -28,6 +28,9 @@ FD_STEP = 1e-3                                       # the finite-difference ste
 FD_TOL = 1e-4                                        # relative tolerance of the finite-difference derivatives
 STIFFNESS_STEPS = 8                                  # test (c): stiffness steps allowed
 RATIO_TOL = 1e-2                                     # test (c): the recovered ratio's relative error
+KNOWN_OFF = 0.5                                      # the known-material test's start: this share below the true ratio
+POISSON_OFF = 0.04                                   # ... and this much above the true Poisson's ratio
+POISSON_TOL = 2e-3                                   # the recovered Poisson's ratio's error
 
 
 def _fit(materials, elastic, seed=0, bonded=True):
@@ -181,3 +184,35 @@ def test_stiffness_step_needs_bonded(capsys):
     tf = _fit([0, 1], [(YOUNG, POISSON[0]), (CONTRAST * YOUNG, POISSON[1])], bonded=False)
     assert tf.stiffness_step(SPACING_EIGEN) is None and tf.stiffness_step(SPACING_EIGEN) is None
     assert capsys.readouterr().out.count('WARNING') == 1
+
+
+def _truth_data(tf, st, coef_sd):
+    """Sets the coefficients to random ones of SD coef_sd (zero for coef_sd 0) and the data to the model's prediction."""
+    gen = torch.Generator().manual_seed(6)
+    with torch.no_grad():
+        st['c'] = coef_sd * torch.randn(st['c'].shape, generator=gen, dtype=torch.float64)
+        tf.E = st['A'](st['c']).to(tf.E.dtype).contiguous(); tf.sync()
+        fit = tf.fit
+        W_, eps_ = tf.rays(tf.V, tf.E); cache_ = fit._state(fit.g)
+        fit.T = torch.cat([fit.mean(sl, W=W_[sl], eps=eps_[sl], cache=cache_, eps_all=eps_)[0].to(fit.T.dtype)
+                           for sl in fit.chunks()])
+        tf.sync()
+
+
+@pytest.mark.parametrize('with_data', [True, False])
+def test_known_material_prior(with_data):
+    """A known material started KNOWN_OFF away from its table: with in-model data made at the table's values (the
+    truth) the stiffness steps return it to the truth, and with no data information (zero coefficients, so the data do
+    not depend on the stiffness) the prior alone brings it to the table."""
+    truth = [(YOUNG, POISSON[0]), (CONTRAST * YOUNG, POISSON[1])]
+    tf = _fit([0, 1], truth)
+    tf.stiffness_known = [True, True]
+    st = _state(tf, 'stressfn')
+    _truth_data(tf, st, COEF_SD if with_data else 0.0)
+    tf.stiffness_step(SPACING_STRESSFN, kind='stressfn', poisson=True)      # records the table (the truth)
+    tf.elastic = [truth[0], ((1 - KNOWN_OFF) * CONTRAST * YOUNG, POISSON[1] + POISSON_OFF)]
+    for _ in range(STIFFNESS_STEPS):
+        tf.stiffness_step(SPACING_STRESSFN, kind='stressfn', poisson=True)
+    ratios, nus = tf._stiffness()
+    assert abs(ratios[1] / CONTRAST - 1) < RATIO_TOL, (ratios, nus)
+    assert abs(nus[1] - POISSON[1]) < POISSON_TOL, (ratios, nus)
