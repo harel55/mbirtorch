@@ -2556,7 +2556,8 @@ class TomoFit:
         objective's decrease."""
         fit, R = self.fit, self.R
         V = self.V
-        ridge = float(self.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2) if hasattr(self, 'voxel_scale') else 0.5 / EIGEN_RIDGE_SD ** 2
+        sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD    # the attribute eigen_ridge_sd overrides it
+        ridge = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
         if P is not None and state.get('Pc') is None:
@@ -2721,7 +2722,7 @@ class TomoFit:
         (eigenstrain.EigenstrainMap, finite elements on the voxels, the stiffness weighted by the volume fraction over
         its median, zero below EIGEN_MIN_FILL), so it is in equilibrium and free of traction on the free surfaces by construction. The volume
         fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
-        the coefficients (EIGEN_RIDGE_SD) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
+        the coefficients (EIGEN_RIDGE_SD, or the attribute eigen_ridge_sd) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
         are not used. The first step starts from the
         least-squares fit of the current strain (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
