@@ -2708,7 +2708,7 @@ class TomoFit:
         attribute stressfn_precond (STRESSFN_PRECOND by default) picks the conjugate gradients' preconditioner: 'none',
         'diag' (the curvature's approximate diagonal) or 'fft' (the exact inverse, by FFT, of the curvature of a
         sample that fills the grid, with the data taken as one factor times the strain's squared norm). On a laptop
-        coupon (2026-11-30), 'fft' halved the first step's error but did not speed up the later steps. With the default
+        coupon (2026-11-30), 'fft' cut the first step's error by up to 40% but did not speed up the later steps. With the default
         penalty, none of the three makes the conjugate gradients converge."""
         from .stressfn import StressFunctionMap
         if self.R != 1 or self.elastic is None:
