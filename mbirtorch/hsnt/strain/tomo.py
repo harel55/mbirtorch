@@ -167,6 +167,12 @@ def _grid_differences(c):
                       (c[:, :, 1:] - c[:, :, :-1]).reshape(-1)])
 
 
+def _stack_blocks(blocks, dim=0):
+    """The materials' blocks joined along a new axis dim, like torch.stack. One block is returned as a view with the new
+    axis, which keeps its memory layout, so a one-material fit computes exactly what it computed before blocks existed."""
+    return blocks[0].unsqueeze(dim) if len(blocks) == 1 else torch.stack(blocks, dim)
+
+
 def _grid_differences_adjoint(g, shape):
     """The transpose of _grid_differences at g, for coefficients of the given shape (m, m, m, C)."""
     m, C = shape[0], shape[-1]
@@ -2686,30 +2692,44 @@ class TomoFit:
         construction, and a penalty (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
         surface free of traction. The sample's shape and holes need no special treatment. Use it like
         eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
-        coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface."""
+        coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface.
+
+        With several materials, each material has its own stress function on its own voxels, with its own Poisson's
+        ratio and its own traction penalty (and multipliers). The coefficients are (R, m, m, m, C), one block per
+        material, and one step solves all blocks together, since rays that cross several materials couple them.
+        Materials are treated as separate bodies: a face between two materials gets no bonding condition. When two
+        materials' voxels touch, a warning says so once, and the step treats them as separate anyway."""
         from .stressfn import StressFunctionMap
-        if self.R != 1 or self.elastic is None:
-            raise ValueError('stressfn_step needs one material with elastic constants')
+        if self.elastic is None:
+            raise ValueError('stressfn_step needs elastic constants')
+        R = self.R
         own = self.material_voxels()
         key = (hash(own.cpu().numpy().tobytes()), int(spacing))
         state = getattr(self, '_stressfn', None)
         if state is None or state['key'] != key:
             self._eq_inside = own
             self._refresh_plane_fit_normal(own.any(-1))
-            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]), diagonal=STRESSFN_DIAGONAL)
-            J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
-            P = lambda c: self._surface_traction(smap.apply(c)[..., None, :])
-            Pt = lambda g: smap._vjp(P, g)
-            if state is not None and state['c'].shape == smap.shape():
+            self._warn_touching([own[..., r] for r in range(R)])
+            maps = [StressFunctionMap(own[..., r], spacing, float(self.elastic[r][1]), diagonal=STRESSFN_DIAGONAL)
+                    for r in range(R)]
+            shape = (R,) + tuple(maps[0].shape())
+            A = lambda c: _stack_blocks([smap.apply(c[r]) for r, smap in enumerate(maps)], -2)
+            At = lambda g: _stack_blocks([smap.adjoint(g[..., r, :].double()) for r, smap in enumerate(maps)])
+            P = lambda c: self._surface_traction(A(c))
+            Pt = lambda g: self._stacked_vjp(P, g, shape)
+            if state is not None and tuple(state['c'].shape) == shape:
                 c = state['c']
             else:                                                 # the least-squares fit of the current strain
-                c = self._coefficient_fit(smap.apply, smap.adjoint, self.E[..., 0, :].double() * own,
-                                          smap.shape(), P, Pt)
-            state = self._stressfn = dict(key=key, map=smap, c=c, Jc=None, Pc=None, P=P, Pt=Pt,
-                                          col_J=smap.column_norms(smap.apply), col_P=smap.column_norms(P))
-        smap = state['map']
-        J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
-        Jt = lambda g: smap.adjoint(g[..., 0, :].double())
+                c = self._coefficient_fit(A, At, self.E.double() * own[..., None], shape, P, Pt)
+            col_P = []
+            for r, smap in enumerate(maps):                       # material r's traction from its own block
+                col_P.append(smap.column_norms(lambda e, r=r: P(self._one_block(e, r, R))))
+            state = self._stressfn = dict(key=key, maps=maps, A=A, At=At, c=c, Jc=None, Pc=None, P=P, Pt=Pt,
+                                          col_J=_stack_blocks([smap.column_norms(smap.apply) for smap in maps]),
+                                          col_P=_stack_blocks(col_P))
+        A, At = state['A'], state['At']
+        J = lambda c: A(c).to(self.E.dtype)
+        Jt = At
         scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
         sd = getattr(self, 'stressfn_traction_sd', None) or STRESSFN_TRACTION_SD    # attributes override the constants
         multiplier = getattr(self, 'stressfn_multiplier', None)
@@ -2719,8 +2739,7 @@ class TomoFit:
         Q = Qt = None; rho_q = 0.0
         ssd = getattr(self, 'stressfn_smooth_sd', None)
         if ssd:                                                   # a fixed smoothness prior on the coefficients
-            shape = smap.shape()
-            Q, Qt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+            Q, Qt = self._block_differences(tuple(state['c'].shape))
             rho_q = scale * 0.5 / ssd ** 2
         out = self._coefficient_step(state, J, Jt, cg_iters, state['P'], state['Pt'], rho,
                                      col_J=state['col_J'], col_P=state['col_P'], shift=shift, Q=Q, Qt=Qt, rho_q=rho_q)
@@ -2728,9 +2747,60 @@ class TomoFit:
             state['shift'] = state['Pc'] if shift is None else shift + state['Pc']
         n_bnd = max(int((state['Pc'].abs().sum(-1) > 0).sum()), 1)
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
+        if R > 1:                                                 # the same, for each material's own surface
+            rms = []
+            for r in range(R):
+                t = state['Pc'][..., r, :]
+                rms.append(math.sqrt(float((t ** 2).sum()) / (3 * max(int((t.abs().sum(-1) > 0).sum()), 1))))
+            self.last_eigen['surface_traction_rms_per_material'] = rms
         return out
 
-    def _largest_piece(self, w):
+    @staticmethod
+    def _one_block(e, r, R):
+        """The coefficients (R, ...) that hold e in block r and zeros in the other blocks."""
+        return torch.stack([e if k == r else torch.zeros_like(e) for k in range(R)])
+
+    @staticmethod
+    def _stacked_vjp(fn, g, shape):
+        """The transpose of the linear function fn (from float64 coefficients of the given shape) applied to g."""
+        x0 = torch.zeros(shape, device=g.device, dtype=torch.float64)
+        _, vjp = torch.func.vjp(fn, x0)
+        return vjp(g.to(torch.float64))[0]
+
+    @staticmethod
+    def _block_differences(shape):
+        """The smoothness prior's difference operator on coefficients (R, m, m, m, C), applied to each material's block
+        separately, and its transpose. Differences never join two blocks."""
+        R, block = shape[0], tuple(shape[1:])
+        k = _grid_differences(torch.zeros(block)).numel()
+        Q = lambda c: torch.cat([_grid_differences(c[r]) for r in range(R)])
+        Qt = lambda g: _stack_blocks([_grid_differences_adjoint(g[r * k:(r + 1) * k], block) for r in range(R)])
+        return Q, Qt
+
+    def _warn_touching(self, bodies):
+        """Warn once when two materials' bodies (a list of (n, n, n) bool) share a voxel face. The eigenstrain and
+        stress-function steps treat each material as a separate body, so they impose no bonding condition there."""
+        if getattr(self, '_warned_touching', False):
+            return
+        pairs = []
+        for r in range(len(bodies)):
+            for s in range(r + 1, len(bodies)):
+                a, b = bodies[r], bodies[s]
+                touch = bool((a & b).any())
+                for ax in range(3):
+                    n = a.shape[ax]
+                    touch = touch or bool((a.narrow(ax, 0, n - 1) & b.narrow(ax, 1, n - 1)).any()) \
+                        or bool((a.narrow(ax, 1, n - 1) & b.narrow(ax, 0, n - 1)).any())
+                if touch:
+                    pairs.append((r, s))
+        if pairs:
+            self._warned_touching = True
+            print(f'WARNING: the bodies of materials {pairs} touch, but the eigenstrain and stress-function steps treat each '
+                  f'material as a separate body: the faces between them carry no bonding condition, so the strain there '
+                  f'need not balance across the interface. The fit runs on. Use these steps for samples whose materials '
+                  f'do not touch, or check the strain near the interfaces.', flush=True)
+
+    def _largest_piece(self, w, material=0):
         """The stiffness weights w (n, n, n) kept only on their largest face-connected piece. A piece that touches no
         other stiff voxel floats free: its rigid motions make the elastic problem singular and the solves fail
         (2026-11-30, the measured Fe cube). Warns once with the number of voxels that lose their stiffness."""
@@ -2742,9 +2812,11 @@ class TomoFit:
         sizes = np.bincount(lab.ravel())[1:]
         keep = torch.as_tensor(lab == (1 + int(np.argmax(sizes))), device=w.device)
         dropped = int(m.sum() - keep.sum())
-        if not getattr(self, '_warned_pieces', False):
-            self._warned_pieces = True
-            print(f'WARNING: the eigenstrain\'s stiffness is kept only on the sample\'s largest connected piece: {dropped} '
+        warned = getattr(self, '_warned_pieces', None) or set()  # the materials already warned about
+        if material not in warned:
+            self._warned_pieces = warned | {material}
+            who = f'material {material}: ' if self.R > 1 else ''
+            print(f'WARNING: {who}the eigenstrain\'s stiffness is kept only on the sample\'s largest connected piece: {dropped} '
                   f'voxels in {n_lab - 1} separate pieces get no stiffness and no strain from the eigenstrain (their '
                   f'strain is zero), because a free-floating piece makes the elastic solves fail. The fit is otherwise '
                   f'unchanged. If such pieces are real sample parts, raise EIGEN_MIN_FILL or check the volume fractions.',
@@ -2752,30 +2824,46 @@ class TomoFit:
         return w * keep
 
     def _eigen_state(self, spacing):
-        """The eigenstrain map, its basis and the coefficients (self._eigen), built when the mask, the spacing or (with
-        eigen_refresh) the stiffness weights change. A new state starts from the least-squares fit of the current strain."""
+        """The eigenstrain maps (one per material, None for a material with no stiff voxels), their shared basis and the
+        coefficients (R, m, m, m, 6) (self._eigen), built when the masks, the spacing or (with eigen_refresh) the
+        stiffness weights change. A new state starts from the least-squares fit of the current strain. The state's
+        functions A and At map the coefficients to the strain (n, n, n, R, 6) in float64 and back."""
         from .eigenstrain import EigenstrainMap, CoarseBasis
-        V = self.V
-        own = self.material_voxels()[..., 0]
-        v = V.detach()[..., 0]
-        typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
-        fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
-        w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
-        w = self._largest_piece(w)                                # islands would make the elastic problem singular
-        key = (hash(own.cpu().numpy().tobytes()), int(spacing))
-        if getattr(self, 'eigen_refresh', False):                 # the map also follows the stiffness weights
-            key = key + (hash(w.cpu().numpy().tobytes()),)
+        V, R = self.V, self.R
+        own_all = self.material_voxels()
+        ws = []
+        for r in range(R):                                        # each material's stiffness weights, from its own voxels
+            own = own_all[..., r]
+            v = V.detach()[..., r]
+            typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
+            fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
+            w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
+            ws.append(self._largest_piece(w, r))                  # islands would make the elastic problem singular
+        key = (hash(own_all.cpu().numpy().tobytes()), int(spacing))
+        if getattr(self, 'eigen_refresh', False):                 # the maps also follow the stiffness weights
+            key = key + tuple(hash(w.cpu().numpy().tobytes()) for w in ws)
         state = getattr(self, '_eigen', None)
-        if state is None or state['key'] != key:                  # a new map when the mask, the spacing or (with
+        if state is None or state['key'] != key:                  # new maps when the masks, the spacing or (with
             #                                                       eigen_refresh) the weights change
-            basis = CoarseBasis(v.shape[0], spacing, device=v.device)
-            emap = EigenstrainMap(w.double(), float(self.elastic[0][1]), tol=EIGEN_SOLVE_TOL)
-            if state is not None and state['c'].shape == basis.shape():
+            self._warn_touching([w > 0 for w in ws])
+            basis = CoarseBasis(V.shape[0], spacing, device=V.device)
+            maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL) if bool((w > 0).any())
+                    else None for r, w in enumerate(ws)]
+            shape = (R,) + tuple(basis.shape())
+            zero_strain = lambda: torch.zeros(V.shape[:3] + (6,), device=V.device, dtype=torch.float64)
+            zero_coef = lambda: torch.zeros(basis.shape(), device=V.device, dtype=torch.float64)
+            A = lambda c: _stack_blocks([zero_strain() if emap is None else emap.apply(basis.apply(c[r]))
+                                       for r, emap in enumerate(maps)], -2)
+            At = lambda g: _stack_blocks([zero_coef() if emap is None else basis.adjoint(emap.adjoint(g[..., r, :].double()))
+                                        for r, emap in enumerate(maps)])
+            if state is not None and tuple(state['c'].shape) == shape:
                 c = state['c']
             else:                                                 # the least-squares fit of the current strain
-                c = self._eigen_fit(emap, basis, self.E[..., 0, :].double() * (w > 0)[..., None],
-                                    getattr(self, 'eigen_init_cg_iters', None) or EIGEN_INIT_CG_ITERS)
-            state = self._eigen = dict(key=key, basis=basis, map=emap, c=c, Jc=None)
+                iters = getattr(self, 'eigen_init_cg_iters', None) or EIGEN_INIT_CG_ITERS
+                c = _stack_blocks([zero_coef() if emap is None
+                                 else self._eigen_fit(emap, basis, self.E[..., r, :].double() * (ws[r] > 0)[..., None], iters)
+                                 for r, emap in enumerate(maps)])
+            state = self._eigen = dict(key=key, basis=basis, maps=maps, A=A, At=At, c=c, Jc=None)
         return state
 
     @torch.no_grad()
@@ -2792,31 +2880,39 @@ class TomoFit:
         (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
-        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. One material only. Returns the
-        Newton decrement per coefficient (deviance units) and the objective's decrease."""
-        if self.R != 1 or self.elastic is None:
-            raise ValueError('eigenstrain_step needs one material with elastic constants')
-        fit, R = self.fit, self.R
-        V = self.V
+        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. Returns the
+        Newton decrement per coefficient (deviance units) and the objective's decrease.
+
+        With several materials, each material has its own eigenstrain map, built from its own voxels, volume fractions
+        and Poisson's ratio. The coefficients are (R, m, m, m, 6), one block per material on the same grid, and one step
+        solves all blocks together, since rays that cross several materials couple them. The ridge and the smoothness
+        prior apply to each block alone. Materials are treated as separate bodies: a face between two materials is
+        free, not bonded. When two materials' bodies touch, a warning says so once, and the step treats them as
+        separate anyway."""
+        if self.elastic is None:
+            raise ValueError('eigenstrain_step needs elastic constants')
         state = self._eigen_state(spacing)
-        basis, emap = state['basis'], state['map']
-        J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
+        basis, maps, A = state['basis'], state['maps'], state['A']
+        J = lambda c: A(c).to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
-        Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
+        Jt = state['At']
         col_J = None
         if getattr(self, 'eigen_precond', False):                 # the curvature's approximate diagonal, once per map
-            if state.get('col_J') is None:
-                state['col_J'] = basis.column_norms(lambda c: emap.apply(basis.apply(c)))
+            if state.get('col_J') is None:                        # (a material with no map keeps only the ridge)
+                state['col_J'] = _stack_blocks([torch.zeros(basis.shape(), device=self.V.device, dtype=torch.float64)
+                                              if emap is None else
+                                              basis.column_norms(lambda c, emap=emap: emap.apply(basis.apply(c)))
+                                              for emap in maps])
             col_J = state['col_J']
         P = Pt = None; rho = 0.0
         sd = getattr(self, 'eigen_smooth_sd', None)
-        if sd:                                                    # a fixed smoothness prior on the coefficients
-            shape = basis.shape()
-            P, Pt = _grid_differences, (lambda g: _grid_differences_adjoint(g, shape))
+        if sd:                                                    # a fixed smoothness prior on each material's coefficients
+            P, Pt = self._block_differences(tuple(state['c'].shape))
             rho = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
         out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
-        self.last_eigen['elastic_iters'] = dict(emap.last_iters)
+        iters = [None if emap is None else dict(emap.last_iters) for emap in maps]
+        self.last_eigen['elastic_iters'] = iters[0] if self.R == 1 else iters
         return out
 
     @torch.no_grad()
@@ -2891,9 +2987,10 @@ class TomoFit:
     @torch.no_grad()
     def _eigen_curvature_op(self, spacing):
         """The data's Gauss-Newton curvature in the eigenstrain coefficients at the current state (volume fractions
-        held, no ridge), as a function, and the coefficients' shape."""
+        held, no ridge), as a function, and the coefficients' shape: (m, m, m, 6) for one material, and
+        (R, m, m, m, 6) for several."""
         state = self._eigen_state(spacing)
-        basis, emap = state['basis'], state['map']
+        basis, A, At = state['basis'], state['A'], state['At']
         fit, R, V = self.fit, self.R, self.V
         self.refresh_spread()
         fit.refresh_open_beam()
@@ -2904,8 +3001,14 @@ class TomoFit:
         for sl in fit.chunks():
             F[sl] = fit.ray_system(sl, cache, deviance=[])[1]
         F = F.float()
-        J = lambda c: emap.apply(basis.apply(c))[..., None, :].to(self.E.dtype)
-        Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
+        if R == 1:                                                # one material: coefficients without the block axis
+            J = lambda c: A(c[None]).to(self.E.dtype)
+            Jt = lambda g: At(g)[0]
+            shape = tuple(basis.shape())
+        else:
+            J = lambda c: A(c).to(self.E.dtype)
+            Jt = At
+            shape = (R,) + tuple(basis.shape())
 
         def H(d):
             z = self._fwd(torch.zeros_like(V), V[..., None] * J(d), trace=self.anisotropic)
@@ -2913,7 +3016,7 @@ class TomoFit:
             hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
             return Jt(V[..., None] * hU)
 
-        return H, basis.shape()
+        return H, shape
 
     @torch.no_grad()
     def eigen_spectral_measure(self, spacing, v, steps=SPECTRAL_LANCZOS_STEPS):
@@ -2947,21 +3050,29 @@ class TomoFit:
         coefficients (the eigenstrain_step's curvature without its ridge; volume fractions held), at the current state.
         Use it to find the strain patterns that the data leave nearly undetermined, and the condition number that sets
         how many conjugate-gradient iterations an eigenstrain step needs. Returns (eigenvalues (k,), coefficient
-        eigenvectors (k, m, m, m, 6), largest eigenvalue). The strain of a coefficient vector c is eigen_strain(c)."""
+        eigenvectors (k, m, m, m, 6), largest eigenvalue). The strain of a coefficient vector c is eigen_strain(c).
+        With several materials, the eigenvectors are (k, R, m, m, m, 6)."""
         H, shape = self._eigen_curvature_op(spacing)
         V = self.V
         return self._lanczos_smallest(H, lambda gen: torch.randn(shape, generator=gen, device=V.device, dtype=torch.float64), k, steps)
 
     def eigen_strain(self, c, spacing):
-        """The strain (n, n, n, 6) of eigenstrain coefficients c on the current eigenstrain map."""
+        """The strain (n, n, n, 6) of eigenstrain coefficients c on the current eigenstrain map. With several
+        materials, c is (R, m, m, m, 6) and the strain is (n, n, n, R, 6)."""
         state = self._eigen_state(spacing)
-        return state['map'].apply(state['basis'].apply(c.to(self.V.device).double()))
+        c = c.to(self.V.device).double()
+        return state['A'](c[None])[..., 0, :] if self.R == 1 else state['A'](c)
 
     def eigen_coefficients(self, E, spacing, iters=EIGEN_INIT_CG_ITERS):
         """The eigenstrain coefficients whose strain is nearest to the strain E (n, n, n, 6) on the current map, by
-        `iters` conjugate-gradient iterations."""
+        `iters` conjugate-gradient iterations. With several materials, E is (n, n, n, R, 6), each material is fitted
+        on its own map, and the coefficients are (R, m, m, m, 6)."""
         state = self._eigen_state(spacing)
-        return self._eigen_fit(state['map'], state['basis'], E.to(self.V.device).double(), iters)
+        basis, E = state['basis'], E.to(self.V.device).double()
+        if self.R == 1:
+            return self._eigen_fit(state['maps'][0], basis, E, iters)
+        return _stack_blocks([torch.zeros(basis.shape(), device=self.V.device, dtype=torch.float64) if emap is None
+                            else self._eigen_fit(emap, basis, E[..., r, :], iters) for r, emap in enumerate(state['maps'])])
 
     def support_mask(self):
         """(n, n, n, R, 1): where each material's strain is free (its 3 x 3 x 3 mean density above SUPPORT_REL of the
