@@ -3929,3 +3929,348 @@ def test_closed_form_strain_fallbacks():
             warnings.simplefilter('error', FallbackWarning)
             for s in other.chunks():
                 other.ray_jacobian(s, cache)
+
+
+# -- shape_model 'cubic46': the degree-4 and degree-6 cubic texture
+
+CUBIC46_FINE_QUADRATURE = (20, 40)   # Gauss-Legendre nodes x azimuths of the independent sphere quadrature of the checks
+CUBIC46_CIRCLE_POINTS = 32           # points on each circle of the orientation average (exact for degree 6)
+CUBIC46_ODF = (0.4, 0.3)             # the orientation average's ODF: the degree-4 and the degree-6 amplitudes
+CUBIC46_COEFF_SCALE = 0.05           # the test textures' coefficients are this times harmonics at a direction
+CUBIC46_GRAD_RTOL = 1e-5             # relative tolerance of the gradient checks
+CUBIC46_FD_STEP = 1e-5               # the step of the central finite differences
+CUBIC46_FD_RTOL = 1e-4               # relative tolerance of the finite-difference checks
+
+
+def _fine_sphere():
+    """Returns the points and the weights (summing to 1) of a product quadrature on the sphere, finer than the model's."""
+    nz, nphi = CUBIC46_FINE_QUADRATURE
+    zq, wq = np.polynomial.legendre.leggauss(nz)
+    phi = 2 * np.pi * np.arange(nphi) / nphi
+    Z, P = np.meshgrid(zq, phi, indexing='ij')
+    r = np.sqrt(1 - Z ** 2)
+    pts = np.stack([r * np.cos(P), r * np.sin(P), Z], -1).reshape(-1, 3)
+    return torch.as_tensor(pts), torch.as_tensor(np.repeat(wq[:, None] / 2 / nphi, nphi, 1).reshape(-1))
+
+
+def _unit(v):
+    """Returns v (..., 3) in float64, scaled to unit length along its last axis."""
+    v = torch.as_tensor(v, dtype=torch.float64)
+    return v / v.norm(dim=-1, keepdim=True)
+
+
+def test_cubic6_harmonics():
+    """harmonics6 gives 13 orthogonal functions with a root mean square of 1 over the sphere, orthogonal to harmonics4 and
+    to every monomial of degree 4 or less. The degree-6 cubic harmonic lies in their span, and cubic_k6 gives it the
+    root mean square of the degree-4 one. cubic46_min is the smallest value of 1 + a P4 + b P6 on [0, 1]."""
+    from mbirtorch.hsnt.strain.model import (harmonics4, harmonics6, cubic_k6, cubic6_scale, cubic46_min,
+                                             legendre_p6, _cubic4_raw, _cubic6_raw)
+    pts, w = _fine_sphere()
+    Y6 = harmonics6(pts)
+    G = (w[:, None, None] * Y6[:, :, None] * Y6[:, None, :]).sum(0)
+    assert torch.allclose(G, torch.eye(13, dtype=torch.float64), atol=1e-10)
+    assert float((w[:, None, None] * Y6[:, :, None] * harmonics4(pts)[:, None, :]).sum(0).abs().max()) < 1e-12
+    x, y, z = pts.T
+    for q in [torch.ones_like(x)] + [x ** i * y ** j * z ** k for i in range(5) for j in range(5) for k in range(5)
+                                     if i + j + k in (2, 4)]:
+        assert float((w[:, None] * Y6 * q[:, None]).sum(0).abs().max()) < 1e-12
+        assert abs(float((w * _cubic6_raw(pts) * q).sum())) < 1e-14
+    k6 = _cubic6_raw(pts)
+    coef = torch.linalg.lstsq(Y6, k6[:, None]).solution
+    assert float((Y6 @ coef - k6[:, None]).abs().max()) < 1e-12
+    s = cubic6_scale()
+    assert abs(float((w * (s * k6) ** 2).sum()) - float((w * _cubic4_raw(pts) ** 2).sum())) < 1e-12
+    k = cubic_k6('bcc', [2, 4, 6, 12])
+    for v, h in zip(k, [(1, 1, 0), (2, 0, 0), (2, 1, 1), (2, 2, 2)]):
+        assert abs(v - s * float(_cubic6_raw(_unit(h)))) < 1e-12
+    assert cubic_k6('hcp:1.6', [1.0, 2.0]) == [0.0, 0.0]
+    gen = torch.Generator().manual_seed(1)
+    a = torch.randn(200, generator=gen, dtype=torch.float64); b = torch.randn(200, generator=gen, dtype=torch.float64)
+    xs = torch.linspace(0, 1, 20001, dtype=torch.float64)[:, None]
+    dense = (1 + a * (35 * xs ** 4 - 30 * xs ** 2 + 3) / 8 + b * legendre_p6(xs)).amin(0)
+    got = cubic46_min(a, b)
+    assert bool((got <= dense + 1e-12).all()) and float((dense - got).max()) < 1e-6
+
+
+def _cubic46_model(lam, nb=1, **kw):
+    """A Hybrid2 with shape_model 'cubic46' and one bcc material, on the CPU in float64."""
+    from mbirtorch.hsnt.strain.model import Hybrid2
+    return Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=5, n_contam=1,
+                   device='cpu', dtype=torch.float64, shape_model='cubic46', texture_basis=nb, **kw)
+
+
+def _cubic46_coeffs(n4, n6, scale=CUBIC46_COEFF_SCALE):
+    """The 22 coefficients of a texture whose degree-4 part is a fiber about n4 and whose degree-6 part one about n6."""
+    from mbirtorch.hsnt.strain.model import harmonics4, harmonics6
+    return torch.cat([scale * harmonics4(_unit(n4)), scale * harmonics6(_unit(n6))])
+
+
+def test_cubic46_factor_matches_orientation_average():
+    """The cubic46 factor equals the attenuation share of a textured polycrystal found by direct averaging: for each
+    reflection hkl of the edge, each plane normal y on the diffraction cone, and each crystal orientation that puts hkl
+    along y, the orientation distribution 1 + b K4(crystal direction along s4) + a K6(crystal direction along s6) is
+    averaged. The model's coefficients for that distribution are b Y4(s4) / 9 and a Y6(s6) / 13 (the addition theorem).
+    Every average is over a whole circle with enough points to be exact, so the two agree to rounding."""
+    from mbirtorch.hsnt.strain.model import harmonics4, harmonics6, cubic6_scale, _cubic4_raw, _cubic6_raw
+    from mbirtorch.hsnt.strain.bragg import LATTICES
+    lam = np.linspace(1.2, 4.4, 400)
+    M = _cubic46_model(lam)
+    gen = torch.Generator().manual_seed(11)
+    M.view_dirs = _unit(torch.randn(3, 3, generator=gen, dtype=torch.float64)).numpy()
+    s4, s6 = _unit([0.2, -0.5, 0.84]), _unit([0.7, 0.1, -0.3])
+    b_, a_ = CUBIC46_ODF
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]; g[sl['a']] = 2.8665
+    g[sl['x'][0]:sl['x'][1]] = torch.cat([b_ * harmonics4(s4) / 9, a_ * harmonics6(s6) / 13])
+    F = M.texture_factor(g, 0)
+    scale = cubic6_scale()
+    nc = CUBIC46_CIRCLE_POINTS
+    ang = 2 * np.pi * torch.arange(nc, dtype=torch.float64) / nc
+
+    def frame(a):
+        """Two unit vectors that complete the unit vectors a (..., 3) to right-handed frames."""
+        t = torch.where(a[..., :1].abs() < 0.9, torch.tensor([1.0, 0, 0], dtype=torch.float64),
+                        torch.tensor([0, 1.0, 0], dtype=torch.float64))
+        u = _unit(t - (t * a).sum(-1, keepdim=True) * a)
+        return u, torch.linalg.cross(a, u)
+
+    def rotate(k, th, s):
+        """The vectors s rotated by the angles th about the unit axes k (Rodrigues' formula)."""
+        c, sn = torch.cos(th)[..., None], torch.sin(th)[..., None]
+        return s * c + torch.linalg.cross(k.expand_as(s), s) * sn + k * (k * s).sum(-1, keepdim=True) * (1 - c)
+
+    allowed = LATTICES['bcc']
+    checked = 0
+    for ie, n in enumerate(M.mats[0]['ns'].tolist()):
+        n = int(round(n)); hm = int(math.isqrt(n)) + 1
+        H = _unit([(h, k, l) for h in range(-hm, hm + 1) for k in range(-hm, hm + 1) for l in range(-hm, hm + 1)
+                   if h * h + k * k + l * l == n and allowed(abs(h), abs(k), abs(l))])
+        e = 2 * 2.8665 / math.sqrt(n)
+        for frac in (0.95, 0.8, 0.6):
+            kb = int(torch.argmin((M.lamf - frac * e).abs()))
+            st = float(M.lamf[kb]) / e
+            if st >= 1.0 or float(M.lamf[kb]) < float(M.lam[0]):
+                continue
+            for v in range(3):
+                bm = torch.as_tensor(M.view_dirs[v])
+                u, w_ = frame(bm)
+                Y = st * bm + math.sqrt(1 - st * st) * (torch.cos(ang)[:, None] * u + torch.sin(ang)[:, None] * w_)
+                ua, va = frame(H)                                                     # (hkl, 3) each
+                ub, vb = frame(Y)                                                     # (cone, 3) each
+                vals = []
+                for s_, kind in ((s4, 4), (s6, 6)):
+                    # The rotations that put hkl along y are Rot(y, omega) R0 with R0 = [y ub vb][h ua va]^T. The
+                    # crystal direction along s is R0^T Rot(y, -omega) s.
+                    rs = rotate(Y[:, None, :], -ang[None, :], s_.expand(nc, nc, 3))      # (cone, omega, 3)
+                    coords = torch.stack([(rs * Y[:, None]).sum(-1), (rs * ub[:, None]).sum(-1),
+                                          (rs * vb[:, None]).sum(-1)], -1)
+                    cd = (coords[None, ..., 0:1] * H[:, None, None] + coords[None, ..., 1:2] * ua[:, None, None]
+                          + coords[None, ..., 2:3] * va[:, None, None])               # (hkl, cone, omega, 3)
+                    vals.append(_cubic4_raw(cd) if kind == 4 else scale * _cubic6_raw(cd))
+                direct = float((1 + b_ * vals[0] + a_ * vals[1]).mean())
+                assert abs(float(F[v, ie, kb]) - direct) < 1e-10, (ie, frac, v, float(F[v, ie, kb]), direct)
+                checked += 1
+    assert checked > 10
+
+
+def _small_fit_cubic46(seed=0, nb=1):
+    """A small FitB on the CPU with the cubic46 model, as _small_fit_cubic4: one bcc material, eight views, per-ray
+    dilations and spreads, and counts from a texture with degree-4 and degree-6 parts. With nb = 2 the texture is a
+    field with two basis functions, and each ray has its own weights. The fit's texture is then moved away from the
+    truth."""
+    from mbirtorch.hsnt.strain.model import FitB
+    lam = np.linspace(2.0, 4.4, 300)
+    M = _cubic46_model(lam, nb)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3; g[sl['c'][0]] = 0.2
+    c = _cubic46_coeffs([0.3, 0.4, 0.87], [0.8, -0.2, 0.5])
+    if nb == 1:
+        g[sl['x'][0]:sl['x'][1]] = c
+    else:
+        g[sl['x'][0]:sl['x'][1]] = torch.stack([c, -0.5 * c], 1).reshape(-1)
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64)
+    gen = torch.Generator().manual_seed(seed)
+    M.view_dirs = _unit(torch.randn(8, 3, generator=gen, dtype=torch.float64)).numpy()
+    P = 40
+    W = 0.5 + torch.rand(P, 1, generator=gen, dtype=torch.float64)
+    eps = 1e-3 * torch.randn(P, 1, generator=gen, dtype=torch.float64)
+    fit = _speedups_off(FitB(M, torch.ones(P, M.K, dtype=torch.float64), g, W, torch.zeros(1, M.K, dtype=torch.float64),
+                             eps=eps, chunk=16))
+    fit.ray_view = torch.arange(P) % 8
+    fit.eps_sd = 2e-4 * torch.rand(P, 1, generator=gen, dtype=torch.float64)
+    if nb > 1:
+        q = torch.rand(P, generator=gen, dtype=torch.float64)
+        fit.tex_Q = [torch.stack([q, 1 - q], 1)]
+    with torch.no_grad():
+        m = torch.cat([fit.mean(s)[0] for s in fit.chunks()])
+    fit.T = torch.poisson(50.0 * m, generator=gen) / 50.0
+    fit.g[sl['x'][0]:sl['x'][1]] *= 0.7
+    return fit
+
+
+@pytest.mark.parametrize('nb', [1, 2])
+def test_cubic46_global_grad(nb):
+    """With cubic46, global_system's gradient for the heights and the 22 texture coefficients (global, or a texture
+    field with two basis functions) equals the gradient by automatic differentiation (global_grad), and both equal
+    central finite differences of the loss for degree-4 and degree-6 coefficients."""
+    from mbirtorch.hsnt.strain.model import CUBIC4_COEFFS
+    fit = _small_fit_cubic46(nb=nb)
+    M = fit.M; sl = M.slices[0]
+    x0 = sl['x'][0]
+    assert sl['x'][1] - x0 == 22 * nb
+    idx = list(range(sl['h'][0], sl['h'][1])) + list(range(x0, sl['x'][1]))
+    g1, F = fit.global_system(idx)
+    g2 = fit.global_grad(idx)
+    assert torch.allclose(g1, g2, rtol=CUBIC46_GRAD_RTOL, atol=1e-7 * float(g1.abs().max()))
+    assert bool((torch.diagonal(F) > 0).all())
+    for i in (x0 + 2 * nb, x0 + (CUBIC4_COEFFS + 4) * nb, sl['x'][1] - 1):
+        gp, gm = fit.g.clone(), fit.g.clone()
+        gp[i] += CUBIC46_FD_STEP; gm[i] -= CUBIC46_FD_STEP
+        fd = (float(fit.loss(g=gp)) - float(fit.loss(g=gm))) / (2 * CUBIC46_FD_STEP)
+        ref = float(g1[idx.index(i)])
+        assert abs(fd - ref) < CUBIC46_FD_RTOL * max(abs(ref), 1e-3 * float(g1.abs().max())), (i, fd, ref)
+
+
+@pytest.mark.parametrize('case', ['views', 'field'])
+def test_cubic46_ray_spectrum_matches_dense(case):
+    """With cubic46, the windowed per-ray spectra equal the dense sum over every fine bin, with the strain's spread, and
+    so do their derivatives with respect to the global parameters, the strains (forward mode and spectra_de) and the
+    lattice parameter (spectra_da). A texture strong enough to reach CUBIC4_FLOOR sends the spectra to the dense sum."""
+    from mbirtorch.hsnt.strain.model import RayTexture, CUBIC4_FLOOR, CUBIC4_COEFFS, legendre_p6
+    lam = np.linspace(1.2, 4.4, 600)
+    nb = 2 if case == 'field' else 1
+    M = _cubic46_model(lam, nb, edge_slope=True)
+    gen = torch.Generator().manual_seed(5)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]; ne = sl['h'][1] - sl['h'][0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3 + 0.1 * torch.rand(ne, generator=gen, dtype=torch.float64)
+    g[sl['t'][0]:sl['t'][1]] = 0.2 * torch.randn(ne, generator=gen, dtype=torch.float64)
+    g[sl['c'][0]] = 0.2
+    g[sl['x'][0]:sl['x'][1]] = 0.05 * torch.randn(sl['x'][1] - sl['x'][0], generator=gen, dtype=torch.float64)
+    M.view_dirs = _unit(torch.randn(8, 3, generator=gen, dtype=torch.float64)).numpy()
+    P = 30
+    eps = 2e-3 * torch.randn(P, 1, generator=gen, dtype=torch.float64)
+    views = torch.arange(P) % 8
+    if case == 'field':
+        q = torch.rand(P, generator=gen, dtype=torch.float64)
+        views = RayTexture(views, [torch.stack([q, 1 - q], 1)])
+    sd = 3e-4 * torch.rand(P, 1, generator=gen, dtype=torch.float64)
+
+    def run(dense, gg, ee):
+        M.dense_spectra = dense
+        return M.spectra(gg, ee, views, sd=sd)
+    x = M.lamf / M.lam_ref
+    assert M._ray_spectrum(g, 0, eps, views, sd, x, torch.zeros_like(x)) is not None    # the windowed path runs
+    a, b = run(False, g, eps), run(True, g, eps)
+    tol = 1e-10 * float(b.abs().max())
+    assert torch.allclose(a, b, rtol=0, atol=tol)
+    with torch.no_grad():                                 # the assembly without derivatives
+        assert torch.allclose(run(False, g, eps), b, rtol=0, atol=tol)
+    # The degree-6 part matters: without it the spectra differ.
+    g0 = g.clone(); g0[sl['x'][0] + CUBIC4_COEFFS * nb:sl['x'][1]] = 0.0
+    assert not torch.allclose(run(True, g0, eps), b, rtol=0, atol=1e3 * tol)
+    w = torch.randn_like(b)
+    grads = []
+    for dense in (False, True):
+        gp = g.clone().requires_grad_(True)
+        grads.append(torch.autograd.grad((run(dense, gp, eps) * w).sum(), gp)[0])
+    assert torch.allclose(grads[0], grads[1], rtol=1e-8, atol=1e-10 * float(grads[1].abs().max()))
+    tang = torch.randn_like(eps)
+    jv = [torch.func.jvp(lambda ee: run(dense, g, ee), (eps,), (tang,))[1] for dense in (False, True)]
+    assert torch.allclose(jv[0], jv[1], rtol=0, atol=1e-8 * float(jv[1].abs().max()))
+    M.dense_spectra = False
+    mu, de, _ = M.spectra_de(g, eps, 0, views, sd)
+    assert torch.allclose(mu, b[:, 0], rtol=0, atol=tol)
+    _, d_ref = torch.func.jvp(lambda ee: run(True, g, ee)[:, 0], (eps,), (torch.ones_like(eps),))
+    assert torch.allclose(de, d_ref, rtol=0, atol=1e-8 * float(d_ref.abs().max()))
+    tg = torch.zeros_like(g); tg[sl['a']] = 1.0
+    _, d_ref = torch.func.jvp(lambda gg: run(True, gg, eps)[:, 0], (g,), (tg,))
+    M.dense_spectra = False
+    mu_da = M.spectra_da(g, eps, 0, views, sd)
+    assert torch.allclose(mu_da[0], b[:, 0], rtol=0, atol=tol)
+    assert torch.allclose(mu_da[1], d_ref, rtol=0, atol=1e-8 * float(d_ref.abs().max()))
+    # A strong degree-6 texture: some rays reach the floor, floor_rays finds them, and the spectra take the dense sum.
+    gs = g.clone(); gs[sl['x'][0] + CUBIC4_COEFFS * nb:sl['x'][1]] *= 40.0
+    A = M._texture_term(gs, 0, views)
+    st = (M.lamf[None, :] / (2 * 2.8665 / torch.sqrt(M.mats[0]['ns']))[:, None]).clamp(0, 1)
+    fac = 1 + M.mats[0]['k4'][None, :, None] * ((35 * st ** 4 - 30 * st ** 2 + 3) / 8)[None] * A[:, 0, None, None] \
+        + M.mats[0]['k6'][None, :, None] * legendre_p6(st)[None] * A[:, 1, None, None]
+    hit = (fac.amin(2) <= CUBIC4_FLOOR).any(1)
+    assert bool(hit.any())
+    assert bool((M.floor_rays(0, A) | ~hit).all())                       # Every ray at the floor is found.
+    assert M._ray_spectrum(gs, 0, eps, views, sd, x, torch.zeros_like(x)) is None
+
+
+def _voxel_fit46(seed=29):
+    """A small tomographic fit on the CPU in float64 with the per-voxel cubic46 texture (22 coefficients per voxel):
+    one bcc material in a cube, the strain tensor, one contamination component and counts from a true texture. The
+    texture then starts from another state."""
+    from mbirtorch.hsnt.strain.model import FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    n, nv, rpv = 6, 6, 48
+    gen = torch.Generator().manual_seed(seed)
+    proj = _LeanProjector(n, nv, rpv, gen)
+    lam = np.linspace(2.0, 4.4, LEAN_BINS)
+    M = _cubic46_model(lam, 22)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3; g[sl['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64)
+    g[M.kap_sl[0]:M.kap_sl[1]] = 0.05
+    d = _unit(torch.randn(nv, 3, generator=gen, dtype=torch.float64))
+    w = torch.stack([d[:, 0] ** 2, d[:, 1] ** 2, d[:, 2] ** 2, 2 * d[:, 0] * d[:, 1], 2 * d[:, 1] * d[:, 2],
+                     2 * d[:, 0] * d[:, 2]], 1)
+    P = nv * rpv
+    proj.Q = M.R * (1 + w.shape[1])
+    kw = dict(dtype=torch.float64)
+    fit = _speedups_off(FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(M.J, M.K, **kw),
+                             eps=torch.zeros(P, 1, **kw), chunk=P // LEAN_CHUNKS))
+    M.view_dirs = d.numpy()
+    fit.ray_view = torch.arange(nv).repeat_interleave(rpv)
+    V = torch.zeros(n, n, n, 1, **kw); V[1:5, 1:5, 1:5] = 1.0
+    x = torch.linspace(-1.0, 1.0, n, **kw)[:, None, None].expand(n, n, n)
+    E = 1e-3 * torch.stack([c * x for c in (1.0, -0.5, 0.3, 0.2, -0.1, 0.05)], -1)[..., None, :] * V[..., None]
+    tf = _speedups_off(TomoFit(fit, proj, V, E, weights=w, cg_iters=LEAN_CG_ITERS))
+    tf.set_texture_voxels(0.5, 1.0, 0.7)
+    true = _cubic46_coeffs([0.3, 0.5, 0.81], [0.6, -0.4, 0.2])
+    ramp = 1 + 0.5 * x[..., None, None]
+    tf.Tx = true.reshape(1, 1, 1, 1, 22) * ramp * V[..., None]
+    tf.sync()
+    with torch.no_grad():
+        m = torch.cat([fit.mean(s)[0] for s in fit.chunks()])
+    fit.T = torch.poisson(LEAN_DOSE * m, generator=gen) / LEAN_DOSE
+    tf.Tx = 0.5 * tf.Tx + 0.01 * torch.randn(tf.Tx.shape, generator=gen, **kw) * V[..., None]
+    tf.sync()
+    return tf
+
+
+def test_cubic46_texture_voxels_gradient():
+    """With the per-voxel cubic46 texture, TomoFit.texture_gradient equals central finite differences of the data loss
+    plus the texture prior, along a random direction and for single degree-4 and degree-6 coefficients, and
+    texture_step lowers the objective."""
+    tf = _voxel_fit46()
+    fit = tf.fit
+    assert tf.Tx.shape[-1] == 22 and fit.tex_Q[0].shape[1] == 22
+
+    def objective(Tx):
+        fit.tex_Q = tf.texture_rays(tf.V, Tx, fit.W)
+        return float(fit.data_loss()) + tf.texture_prior(Tx)
+
+    with torch.no_grad():
+        grad = tf.texture_gradient()
+        Tx0 = tf.Tx.clone()
+        gen = torch.Generator().manual_seed(3)
+        D = torch.randn(Tx0.shape, generator=gen, dtype=torch.float64) * tf.V[..., None]
+        step = CUBIC46_FD_STEP
+        fd = (objective(Tx0 + step * D) - objective(Tx0 - step * D)) / (2 * step)
+        ref = float((grad * D).sum())
+        assert abs(fd - ref) < CUBIC46_FD_RTOL * abs(ref), (fd, ref)
+        for j in (2, 15):
+            Dj = torch.zeros_like(Tx0); Dj[2, 3, 2, 0, j] = 1.0
+            fd = (objective(Tx0 + step * Dj) - objective(Tx0 - step * Dj)) / (2 * step)
+            ref = float(grad[2, 3, 2, 0, j])
+            assert abs(fd - ref) < CUBIC46_FD_RTOL * max(abs(ref), 1e-3 * float(grad.abs().max())), (j, fd, ref)
+        fit.tex_Q = tf.texture_rays(tf.V, Tx0, fit.W)
+        change = tf.texture_step()
+    assert change < 0

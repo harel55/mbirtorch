@@ -28,6 +28,7 @@ import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
+from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS
 from .bragg import warm_start, BraggSpectrum
 from ._dist import all_sum, all_sum_float, broadcast_objects, rank
 
@@ -603,6 +604,9 @@ D0_CG_ITERS = 50                # d0 field: conjugate-gradient iterations of eac
 HEIGHT_PRIOR_SD = 0.05           # tabulated edge heights: their relative standard deviation about the table times a scale
 TEXTURE_SMOOTH_SD = 0.1          # per-voxel texture: the standard deviation of a coefficient's step between neighbouring voxels
 TEXTURE_RIDGE_SD = 1.0           # per-voxel texture: each coefficient's standard deviation about 0 (a random powder)
+# per-voxel texture with shape_model 'cubic46': each degree-6 coefficient's standard deviation about 0. It has the value of
+# TEXTURE_RIDGE_SD, and it is a separate setting so that the degree-6 part can be held more tightly.
+TEXTURE6_RIDGE_SD = 1.0
 TEXTURE_CG_ITERS = 20            # per-voxel texture: conjugate-gradient iterations of each texture step
 TEXTURE_STEP_TRIES = (1.0, 0.5, 0.25, 0.125)   # per-voxel texture: step lengths tried by the line search
 
@@ -811,36 +815,40 @@ class TomoFit:
         self.tex_basis = torch.einsum('ai,bj,ck->abcijk', b1, b1, b1).reshape(n, n, n, k ** 3).to(self.V.dtype)
         self.sync()
 
-    def set_texture_voxels(self, smooth_sd=TEXTURE_SMOOTH_SD, ridge_sd=TEXTURE_RIDGE_SD):
+    def set_texture_voxels(self, smooth_sd=TEXTURE_SMOOTH_SD, ridge_sd=TEXTURE_RIDGE_SD, ridge6_sd=TEXTURE6_RIDGE_SD):
         """Per-voxel texture (shape_model 'cubic4' with Hybrid2 texture_basis = 9): each cubic material's 9 degree-4
         coefficients in every voxel, Tx (n, n, n, materials with a cubic texture, 9), starting as a random powder. The
         model's field weights are held at the identity, so each ray's Q is its density-weighted mean coefficients.
         The prior is quadratic: neighbouring voxels differ with standard deviation smooth_sd, and each coefficient has
-        standard deviation ridge_sd about 0, which holds the combinations the views cannot see. texture_step updates Tx."""
+        standard deviation ridge_sd about 0, which holds the combinations the views cannot see. texture_step updates Tx.
+        With shape_model 'cubic46' (Hybrid2 texture_basis = 22), each voxel holds the 9 degree-4 and then the 13 degree-6
+        coefficients, and the degree-6 ones have the standard deviation ridge6_sd about 0."""
         fit = self.fit; M = fit.M
-        if M.tex_nb != 9:
-            raise ValueError('per-voxel texture needs a model with texture_basis = 9')
-        eye = torch.eye(9, dtype=torch.float64, device=fit.g.device).reshape(-1)
+        nc = getattr(M, 'n_tex', 9)
+        if nc == 0 or M.tex_nb != nc:
+            raise ValueError(f'per-voxel texture needs a view-dependent texture model with texture_basis = {nc or 9}')
+        eye = torch.eye(nc, dtype=torch.float64, device=fit.g.device).reshape(-1)
         for r in range(M.R):
             x0, x1 = M.slices[r]['x']
             fit.g[x0:x1] = eye; M.lb[x0:x1] = eye.to(M.lb.device); M.ub[x0:x1] = eye.to(M.ub.device)
         self.tex_r = [r for r in range(M.R) if float(M.mats[r]['k4'].abs().max()) > 0]
         n = self.V.shape[0]
-        self.Tx = torch.zeros(n, n, n, len(self.tex_r), 9, device=self.V.device, dtype=self.V.dtype)
+        self.Tx = torch.zeros(n, n, n, len(self.tex_r), nc, device=self.V.device, dtype=self.V.dtype)
         self.tex_smooth_sd, self.tex_ridge_sd = float(smooth_sd), float(ridge_sd)
+        self.tex_ridge6_sd = float(ridge6_sd)
         self.sync()
 
     def texture_rays(self, V, Tx, W):
         """Per material, each ray's density-weighted mean texture coefficients (P, 9): projection(V_r Tx_r) /
         projection(V_r); zeros for materials without a cubic texture and where a ray misses the material."""
-        nt = len(self.tex_r); P = W.shape[0]
-        out = [torch.zeros(P, 9, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
+        nt = len(self.tex_r); P = W.shape[0]; nc = Tx.shape[-1]          # nc: 9 coefficients, or 22 with 'cubic46'
+        out = [torch.zeros(P, nc, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
         if nt == 0:
             return out
-        U = self.proj.with_q(9 * nt).fwd(torch.cat([V[..., r:r + 1] * Tx[..., i, :] for i, r in enumerate(self.tex_r)], -1))
+        U = self.proj.with_q(nc * nt).fwd(torch.cat([V[..., r:r + 1] * Tx[..., i, :] for i, r in enumerate(self.tex_r)], -1))
         for i, r in enumerate(self.tex_r):
             Wr = W[:, r:r + 1]
-            out[r] = torch.where(Wr > EPS_W_MIN, U[:, 9 * i:9 * i + 9] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
+            out[r] = torch.where(Wr > EPS_W_MIN, U[:, nc * i:nc * i + nc] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
 
     def texture_prior(self, Tx):
@@ -848,10 +856,17 @@ class TomoFit:
         tot = 0.0
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
+        if Tx.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
+            return tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
+                + 0.5 * float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2
         return tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
 
     def _texture_prior_apply(self, X):
         """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
+        if X.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
+            inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=X.dtype)
+            inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
+            return self.laplacian(X) / self.tex_smooth_sd ** 2 + X * inv
         return self.laplacian(X) / self.tex_smooth_sd ** 2 + X / self.tex_ridge_sd ** 2
 
     def set_d0_field(self, smooth_sd=D0_SMOOTH_SD, ridge_sd=D0_RIDGE_SD):
@@ -919,47 +934,15 @@ class TomoFit:
         """One Gauss-Newton step on the per-voxel texture Tx with the volumes, strain and spectra fixed, by conjugate
         gradients on the normal equations, then a line search on the data loss plus the texture prior. Each ray's
         Fisher information in its mean coefficients is (Y Y^T) x B, with Y the view's degree-4 harmonics and B
-        (materials x materials) from each material's texture curve (FitB.texture_curve). Returns the objective's change."""
+        (materials x materials) from each material's texture curve (FitB.texture_curve). Returns the objective's change.
+        With shape_model 'cubic46', the degree-4 and the degree-6 coefficients each have their own texture curve."""
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
-        fit = self.fit; M = fit.M; nt = len(self.tex_r)
+        fit = self.fit; nt = len(self.tex_r)
         if nt == 0:
             return 0.0
-        self._sync_if_needed(); cache = fit._state(fit.g); _, Rb, _ = cache
-        P = fit.P; Y = M._harmonics_views().to(self.V.dtype)
-        a = torch.zeros(P, nt, device=self.V.device, dtype=self.V.dtype)        # sum_k r d_r per ray
-        B = torch.zeros(P, nt, nt, device=self.V.device, dtype=self.V.dtype)    # sum_k w d_r d_r' per ray
-        # With lean_passes, this pass also sums the data loss, as data_loss would, so obj0 below costs no pass.
-        devs = [] if self.lean_passes else None
-        for sl in fit.chunks():
-            m, E, n_, beta, s_ = fit.mean(sl, cache=cache)
-            mm = m.clamp_min(1e-12); T = fit.T_chunk(sl)
-            if devs is not None:
-                devs.append(fit._chunk_total(fit.deviance_terms(sl, m, T).sum(dtype=torch.float64)))
-            r_ = fit.residual(sl, T, mm); w_ = fit.weight(sl, mm)
-            W = fit.W[sl]
-            d = torch.stack([-s_ * M.apply_band(E * (W[:, r:r + 1] * fit.texture_curve(sl, r)), Rb) for r in self.tex_r], 2)
-            a[sl] = torch.einsum('pk,pkr->pr', r_, d).to(a.dtype)
-            B[sl] = torch.einsum('pk,pkr,pks->prs', w_, d, d).to(B.dtype)
-        if devs is not None:
-            fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
-        views = fit.ray_view; Yv = Y[views]                                         # (P, 9)
-        Wt = torch.stack([fit.W[:, r] for r in self.tex_r], 1)                      # (P, nt)
-        inv_w = torch.where(Wt > EPS_W_MIN, 1.0 / Wt.clamp_min(EPS_W_MIN), torch.zeros_like(Wt))
-        Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
-        pr = self.proj.with_q(9 * nt)
-
-        def A(X):                                        # voxel coefficients -> rays' mean coefficients (P, nt, 9)
-            return pr.fwd((Vt[..., None] * X).reshape(*X.shape[:3], 9 * nt)).reshape(P, nt, 9) * inv_w[..., None]
-
-        def At(Yr):                                      # its adjoint
-            return pr.back((Yr * inv_w[..., None]).reshape(P, 9 * nt)).reshape(*Vt.shape, 9) * Vt[..., None]
-
-        def fisher(C):                                   # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
-            z = torch.einsum('pj,prj->pr', Yv, C)
-            return torch.einsum('prs,ps->pr', B, z)[..., None] * Yv[:, None, :]
-
-        rhs = -(At(a[..., None] * Yv[:, None, :]) + self._texture_prior_apply(self.Tx))
+        grad_data, A, At, fisher = self._texture_system()
+        rhs = -(grad_data + self._texture_prior_apply(self.Tx))
         x = torch.zeros_like(self.Tx); r_cg = rhs.clone(); p_cg = r_cg.clone(); rr = float((r_cg * r_cg).sum())
         for _ in range(cg_iters):
             q = At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg)
@@ -979,6 +962,81 @@ class TomoFit:
                 return obj - obj0
         fit.tex_Q = old_Q
         return 0.0
+
+    def texture_gradient(self):
+        """Returns the gradient of the data loss plus the texture prior with respect to the per-voxel texture Tx, at the
+        current state, with Tx's shape. texture_step steps along the Gauss-Newton direction made from it. Use it to check
+        the texture step."""
+        self.refresh_spread()
+        self.fit.refresh_open_beam()
+        if len(self.tex_r) == 0:
+            return torch.zeros_like(self.Tx)
+        return self._texture_system()[0] + self._texture_prior_apply(self.Tx)
+
+    def _texture_system(self):
+        """Returns the parts of the texture step's normal equations at the current state: the data loss's gradient with
+        respect to Tx, the map A from voxel coefficients to the rays' mean coefficients, its adjoint At, and the rays'
+        Fisher information applied to mean coefficients (functions of tensors). See texture_step."""
+        fit = self.fit; M = fit.M; nt = len(self.tex_r)
+        nc = self.Tx.shape[-1]; no = 1 if nc == CUBIC4_COEFFS else 2      # the texture's orders: degree 4, and 6
+        self._sync_if_needed(); cache = fit._state(fit.g); _, Rb, _ = cache
+        P = fit.P; Y = M._harmonics_views().to(self.V.dtype)
+        a = torch.zeros(P, nt * no, device=self.V.device, dtype=self.V.dtype)        # sum_k r d_r per ray
+        B = torch.zeros(P, nt * no, nt * no, device=self.V.device, dtype=self.V.dtype)    # sum_k w d_r d_r' per ray
+        # With lean_passes, this pass also sums the data loss, as data_loss would, so texture_step's obj0 costs no pass.
+        devs = [] if self.lean_passes else None
+        for sl in fit.chunks():
+            m, E, n_, beta, s_ = fit.mean(sl, cache=cache)
+            mm = m.clamp_min(1e-12); T = fit.T_chunk(sl)
+            if devs is not None:
+                devs.append(fit._chunk_total(fit.deviance_terms(sl, m, T).sum(dtype=torch.float64)))
+            r_ = fit.residual(sl, T, mm); w_ = fit.weight(sl, mm)
+            W = fit.W[sl]
+            if no == 1:
+                d = torch.stack([-s_ * M.apply_band(E * (W[:, r:r + 1] * fit.texture_curve(sl, r)), Rb) for r in self.tex_r], 2)
+            else:                       # per material, the degree-4 and then the degree-6 curve
+                d = torch.stack([-s_ * M.apply_band(E * (W[:, r:r + 1] * cv), Rb) for r in self.tex_r
+                                 for cv in self._texture_curves(sl, r, no)], 2)
+            a[sl] = torch.einsum('pk,pkr->pr', r_, d).to(a.dtype)
+            B[sl] = torch.einsum('pk,pkr,pks->prs', w_, d, d).to(B.dtype)
+        if devs is not None:
+            fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
+        views = fit.ray_view; Yv = Y[views]                                         # (P, nc)
+        Wt = torch.stack([fit.W[:, r] for r in self.tex_r], 1)                      # (P, nt)
+        inv_w = torch.where(Wt > EPS_W_MIN, 1.0 / Wt.clamp_min(EPS_W_MIN), torch.zeros_like(Wt))
+        Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
+        pr = self.proj.with_q(nc * nt)
+
+        def A(X):                                        # voxel coefficients -> rays' mean coefficients (P, nt, nc)
+            return pr.fwd((Vt[..., None] * X).reshape(*X.shape[:3], nc * nt)).reshape(P, nt, nc) * inv_w[..., None]
+
+        def At(Yr):                                      # its adjoint
+            return pr.back((Yr * inv_w[..., None]).reshape(P, nc * nt)).reshape(*Vt.shape, nc) * Vt[..., None]
+
+        if no == 1:
+            def fisher(C):                               # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
+                z = torch.einsum('pj,prj->pr', Yv, C)
+                return torch.einsum('prs,ps->pr', B, z)[..., None] * Yv[:, None, :]
+
+            return At(a[..., None] * Yv[:, None, :]), A, At, fisher
+        # cubic46: Ym (P, 2, nc) holds each ray's degree-4 harmonics in row 0 and its degree-6 harmonics in row 1, so
+        # that Ym C gives the ray's two texture terms per material
+        Ym = torch.zeros(P, no, nc, device=Yv.device, dtype=Yv.dtype)
+        Ym[:, 0, :CUBIC4_COEFFS] = Yv[:, :CUBIC4_COEFFS]; Ym[:, 1, CUBIC4_COEFFS:] = Yv[:, CUBIC4_COEFFS:]
+
+        def fisher(C):                                   # the Fisher information applied to mean coefficients (P, nt, nc)
+            z = torch.einsum('poj,prj->pro', Ym, C).reshape(P, nt * no)
+            return torch.einsum('pab,pb->pa', B, z).reshape(P, nt, no) @ Ym
+
+        return At(a.reshape(P, nt, no) @ Ym), A, At, fisher
+
+    def _texture_curves(self, sl, r, no):
+        """Returns material r's texture curves (FitB.texture_curve) of the rays sl for the orders 0 .. no - 1, with the
+        rays' edge terms and texture factors computed once."""
+        fit = self.fit; M = fit.M; eps = fit.eps[sl]; tq = fit._views(sl)
+        terms = M.edge_terms(fit.g, eps, r, fit._sd(sl))
+        fac = M.texture_factor_rays(fit.g, r, tq.views, tq.Q[r])
+        return [fit.texture_curve(sl, r, eps, terms, fac, order=o) for o in range(no)]
 
     def texture_q(self, V, W):
         """Per material, the rays' basis weights (P, nb): the density-weighted ray averages of the texture field's
@@ -3120,7 +3178,9 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     detector's sensors as (rows, channels) tiles, each with its own open-beam level when air rays are found.
     shape_model='cubic4' gives each cubic material its lowest-order texture (9 coefficients, linear; model.harmonics4):
     each view's edges carry their own factor (it needs the strain-tensor weights, which hold the views' beam
-    directions). The texture starts as a random powder. per_bin_dispersion=True divides the dose
+    directions). The texture starts as a random powder. shape_model='cubic46' adds the degree-6 cubic harmonic (13 more
+    coefficients; model.harmonics6), and texture_voxels then gives every voxel 22 coefficients.
+    per_bin_dispersion=True divides the dose
     by each bin's measured dispersion (noise.noise_statistics' dispersion_per_bin) instead of the overall one; it needs
     noise='measure'. open_beam_obs: the open beam's counts over the sample's at T = 1, when each transmission was divided
     by a measured open beam. The likelihood then includes the open beam's counting noise (model.deviance_terms), and the
@@ -3245,7 +3305,9 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if d0_from_data:
         a0 = [float(th[0]) for th in thetas]
     M = Hybrid2(lam, d, lats, smooth_degree=smooth_degree, n_contam=n_contam, device=device,
-                shape_model=shape_model, texture_basis=9 if texture_voxels is not None else texture_knots ** 3)
+                shape_model=shape_model,
+                texture_basis=TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
+                else texture_knots ** 3)
     g = torch.zeros(M.n_global, device=device, dtype=torch.float64)
     g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, resolution[0], IC_START_A0, resolution[1], IC_START_LAM_R, IC_START_TS, 0.0, 0.0],
                                               dtype=torch.float64)
@@ -3272,7 +3334,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     for r in range(R):
         ls_init_material(M, g, r, targets[r], a0[r])
         M.lb[M.slices[r]['a']] = M.ub[M.slices[r]['a']] = a0[r]                    # d0 reference
-        if shape_model == 'cubic4':                                              # a random powder: no degree-4 term
+        if shape_model in VIEW_TEXTURES:                                         # a random powder: no texture term
             g[M.slices[r]['x'][0]:M.slices[r]['x'][1]] = 0.0
     Mx = np.linalg.lstsq(targets.T, H0_local.T.astype(np.float64), rcond=None)[0].T
     Wr = torch.as_tensor(np.clip(W0 @ Mx, 0, None), device=device, dtype=torch.float32)
@@ -3308,7 +3370,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
         fit.set_shared_open_beam(ob, shared_open_beam['pixel'], shared_open_beam['exposure'])
     else:
         fit.open_beam_obs = open_beam_obs
-    if shape_model == 'cubic4':                                                    # each view's beam, each ray's view
+    if shape_model in VIEW_TEXTURES:                                               # each view's beam, each ray's view
         from .geometry import directions_from_weights
         assert weights is not None, 'a view-dependent texture needs the strain-tensor weights (they hold the beam directions)'
         rpv = getattr(proj, 'rays_per_view', proj.n * proj.n)
