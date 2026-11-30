@@ -3470,7 +3470,8 @@ class TomoFit:
         `probes` random sign vectors; each probe costs two solves of up to `cg_iters` curvature products.
 
         With several materials, the result is a list with one such dict per material. Material r's bounds are over the
-        voxels of `body` that are its own (material_voxels), and the solves cover all materials' coefficients."""
+        voxels of `body` where the eigenstrain map gives material r a strain (its stiff voxels), and the solves cover
+        all materials' coefficients. The entry is None for a material with no such voxels in `body`."""
         H, shape = self._eigen_curvature_op(spacing)
         state = self._eigen_state(spacing)
         sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD
@@ -3487,7 +3488,11 @@ class TomoFit:
             return _noise_bounds(H, lambda e: At(e[..., None, :])[0], ridge, Q, Qt, rho, body,
                                  components, probes, cg_iters, tol, g)
         Q, Qt = self._block_differences(shape) if ssd else (None, None)
-        own, out = self.material_voxels(), []
+        if state.get('bonded'):                                   # the voxels where each material's strain is fitted
+            stiff = [f > 0 for f in state['fills']]
+        else:
+            stiff = [torch.zeros_like(body) if emap is None else emap.w > 0 for emap in state['maps']]
+        out = []
         for r in range(self.R):                                   # material r's strain is block r of the strain map
 
             def Jt(e, r=r):
@@ -3495,7 +3500,9 @@ class TomoFit:
                 full[..., r, :] = e
                 return At(full)
 
-            out.append(_noise_bounds(H, Jt, ridge, Q, Qt, rho, body & own[..., r], components, probes, cg_iters, tol, g))
+            mine = body & stiff[r]
+            out.append(_noise_bounds(H, Jt, ridge, Q, Qt, rho, mine, components, probes, cg_iters, tol, g)
+                       if bool(mine.any()) else None)
         return out
 
     def eigen_strain(self, c, spacing):
