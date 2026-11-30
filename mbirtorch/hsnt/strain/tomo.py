@@ -2730,6 +2730,27 @@ class TomoFit:
         self.last_eigen['surface_traction_rms'] = math.sqrt(float((state['Pc'] ** 2).sum()) / (3 * n_bnd))
         return out
 
+    def _largest_piece(self, w):
+        """The stiffness weights w (n, n, n) kept only on their largest face-connected piece. A piece that touches no
+        other stiff voxel floats free: its rigid motions make the elastic problem singular and the solves fail
+        (2026-11-30, the measured Fe cube). Warns once with the number of voxels that lose their stiffness."""
+        from scipy import ndimage
+        m = (w > 0).cpu().numpy()
+        lab, n_lab = ndimage.label(m)
+        if n_lab <= 1:
+            return w
+        sizes = np.bincount(lab.ravel())[1:]
+        keep = torch.as_tensor(lab == (1 + int(np.argmax(sizes))), device=w.device)
+        dropped = int(m.sum() - keep.sum())
+        if not getattr(self, '_warned_pieces', False):
+            self._warned_pieces = True
+            print(f'WARNING: the eigenstrain\'s stiffness is kept only on the sample\'s largest connected piece: {dropped} '
+                  f'voxels in {n_lab - 1} separate pieces get no stiffness and no strain from the eigenstrain (their '
+                  f'strain is zero), because a free-floating piece makes the elastic solves fail. The fit is otherwise '
+                  f'unchanged. If such pieces are real sample parts, raise EIGEN_MIN_FILL or check the volume fractions.',
+                  flush=True)
+        return w * keep
+
     def _eigen_state(self, spacing):
         """The eigenstrain map, its basis and the coefficients (self._eigen), built when the mask, the spacing or (with
         eigen_refresh) the stiffness weights change. A new state starts from the least-squares fit of the current strain."""
@@ -2740,6 +2761,7 @@ class TomoFit:
         typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
         fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
         w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
+        w = self._largest_piece(w)                                # islands would make the elastic problem singular
         key = (hash(own.cpu().numpy().tobytes()), int(spacing))
         if getattr(self, 'eigen_refresh', False):                 # the map also follows the stiffness weights
             key = key + (hash(w.cpu().numpy().tobytes()),)
