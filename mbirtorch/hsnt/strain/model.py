@@ -2458,6 +2458,55 @@ class FitB:
         mean."""
         return self.deviance_terms(sl, self.mean(sl, W=W, eps=eps, cache=cache, eps_all=eps_all)[0], self.T_chunk(sl)).sum(1, dtype=torch.float64)
 
+    # -- the strain-level edge model (TomoFit.edge_levels): each ray's attenuation is a sum over fixed strain levels
+    def level_mean(self, sl, Wl, mus, cache):
+        """Returns the model (Pc, K) of the rays sl and its parts (E, n, beta, s) under the strain-level edge model.
+        Wl (Pc, R, L) holds each ray's projected density at each of L strain levels. mus (L, R, Kf) holds each
+        material's spectrum at each level, as seen by these rays. A ray's attenuation is the sum over the materials and
+        the levels of Wl times the level's spectrum. The contamination's transmission uses each ray's total projected
+        density, which is the sum of Wl over the levels. cache is the state at the current parameters (_state). Use it
+        for a tomographic fit that sums every voxel's shifted edge along each ray (TomoFit.edge_levels)."""
+        M = self.M
+        _, Rb, kap = cache
+        X = torch.einsum('prl,lrk->pk', Wl.to(M.dt), mus.to(M.dt))
+        E = torch.exp(-X)
+        n = M.apply_band(E, Rb)
+        beta = torch.exp(-Wl.sum(2).to(M.dt) @ kap.T)
+        s = 1 - self.f.sum(0)
+        return s * n + beta @ self.f, E, n, beta, s
+
+    def level_system(self, sl, Wl, mus, cache, deviance=None, slopes=None):
+        """Returns the gradient (Pc, R L) and the Fisher information (Pc, R L, R L) of the deviance of the rays sl with
+        respect to their projected densities at the strain levels, Wl (Pc, R, L) (level_mean). The unknowns are ordered
+        material by material, and the levels run fastest. deviance is a list to which the rays' deviance at Wl is
+        appended, or None.
+
+        With slopes (S, R, Kf), the unknowns are instead S channels per material that add slopes[s, r] times their
+        value to the ray's attenuation, and the contamination does not depend on them. TomoFit.edge_levels passes the
+        differences of neighbouring levels' spectra over the levels' spacing. A change of strain moves density between
+        two neighbouring levels, so these channels give the strain's derivatives without the cancellation of two
+        nearly equal level columns."""
+        M = self.M
+        m, E, n, beta, s = self.level_mean(sl, Wl, mus, cache)
+        _, Rb, kap = cache
+        Pc, R, L = Wl.shape
+        if slopes is not None:
+            # The model's derivative with respect to channel (r, s) is -s band(E_p slopes_sr).
+            S = slopes.shape[0]
+            prod = (E[:, None, None, :] * slopes.to(M.dt).permute(1, 0, 2)[None]).reshape(Pc * R * S, -1)
+            Jac = (-s * M.apply_band(prod, Rb)).reshape(Pc, R * S, -1)
+        else:
+            # The model's derivative with respect to Wl[p, r, l] is -s band(E_p mu_lr) - sum_j f_j beta_pj kappa_jr.
+            prod = (E[:, None, None, :] * mus.to(M.dt).permute(1, 0, 2)[None]).reshape(Pc * R * L, -1)
+            Jac = -s * M.apply_band(prod, Rb).reshape(Pc, R, L, -1)
+            Jac = (Jac - torch.einsum('jk,pj,jr->prk', self.f, beta, kap)[:, :, None, :]).reshape(Pc, R * L, -1)
+        mm = m.clamp_min(1e-12); T = self.T_chunk(sl)
+        grad = torch.einsum('pk,pnk->pn', self.residual(sl, T, mm), Jac).double()
+        F = torch.einsum('pk,pak,pbk->pab', self.weight(sl, mm), Jac, Jac).double()
+        if deviance is not None:
+            deviance.append(self._chunk_total(self.deviance_terms(sl, m, T).sum(dtype=torch.float64)))
+        return grad, F
+
     # -- contamination on a multiscale dictionary: f_j = A c_j, c >= 0, each atom switched on by its own score test
     def build_atoms(self, widths=(1, 8, 32, 128)):
         """Nonnegative atoms over the measured bins: single bins and cubic B-spline bumps of the given widths (in

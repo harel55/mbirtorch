@@ -43,6 +43,11 @@ MASK_FLOOR_REL = 0.1            # the material mask ('median'): the typical dens
 MASK_MEDIAN_REL = 0.5           # ... and the mask is the voxels whose density exceeds this fraction of it
 OTSU_BINS = 256                 # histogram bins of the 'otsu' material mask
 EDGE_SKEW_MAX = 1.0             # edge_skew: a ray's third cumulant of strain is clamped to this many times its spread cubed
+EDGE_LEVELS = 31                # edge_levels=True: the number of strain levels of the exact edge model (the weld phantom's)
+EDGE_LEVEL_PAD = 0.1            # edge_levels: the level grid reaches past the strain range by this fraction of the range
+                                # at each end, so a step's line search mostly stays inside the grid
+EDGE_LEVEL_MIN_SPAN = 1e-4      # edge_levels: the level grid spans at least this much strain (a uniform strain included),
+                                # so a step from a uniform strain sees the edge's slope over a physical strain change
 VOLUME_FRACTION_MAX = 1.0       # with fraction=True, a voxel holds at most all of a material (a physical bound)
 SUPPORT_REL = 0.1               # the support: voxels whose 3 x 3 x 3 mean density exceeds this fraction of the maximum
 EQUILIBRIUM_SD = 1e-5           # the equilibrium prior's standard deviation of div(stress) / Young's modulus per voxel
@@ -88,6 +93,7 @@ EIGEN_CG_ITERS = 20             # eigenstrain_step: conjugate-gradient iteration
 EIGEN_RIDGE_SD = 1e-2           # eigenstrain_step: the eigenstrain coefficients' weak ridge (strain units); it only fixes
                                 # the eigenstrains that cause no stress (compatible ones), which the data cannot see
 EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried before the parabola's minimizer
+EIGEN_LINE_MAX = 2.0            # eigenstrain_step: the longest step the parabola's minimizer may give
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
@@ -584,6 +590,36 @@ def _geometry_key(proj):
     return (proj.n, proj.kind, proj.angles.tobytes(), proj.channel_offset, vo, proj.row_offset, bool(proj.ror_mask))
 
 
+def _single_view_ops(proj, v, Q):
+    """Returns two functions for view v (counted over all series) of proj, a Projector, MultiProjector or
+    FineProjector, with Q stacked volumes. The first projects volumes (n, n, n, Q) to that view's rays (rays per view,
+    Q), as proj.fwd's rows of view v would be. The second is its adjoint. TomoFit.edge_levels uses them, because each
+    view projects volumes of its own."""
+    if hasattr(proj, 'inner'):                                                    # a FineProjector
+        f, nd = proj.factor, proj.n_det
+        fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
+
+        def fwd(vols):
+            return fwd_i(vols).reshape(nd, f, nd, f, -1).mean((1, 3)).reshape(nd * nd, -1) / f
+
+        def back(rays):
+            r = rays.reshape(nd, 1, nd, 1, -1).expand(nd, f, nd, f, rays.shape[-1]) / f ** 3
+            return back_i(r.reshape(nd * f * nd * f, -1).contiguous())
+        return fwd, back
+    if hasattr(proj, 'parts'):                                                    # a MultiProjector
+        for tr, p in proj.parts:
+            if v < p.V:
+                fwd_p, back_p = _single_view_ops(p, v, Q)
+                return (lambda vols: fwd_p(MultiProjector._to_series(vols, tr)),
+                        lambda rays: MultiProjector._from_series(back_p(rays), tr).contiguous())
+            v -= p.V
+        raise IndexError('view out of range')
+    vo = None if proj.view_offsets is None else proj.view_offsets[v:v + 1]
+    sub = Projector(proj.n, proj.angles[v:v + 1], Q, proj.channel_offset, proj.ror_mask, vo, proj.row_offset,
+                    proj.one_model_views)
+    return sub.fwd, sub.back
+
+
 def _spread_monomials(C, order):
     """Returns the distinct products of order strain components out of C, as a list of index tuples (c <= d <= ...),
     and the multiplicity of each product, which is the number of orderings of its indices. TomoFit.refresh_spread
@@ -805,6 +841,14 @@ class TomoFit:
         # (fit.eps_k3). The model's edges then carry edge_step's skew term. It applies only with edge_spread. Each
         # refresh then projects 56 more products per material. It is off by default.
         self.edge_skew = False
+        # edge_levels=L (an int, or True for EDGE_LEVELS) makes eigenstrain_step and stressfn_step use the exact edge
+        # model for the data term: each voxel's shifted edge is summed along each ray. Per view, each voxel's density is
+        # split linearly between the two strain levels nearest its strain along that view's beam, the split densities
+        # are projected per level, and each level has its own spectrum. The volume steps keep the mean-strain model.
+        # It is None (off) by default. It needs isotropic elastic constants, no texture field and one process.
+        self.edge_levels = None
+        # edge_level_range fixes the levels' range (set_level_grid). It is None by default: the range follows the strain.
+        self.edge_level_range = None
         self.sync()
 
     # ---- projections
@@ -2601,6 +2645,202 @@ class TomoFit:
         self._sync_strain()                                  # only the strain changed (all of sync without lean_passes)
         return moved
 
+    # ---- the strain-level edge model (edge_levels)
+    # For material r, view v and voxel x, s_v(x) = sum_c w_vc E_rc(x) is the strain along the beam. Each voxel's density
+    # is split between the levels i0 and i0 + 1 that bracket s_v(x), with the weights 1 - fr and fr (linear
+    # interpolation, extended linearly past the grid's ends). The ray's density at level l is the projection
+    # Wl = A_v (V h_l(s_v)), and its attenuation is sum_rl Wl mu_r(lambda; level l). The derivative of h_l with respect
+    # to the strain is -1 / step at i0 and 1 / step at i0 + 1, so the rays' densities at the levels are linear in the
+    # strain between two level crossings. The attenuation's change for a strain change ds is therefore
+    # sum_ri A_v (V ds [i0 = i]) D_ri, with D_ri = (mu_r(level i + 1) - mu_r(level i)) / step the slope over interval i.
+    # The Gauss-Newton step works in these interval channels, whose Jacobian columns are the slopes themselves.
+    def level_count(self):
+        """Returns the number of strain levels of the edge_levels model, or None when the model is off."""
+        L = getattr(self, 'edge_levels', None)
+        if L is None or L is False:
+            return None
+        return EDGE_LEVELS if L is True else int(L)
+
+    def _level_check(self):
+        """Raises an error when the edge_levels model cannot describe this fit."""
+        fit = self.fit
+        if self.anisotropic:
+            raise NotImplementedError('edge_levels needs isotropic elastic constants (no Hybrid2.set_dec)')
+        if fit.M.tex_nb > 1 or getattr(self, 'Tx', None) is not None:
+            raise NotImplementedError('edge_levels needs a texture per view or none (no texture field)')
+        if fit.P != self.proj.V * self._rays_per_view():
+            raise NotImplementedError('edge_levels needs all rays in one process')
+        if self.level_count() < 2:
+            raise ValueError('edge_levels needs at least 2 levels')
+
+    def _rays_per_view(self):
+        return getattr(self.proj, 'rays_per_view', self.V.shape[0] ** 2)
+
+    def _view_weights(self):
+        """Returns each view's weights on the strain components (views, C)."""
+        return self.w_ray[::self._rays_per_view()]
+
+    def set_level_grid(self, E=None):
+        """Sets the strain levels of the edge_levels model from the strain E (n, n, n, R, C), the current strain by
+        default. Each material gets level_count() levels evenly spaced over the range of the strain along the beam that
+        any view sees in the material's voxels (density above zero), widened by EDGE_LEVEL_PAD of the range at each end.
+        The levels stay fixed until the next call, so all losses of one step use one model. With the attribute
+        edge_level_range set to a pair (lowest, highest) of strains, or a list of such pairs per material, the levels
+        span exactly that range instead (as a phantom's levels do). E may also be a tuple of strains. The levels then
+        span the strains of all of them."""
+        Es = (self.E,) if E is None else (tuple(E) if isinstance(E, (tuple, list)) else (E,))
+        L = self.level_count()
+        wv = self._view_weights().double()
+        fixed = getattr(self, 'edge_level_range', None)
+        if fixed is not None and not isinstance(fixed[0], (tuple, list)):
+            fixed = [fixed] * self.R
+        lo, step = [], []
+        with torch.no_grad():
+            for r in range(self.R):
+                if fixed is not None:
+                    a, b = (float(x) for x in fixed[r])
+                    lo.append(a)
+                    step.append(max(b - a, EDGE_LEVEL_MIN_SPAN) / (L - 1))
+                    continue
+                S = torch.cat([E[..., r, :][self.V[..., r] > 0].double() for E in Es])
+                if S.shape[0] == 0:
+                    a = b = 0.0
+                else:
+                    a = min(float((S @ w).min()) for w in wv)
+                    b = max(float((S @ w).max()) for w in wv)
+                span = max(b - a, EDGE_LEVEL_MIN_SPAN)
+                mid = 0.5 * (a + b)
+                lo.append(mid - (0.5 + EDGE_LEVEL_PAD) * span)
+                step.append((1 + 2 * EDGE_LEVEL_PAD) * span / (L - 1))
+        dev = self.V.device
+        self._level_grid = (torch.tensor(lo, dtype=torch.float64, device=dev),
+                            torch.tensor(step, dtype=torch.float64, device=dev), L)
+        self._level_spectra_kept = None
+
+    def levels(self):
+        """Returns the strain levels (L, R) of the edge_levels model, as float64."""
+        lo, step, L = self._level_grid
+        return lo[None, :] + step[None, :] * torch.arange(L, device=lo.device, dtype=torch.float64)[:, None]
+
+    def _level_op(self, v, Q):
+        """Returns the projection functions of view v for Q stacked volumes (_single_view_ops), kept while the
+        geometry is the same."""
+        key = _geometry_key(self.proj)
+        kept = getattr(self, '_level_ops', None)
+        if kept is None or kept[0] != key:
+            kept = self._level_ops = (key, {})
+        ops = kept[1].setdefault(Q, [None] * self.proj.V)
+        if ops[v] is None:
+            ops[v] = _single_view_ops(self.proj, v, Q)
+        return ops[v]
+
+    def _level_hat(self, v, E, per):
+        """Returns, for view v, the channel of each voxel's lower level (n, n, n, R) long, its share fr of the upper
+        level (n, n, n, R) and the levels' spacing (R,), in the volume's dtype. Material r's channels are r per to
+        r per + per - 1 (per is L for the levels and L - 1 for the intervals between them)."""
+        lo, step, L = self._level_grid
+        s = (E * self._view_weights()[v].to(E.dtype)).sum(-1).double()                        # (n, n, n, R)
+        t = (s - lo) / step
+        i0 = t.floor().clamp(0, L - 2)
+        base = torch.arange(self.R, device=t.device) * per
+        return i0.long() + base, (t - i0).to(self.V.dtype), step.to(self.V.dtype)
+
+    def _level_spectra(self, v):
+        """Returns each material's spectrum at each level as view v sees it (L, R, Kf), in the model's dtype. They are
+        kept while the global parameters and the levels are the same."""
+        fit = self.fit; M = fit.M
+        rv = None if fit.ray_view is None else int(fit.ray_view[v * self._rays_per_view()])
+        g = fit.g
+        kept = getattr(self, '_level_spectra_kept', None)
+        if kept is None or kept[0] is not g or kept[1] != g._version:
+            kept = self._level_spectra_kept = (g, g._version, {})
+        if rv not in kept[2]:
+            with torch.no_grad():
+                lv = self.levels()
+                views = None if rv is None else torch.full((lv.shape[0],), rv, dtype=torch.long, device=lv.device)
+                kept[2][rv] = M.spectra(g, lv, views, fit._spectra_tex(g)).to(M.dt)
+        return kept[2][rv]
+
+    def _level_slopes(self, v):
+        """Returns each material's spectrum's slope in the strain over each interval between neighbouring levels, as
+        view v sees it (L - 1, R, Kf): the difference of the two levels' spectra over the levels' spacing."""
+        mus = self._level_spectra(v)
+        step = self._level_grid[1].to(mus.dtype)
+        return (mus[1:] - mus[:-1]) / step[None, :, None]
+
+    def _level_rays(self, v, V, E):
+        """Returns the rays of view v at the levels (rays per view, R, L): the projections of each voxel's density
+        split between its two levels."""
+        n, R, L = V.shape[0], self.R, self._level_grid[2]
+        idx, fr, _ = self._level_hat(v, E, L)
+        vol = torch.zeros(n, n, n, R * L, device=V.device, dtype=V.dtype)
+        vol.scatter_add_(-1, idx, V * (1 - fr))
+        vol.scatter_add_(-1, idx + 1, V * fr)
+        return self._level_op(v, R * L)[0](vol).reshape(-1, R, L)
+
+    def _level_jvp(self, dE, V, E):
+        """Returns the rays' interval channels (P, R (L - 1)) for a change dE of the strain at E: per material and
+        interval, the projection of V times the change of the strain along the beam over the voxels whose strain lies
+        in that interval. The rays' attenuation changes by the sum over the channels of the channel times that
+        interval's slope (_level_slopes), and the rays' densities at the levels change by the differences of the
+        channels over the spacing."""
+        n, R, S = V.shape[0], self.R, self._level_grid[2] - 1
+        out = []
+        for v in range(self.proj.V):
+            idx, _, _ = self._level_hat(v, E, S)
+            vol = torch.zeros(n, n, n, R * S, device=V.device, dtype=V.dtype)
+            vol.scatter_add_(-1, idx, V * (dE * self._view_weights()[v].to(dE.dtype)).sum(-1).to(V.dtype))
+            out.append(self._level_op(v, R * S)[0](vol))
+        return torch.cat(out, 0)
+
+    def _level_back(self, Y, V, E):
+        """Returns the adjoint of _level_jvp at E applied to Y (P, R (L - 1)): a strain-shaped volume (n, n, n, R, C)."""
+        rpv, R, S = self._rays_per_view(), self.R, self._level_grid[2] - 1
+        out = torch.zeros_like(E)
+        for v in range(self.proj.V):
+            idx, _, _ = self._level_hat(v, E, S)
+            b = self._level_op(v, R * S)[1](Y[v * rpv:(v + 1) * rpv].to(V.dtype).contiguous())
+            out += (V * b.gather(-1, idx))[..., None] * self._view_weights()[v].to(E.dtype)
+        return out
+
+    def _level_pass(self, V, E, system=False):
+        """Returns the deviance of all rays under the edge_levels model at V and E. With system=True it also returns the
+        gradient (P, R (L - 1)) and the Fisher information (P, R (L - 1), R (L - 1)), in float32, with respect to the
+        rays' interval channels (_level_jvp; FitB.level_system with slopes). Else these are None."""
+        fit = self.fit
+        cache = fit._state(fit.g)
+        rpv, R, S = self._rays_per_view(), self.R, self._level_grid[2] - 1
+        G = F = None
+        if system:
+            G = torch.zeros(fit.P, R * S, device=fit.device, dtype=torch.float32)
+            F = torch.zeros(fit.P, R * S, R * S, device=fit.device, dtype=torch.float32)
+        tot = 0.0
+        with torch.no_grad():
+            for v in range(self.proj.V):
+                Wl = self._level_rays(v, V, E)
+                mus = self._level_spectra(v)
+                slopes = self._level_slopes(v) if system else None
+                for a in range(0, rpv, fit.chunk):
+                    b = min(a + fit.chunk, rpv)
+                    sl = slice(v * rpv + a, v * rpv + b)
+                    if system:
+                        devs = []
+                        G[sl], F[sl] = fit.level_system(sl, Wl[a:b], mus, cache, deviance=devs, slopes=slopes)
+                        tot += float(devs[0])
+                    else:
+                        m = fit.level_mean(sl, Wl[a:b], mus, cache)[0]
+                        tot += float(fit.deviance_terms(sl, m, fit.T_chunk(sl)).sum(dtype=torch.float64))
+        return tot, G, F
+
+    def level_loss(self, V=None, E=None):
+        """Returns the deviance of all rays (no priors) under the edge_levels model, at the volumes V and E (the current
+        ones by default). The level grid is set from E when none is set yet (set_level_grid)."""
+        V = self.V if V is None else V; E = self.E if E is None else E
+        self._level_check()
+        if getattr(self, '_level_grid', None) is None or self._level_grid[2] != self.level_count():
+            self.set_level_grid(E)
+        return self._level_pass(V, E)[0]
+
     @staticmethod
     def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS):
         """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by `iters`
@@ -2646,31 +2886,47 @@ class TomoFit:
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
         if P is not None and state.get('Pc') is None:
             state['Pc'] = P(state['c'])
-        self.refresh_spread()
-        fit.refresh_open_beam()
-        self._sync_if_needed()
-        cache = fit._state(fit.g)
-        nc = 3 * R if self.anisotropic else 2 * R
-        G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
-        F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
-        devs = []
-        for sl in fit.chunks():
-            G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
-        fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
-        G, F = G.float(), F.float()
-        gT = G[:, 2 * R:] if self.anisotropic else None
-        bU = self._back(G[:, :R], G[:, R:2 * R], gT)[1]
+        # With edge_levels, the data term is the strain-level model at the coefficients' strain Jc, on a level grid set
+        # from that strain and held for the whole step (its line search included).
+        levels = self.level_count() is not None
+        Ec = state['Jc']
+        if levels:
+            self._level_check()
+            fit.refresh_open_beam()
+            self._sync_if_needed()
+            self.set_level_grid(Ec)
+            _, G, F = self._level_pass(V, Ec, system=True)
+            gE = self._level_back(G, V, Ec)
+        else:
+            self.refresh_spread()
+            fit.refresh_open_beam()
+            self._sync_if_needed()
+            cache = fit._state(fit.g)
+            nc = 3 * R if self.anisotropic else 2 * R
+            G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
+            F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
+            devs = []
+            for sl in fit.chunks():
+                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
+            fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
+            G, F = G.float(), F.float()
+            gT = G[:, 2 * R:] if self.anisotropic else None
+            gE = V[..., None] * self._back(G[:, :R], G[:, R:2 * R], gT)[1]
         c = state['c']
-        g_c = Jt(V[..., None] * bU) + 2 * ridge * c
+        g_c = Jt(gE) + 2 * ridge * c
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
 
         def H(d):                                                 # the curvature times d, the strain J d, and P d
             Jd = J(d)
-            z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
-            y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
-            hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
-            Hd = Jt(V[..., None] * hU) + 2 * ridge * d
+            if levels:
+                y = torch.einsum('pab,pb->pa', F, self._level_jvp(Jd, V, Ec).float())
+                Hd = Jt(self._level_back(y, V, Ec)) + 2 * ridge * d
+            else:
+                z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
+                y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
+                hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
+                Hd = Jt(V[..., None] * hU) + 2 * ridge * d
             Pd = None
             if P is not None:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
@@ -2701,13 +2957,18 @@ class TomoFit:
         dec = float(-(g_c * x).sum())
         s0 = 0.0 if shift is None else shift
         pen = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
-        obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        data = (lambda E_: self._level_pass(V, E_)[0]) if levels else (lambda E_: float(self.data_loss(V, E_)))
+        obj = lambda al: data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        if levels:
+            # The line search's strains run from Jc to Jc + EIGEN_LINE_MAX Jx. The levels are set again to span them, so
+            # that no trial strain leaves the grid, and every value of the search, l0 included, is on that one grid.
+            self.set_level_grid((Jc, Jc + EIGEN_LINE_MAX * Jx))
         l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
         tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
         l1, lh = tried[1.0], tried[0.5]
         cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
         if cc_ > 0:
-            a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
+            a_star = min(max(-b_ / (2 * cc_), 0.05), EIGEN_LINE_MAX)
             if all(abs(a_star - k) > 1e-3 for k in tried):
                 tried[a_star] = obj(a_star)
         alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
