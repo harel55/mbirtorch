@@ -16,6 +16,7 @@ Arrays are on the tomography's volume axes (y, x, z), and strains are in COMPONE
 tensor shears.
 """
 import math
+import time
 import warnings
 
 import torch
@@ -33,6 +34,18 @@ MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on t
 STENCIL_OFFSETS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]  # a coarse node's neighbours
 MG_DTYPE = torch.float32   # multigrid: the preconditioner's precision (the outer conjugate gradients stay in float64)
 AXIS_OF = (1, 0, 2)        # the volume axis along x, y, z
+WARM_START = 'last'        # the start of each elastic solve: 'none' (zero), 'last' (the last solution of the same kind)
+                           # or 'span' (the best combination of the last WARM_SPAN solutions of any kind)
+WARM_SPAN = 8              # warm start 'span': the number of past solutions kept
+WARM_RCOND = 1e-10         # warm start 'span': directions of the past solutions with a smaller relative energy are dropped
+MG_COARSE_DIRECT = False   # multigrid: solve the coarsest grid with a precomputed pseudo-inverse instead of MG_COARSE_ITERS
+                           # CG iterations
+MG_DIRECT_MAX = 4000       # ... only when the coarsest grid has at most this many unknowns
+MG_DIRECT_RCOND = 1e-6     # ... the pseudo-inverse drops eigenvalues below this fraction of the largest (the rigid motions)
+MG_FUSED = False           # multigrid: apply each coarse stencil as one product over its 27 neighbours (not 27
+                           # products), and move between grids by slices (not by interpolation and its gradient)
+MG_CUDA_GRAPH = False      # multigrid: on a GPU, replay the V-cycle as a recorded CUDA graph (needs MG_COARSE_DIRECT)
+MG_GRAPH_WARMUP = 3        # ... V-cycles run on a side stream before the recording, as CUDA graphs require
 
 
 def _corners(u):
@@ -131,19 +144,37 @@ class _Level:
         return element_strains_T(_stress(element_strains(u), self.w, self.lam, self.mu)) + self.ridge * u
 
 
-def _prolong(uc):
+def _prolong(uc, fused=None):
     """Corner-node values (m+1)^3 of a grid to its twice-as-fine grid's (2m+1)^3, trilinearly."""
     m = uc.shape[0] - 1
+    if MG_FUSED if fused is None else fused:
+        out = uc
+        for ax in range(3):                                   # linear interpolation along each axis in turn
+            shape = list(out.shape); shape[ax] = 2 * m + 1
+            fine = out.new_empty(shape)
+            fine[(slice(None),) * ax + (slice(0, None, 2),)] = out
+            fine[(slice(None),) * ax + (slice(1, None, 2),)] = 0.5 * (out.narrow(ax, 0, m) + out.narrow(ax, 1, m))
+            out = fine
+        return out
     x = uc.permute(3, 0, 1, 2)[None]
     return torch.nn.functional.interpolate(x, size=(2 * m + 1,) * 3, mode='trilinear', align_corners=True)[0].permute(1, 2, 3, 0)
 
 
-def _restrict(uf):
+def _restrict(uf, fused=None):
     """The transpose of _prolong."""
     m = (uf.shape[0] - 1) // 2
+    if MG_FUSED if fused is None else fused:
+        out = uf
+        for ax in range(3):                                   # the transpose of each axis's interpolation in turn
+            even = out[(slice(None),) * ax + (slice(0, None, 2),)]
+            half = 0.5 * out[(slice(None),) * ax + (slice(1, None, 2),)]
+            c = even.clone()
+            c.narrow(ax, 0, m).add_(half); c.narrow(ax, 1, m).add_(half)
+            out = c
+        return out
     with torch.enable_grad():
         x0 = torch.zeros(m + 1, m + 1, m + 1, uf.shape[-1], device=uf.device, dtype=uf.dtype, requires_grad=True)
-        return torch.autograd.grad(_prolong(x0), x0, grad_outputs=uf)[0]
+        return torch.autograd.grad(_prolong(x0, False), x0, grad_outputs=uf)[0]
 
 
 class _StencilLevel:
@@ -152,8 +183,8 @@ class _StencilLevel:
     neighbours, and found by applying R K P to probe vectors. Use it in place of a coarse grid with averaged weights,
     which does not match the fine problem near holes and surfaces and makes the multigrid converge slowly."""
 
-    def __init__(self, K_fine, m, dtype, device):
-        self.n = m
+    def __init__(self, K_fine, m, dtype, device, fused=None):
+        self.n, self.fused = m, MG_FUSED if fused is None else fused
         N = m + 1
         S = torch.zeros(N ** 3, 27, 3, 3, dtype=dtype, device=device)
         idx = torch.arange(N, device=device)
@@ -165,13 +196,30 @@ class _StencilLevel:
             for k in range(3):
                 e = torch.zeros(N, N, N, 3, dtype=dtype, device=device)
                 e[colour[0] % 3::3, colour[1] % 3::3, colour[2] % 3::3, k] = 1
-                S[rows, j, :, k] = _restrict(K_fine(_prolong(e))).reshape(-1, 3)
+                S[rows, j, :, k] = _restrict(K_fine(_prolong(e, fused)), fused).reshape(-1, 3)
         self.S = S.reshape(N, N, N, 27, 3, 3)
         self.diag = torch.diagonal(self.S[..., 13, :, :], dim1=-2, dim2=-1).clone()
+
+    def dense(self):
+        """The operator as a dense symmetric matrix (3 (n+1)^3, 3 (n+1)^3) in float64, unknowns ordered node-major."""
+        N = self.n + 1
+        dev = self.S.device
+        node = torch.arange(N ** 3, device=dev).reshape(N, N, N)
+        A = torch.zeros(N ** 3, 3, N ** 3, 3, dtype=torch.float64, device=dev)
+        for j, (a, b, c) in enumerate(STENCIL_OFFSETS):
+            src = [slice(max(0, -o), N - max(0, o)) for o in (a, b, c)]          # nodes whose neighbour is inside
+            dst = [slice(max(0, o), N + min(0, o)) for o in (a, b, c)]
+            rows, cols = node[src[0], src[1], src[2]].reshape(-1), node[dst[0], dst[1], dst[2]].reshape(-1)
+            A[rows, :, cols, :] = self.S[src[0], src[1], src[2], j].reshape(-1, 3, 3).double()
+        A = A.reshape(3 * N ** 3, 3 * N ** 3)
+        return 0.5 * (A + A.T)
 
     def K(self, u):
         N = self.n + 1
         up = torch.nn.functional.pad(u.permute(3, 0, 1, 2), (1, 1, 1, 1, 1, 1)).permute(1, 2, 3, 0)
+        if self.fused:
+            nb = torch.stack([up[1 + a:1 + a + N, 1 + b:1 + b + N, 1 + c:1 + c + N] for (a, b, c) in STENCIL_OFFSETS], 3)
+            return torch.einsum('xyzkij,xyzkj->xyzi', self.S, nb)
         out = torch.zeros_like(u)
         for j, (a, b, c) in enumerate(STENCIL_OFFSETS):
             out += torch.einsum('...ij,...j->...i', self.S[..., j, :, :],
@@ -179,9 +227,11 @@ class _StencilLevel:
         return out
 
 
-def _vcycle(levels, i, r):
+def _vcycle(levels, i, r, fused=None):
     """One multigrid V-cycle for K_i x = r from x = 0: damped Jacobi, the coarse-grid correction, damped Jacobi."""
     L = levels[i]
+    if i == len(levels) - 1 and getattr(L, 'inv', None) is not None:   # the coarsest grid: its pseudo-inverse
+        return (L.inv @ r.reshape(-1).to(L.inv.dtype)).reshape(r.shape).to(r.dtype)
     if i == len(levels) - 1:                                  # the coarsest grid: preconditioned CG
         x = torch.zeros_like(r); res = r.clone(); z = res / L.diag; d = z.clone(); rz = float((res * z).sum())
         for _ in range(MG_COARSE_ITERS):
@@ -193,7 +243,7 @@ def _vcycle(levels, i, r):
     x = MG_OMEGA * r / L.diag
     for _ in range(MG_SMOOTH - 1):
         x = x + MG_OMEGA * (r - L.K(x)) / L.diag
-    x = x + _prolong(_vcycle(levels, i + 1, _restrict(r - L.K(x))))
+    x = x + _prolong(_vcycle(levels, i + 1, _restrict(r - L.K(x), fused), fused), fused)
     for _ in range(MG_SMOOTH):
         x = x + MG_OMEGA * (r - L.K(x)) / L.diag
     return x
@@ -203,11 +253,16 @@ class EigenstrainMap:
     """The linear map from an eigenstrain per voxel (n, n, n, 6) to the elastic strain per voxel (n, n, n, 6) of a
     body with stiffness weights w (n, n, n) (the volume fraction, in [0, 1]) and Lame constants over Young's modulus
     lam, mu (scalars or (n, n, n)), free of traction where it meets empty voxels. Use apply for the map and adjoint
-    for its transpose. Each call solves the elastic problem once by conjugate gradients, from the last solution of the
-    same kind (warm start), to the relative tolerance tol."""
+    for its transpose. Each call solves the elastic problem once by conjugate gradients to the relative tolerance tol.
+    The speed options are warm (the start of each solve, as WARM_START), coarse_direct (as MG_COARSE_DIRECT), fused
+    (as MG_FUSED), graph (as MG_CUDA_GRAPH) and mg_dtype (the multigrid preconditioner's precision, as MG_DTYPE).
+    They change the solutions only within tol. stats counts the solves, their iterations and their seconds."""
 
-    def __init__(self, w, nu, dtype=torch.float64, tol=CG_TOL):
-        self.tol = tol
+    def __init__(self, w, nu, dtype=torch.float64, tol=CG_TOL, warm=WARM_START, coarse_direct=MG_COARSE_DIRECT,
+                 mg_dtype=MG_DTYPE, fused=MG_FUSED, graph=MG_CUDA_GRAPH):
+        if warm not in ('none', 'last', 'span'):
+            raise ValueError(f"warm must be 'none', 'last' or 'span', not {warm!r}")
+        self.tol, self.warm, self.fused = tol, warm, fused
         self.w = w.to(dtype).clamp(0, 1)
         self.lam = nu / ((1 + nu) * (1 - 2 * nu)); self.mu = 1 / (2 * (1 + nu))
         n = w.shape[0]; self.n = n; self.dtype = dtype; self.device = w.device
@@ -216,11 +271,47 @@ class EigenstrainMap:
             ones[a:a + n, b:b + n, c:c + n] += self.w
         self.diag = ((self.lam + 2 * self.mu) * ones / 8 + STIFFNESS_RIDGE * float(self.lam + 2 * self.mu))[..., None]
         self.fine = _Level(self.w, self.lam, self.mu)                        # the operator, in dtype
-        self.levels = [_Level(self.w.to(MG_DTYPE), self.lam, self.mu)]       # the multigrid hierarchy, in MG_DTYPE
+        self.mg_dtype = mg_dtype
+        self.levels = [_Level(self.w.to(mg_dtype), self.lam, self.mu)]       # the multigrid hierarchy, in mg_dtype
         while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
-            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, MG_DTYPE, self.device))
+            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, mg_dtype, self.device, fused))
+        if coarse_direct and len(self.levels) > 1:
+            self._coarse_inverse(self.levels[-1])
+        self.graph, self._graph = graph, None
         self._warm = {}
+        self._span = []                                    # warm start 'span': past solutions u and their K u
         self.last_iters = {}
+        self.stats = dict(solves=0, iters=0, seconds=0.0)   # all solves of this map: count, CG iterations, seconds
+
+    def _coarse_inverse(self, L):
+        """Sets L.inv, the pseudo-inverse of the coarsest grid's operator L (float64), which then replaces the coarsest
+        grid's CG iterations in each V-cycle. A grid with more than MG_DIRECT_MAX unknowns keeps the CG iterations."""
+        size = 3 * (L.n + 1) ** 3
+        if size > MG_DIRECT_MAX:
+            warnings.warn(f'EigenstrainMap: the coarsest multigrid grid has {size} unknowns, more than MG_DIRECT_MAX '
+                          f'= {MG_DIRECT_MAX}, so it is solved by CG iterations instead of a direct solve. The strains '
+                          f'are the same to the solver tolerance, and only the speed-up is lost. Use a grid side with '
+                          f'more factors of 2, or raise MG_DIRECT_MAX in mbirtorch.hsnt.strain.eigenstrain.')
+            return
+        ev, Q = torch.linalg.eigh(L.dense())
+        keep = ev > MG_DIRECT_RCOND * float(ev.max())
+        L.inv = (Q[:, keep] / ev[keep]) @ Q[:, keep].T
+
+    def _start(self, f, key):
+        """The start of a solve of K u = f under key (see WARM_START)."""
+        if self.warm == 'last' and key in self._warm:
+            return self._warm[key].clone()
+        if self.warm == 'span' and self._span:
+            U = torch.stack([p[0] for p in self._span]).reshape(len(self._span), -1)
+            KU = torch.stack([p[1] for p in self._span]).reshape(len(self._span), -1)
+            G = U @ KU.T
+            G = (0.5 * (G + G.T)).double().cpu(); b = (U @ f.reshape(-1)).double().cpu()
+            ev, Q = torch.linalg.eigh(G)
+            keep = ev > WARM_RCOND * float(ev.max().clamp_min(0))
+            if bool(keep.any()):
+                coef = Q[:, keep] @ ((Q[:, keep].T @ b) / ev[keep])
+                return (coef.to(device=U.device, dtype=U.dtype) @ U).reshape(f.shape)
+        return torch.zeros_like(f)
 
     def _energy(self, u, es):
         """The strain energy (1/2) sum w (eps - es) : C : (eps - es) over the Gauss points (each 1/8 of the voxel)."""
@@ -256,17 +347,55 @@ class EigenstrainMap:
         """A multigrid V-cycle when the grid can be coarsened, Jacobi otherwise."""
         if len(self.levels) == 1:
             return r / self.diag
-        return _vcycle(self.levels, 0, r.to(MG_DTYPE)).to(r.dtype)
+        if self.graph and r.is_cuda:
+            if self._graph is None:
+                self._capture(r)
+            if self._graph:
+                self._graph_in.copy_(r)
+                self._graph.replay()
+                return self._graph_out.clone()
+        return _vcycle(self.levels, 0, r.to(self.mg_dtype), self.fused).to(r.dtype)
+
+    def _capture(self, r):
+        """Records the V-cycle as a CUDA graph (self._graph), which replays it without launching each kernel from
+        Python. It needs a V-cycle without host synchronizations, so coarse_direct must be on. Sets self._graph to
+        False, with a warning, when the recording fails."""
+        def cycle(x):
+            return _vcycle(self.levels, 0, x.to(self.mg_dtype), self.fused).to(x.dtype)
+        why = None
+        if getattr(self.levels[-1], 'inv', None) is None:
+            why = 'the coarsest grid is not solved directly (coarse_direct is off or the grid is too large)'
+        else:
+            try:
+                self._graph_in = torch.zeros_like(r)
+                side = torch.cuda.Stream(r.device)
+                side.wait_stream(torch.cuda.current_stream(r.device))
+                with torch.cuda.stream(side):
+                    for _ in range(MG_GRAPH_WARMUP):
+                        cycle(self._graph_in)
+                torch.cuda.current_stream(r.device).wait_stream(side)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    self._graph_out = cycle(self._graph_in)
+                self._graph = g
+                return
+            except RuntimeError as err:
+                why = f'the recording failed ({err})'
+        warnings.warn(f'EigenstrainMap: the multigrid V-cycle is not replayed as a CUDA graph, because {why}. The '
+                      f'strains are the same, and only the speed-up of graph replay is lost. Turn on coarse_direct '
+                      f'(MG_COARSE_DIRECT) and fused (MG_FUSED) to use the graph.')
+        self._graph = False
 
     def solve(self, f, key):
-        """u with K u = f, by flexible preconditioned conjugate gradients (multigrid) from the last solution under key."""
-        u = self._warm.get(key)
-        u = torch.zeros_like(f) if u is None else u.clone()
+        """u with K u = f, by flexible preconditioned conjugate gradients (multigrid), from a warm start (WARM_START)
+        that uses the past solutions under key."""
+        t0 = time.perf_counter()
+        u = self._start(f, key)
         r = f - self._K(u); z = self._precondition(r); d = z.clone()
-        rz = float((r * z).sum()); f2 = float((f * f).sum())
+        rz, f2, rr = torch.stack([(r * z).sum(), (f * f).sum(), (r * r).sum()]).tolist()   # one device sync
         it = 0
         for it in range(CG_ITERS):
-            if float((r * r).sum()) <= self.tol ** 2 * f2:
+            if rr <= self.tol ** 2 * f2:
                 break
             if not rz > 0:
                 if len(self.levels) == 1:
@@ -280,10 +409,17 @@ class EigenstrainMap:
                 continue
             q = self._K(d); a = rz / float((d * q).sum())
             u = u + a * d; r_new = r - a * q; z_new = self._precondition(r_new)
-            beta = float((r_new * (z_new - z)).sum()) / rz                  # Polak-Ribiere: robust to a varying preconditioner
-            r, z = r_new, z_new; rz = float((r * z).sum()); d = z + max(beta, 0.0) * d
+            num, rz_new, rr = torch.stack([(r_new * (z_new - z)).sum(), (r_new * z_new).sum(),
+                                           (r_new * r_new).sum()]).tolist()
+            beta = num / rz                                                  # Polak-Ribiere: robust to a varying preconditioner
+            r, z = r_new, z_new; rz = rz_new; d = z + max(beta, 0.0) * d
         self._warm[key] = u.detach()
+        if self.warm == 'span':
+            self._span = (self._span + [(u.detach(), (f - r).detach())])[-WARM_SPAN:]   # K u = f - r
         self.last_iters[key] = it
+        if u.is_cuda:
+            torch.cuda.synchronize(u.device)
+        self.stats['solves'] += 1; self.stats['iters'] += it; self.stats['seconds'] += time.perf_counter() - t0
         return u
 
     def apply(self, es):
@@ -398,10 +534,13 @@ class BondedEigenstrainMap(EigenstrainMap):
     the first material, and Poisson's ratios nu (R,)), and the union is free of traction where it meets empty voxels.
     All materials of a voxel share its total strain, so material r's elastic strain is the total strain less its own
     eigenstrain, in the voxels it fills. Use apply, adjoint and dparams (the derivative with respect to the stiffness).
-    The solves work like EigenstrainMap's."""
+    The solves work like EigenstrainMap's, and they take the same speed options."""
 
-    def __init__(self, fills, ratios, nus, dtype=torch.float64, tol=CG_TOL):
-        self.tol = tol
+    def __init__(self, fills, ratios, nus, dtype=torch.float64, tol=CG_TOL, warm=WARM_START,
+                 coarse_direct=MG_COARSE_DIRECT, mg_dtype=MG_DTYPE, fused=MG_FUSED, graph=MG_CUDA_GRAPH):
+        if warm not in ('none', 'last', 'span'):
+            raise ValueError(f"warm must be 'none', 'last' or 'span', not {warm!r}")
+        self.tol, self.warm, self.fused = tol, warm, fused
         self.f = fills.to(dtype).clamp(0, 1)
         self.R, n = fills.shape[0], fills.shape[1]; self.n = n; self.dtype = dtype; self.device = fills.device
         self.ratios = [float(s) for s in ratios]; self.nus = [float(v) for v in nus]
@@ -413,11 +552,17 @@ class BondedEigenstrainMap(EigenstrainMap):
         self.w = self.f.sum(0)                                   # the union's total fill (its body is w > 0)
         self.fine = _FieldLevel(lamw, muw, ref)
         self.diag = self.fine.diag
-        self.levels = [_FieldLevel(lamw.to(MG_DTYPE), muw.to(MG_DTYPE), ref)]
+        self.mg_dtype = mg_dtype
+        self.levels = [_FieldLevel(lamw.to(mg_dtype), muw.to(mg_dtype), ref)]
         while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
-            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, MG_DTYPE, self.device))
+            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, mg_dtype, self.device, fused))
+        if coarse_direct and len(self.levels) > 1:
+            self._coarse_inverse(self.levels[-1])
+        self.graph, self._graph = graph, None
         self._warm = {}
+        self._span = []
         self.last_iters = {}
+        self.stats = dict(solves=0, iters=0, seconds=0.0)
 
     def _K(self, u):
         return self.fine.K(u)

@@ -170,6 +170,21 @@ def _view_offset_body(body):
     return _VIEW_OFFSET_BODIES[body]
 
 
+def _elastic_profile(maps, before, t0):
+    """The cost of one eigenstrain step for its diagnostics: the elastic solves of the maps (a list, None for a
+    material without a map) since their counts were `before` (a list of the same length), summed over the maps, their
+    conjugate-gradient iterations and seconds, and the step's seconds since t0."""
+    pairs = [(emap, b) for emap, b in zip(maps, before) if emap is not None]
+    for emap, _ in pairs:
+        if emap.device.type == 'cuda':
+            torch.cuda.synchronize(emap.device)
+    step = time.perf_counter() - t0
+    solves = sum(emap.stats['solves'] - b['solves'] for emap, b in pairs)
+    iters = sum(emap.stats['iters'] - b['iters'] for emap, b in pairs)
+    sec = sum(emap.stats['seconds'] - b['seconds'] for emap, b in pairs)
+    return dict(elastic_solves=solves, elastic_cg_iters=iters, elastic_seconds=sec, step_seconds=step,
+                elastic_share=sec / step if step > 0 else 0.0)
+
 
 def _grid_differences(c):
     """The differences of neighbouring coefficients along each grid axis of c (m, m, m, C), flattened and joined (the
@@ -3141,8 +3156,9 @@ class TomoFit:
             #                                                       eigen_refresh) the weights change
             self._warn_touching([w > 0 for w in ws])
             basis = CoarseBasis(V.shape[0], spacing, device=V.device)
-            maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL) if bool((w > 0).any())
-                    else None for r, w in enumerate(ws)]
+            options = getattr(self, 'eigen_map_options', None) or {}
+            maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL, **options)
+                    if bool((w > 0).any()) else None for r, w in enumerate(ws)]
             shape = (R,) + tuple(basis.shape())
             zero_strain = lambda: torch.zeros(V.shape[:3] + (6,), device=V.device, dtype=torch.float64)
             zero_coef = lambda: torch.zeros(basis.shape(), device=V.device, dtype=torch.float64)
@@ -3176,7 +3192,8 @@ class TomoFit:
         state = getattr(self, '_eigen', None)
         if state is None or state['key'] != key:
             basis = CoarseBasis(V.shape[0], spacing, device=V.device)
-            bmap = BondedEigenstrainMap(fills.double(), ratios, nus, tol=EIGEN_SOLVE_TOL)
+            bmap = BondedEigenstrainMap(fills.double(), ratios, nus, tol=EIGEN_SOLVE_TOL,
+                                        **(getattr(self, 'eigen_map_options', None) or {}))
             shape = (R,) + tuple(basis.shape())
             A = lambda c: bmap.apply(torch.stack([basis.apply(c[r]) for r in range(R)]))
             At = lambda g: torch.stack([basis.adjoint(x) for x in bmap.adjoint(g.double())])
@@ -3209,7 +3226,9 @@ class TomoFit:
         (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
-        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. Returns the
+        unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. The attribute
+        eigen_map_options (a dict) passes speed options to EigenstrainMap. last_eigen reports the step's elastic solves,
+        their conjugate-gradient iterations and seconds, and the step's seconds. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease.
 
         With several materials, each material has its own eigenstrain map, built from its own voxels, volume fractions
@@ -3225,8 +3244,12 @@ class TomoFit:
         strain is the union's total strain less its own eigenstrain. stiffness_step fits the stiffness ratios."""
         if self.elastic is None:
             raise ValueError('eigenstrain_step needs elastic constants')
+        t0 = time.perf_counter()
+        held = getattr(self, '_eigen', None)
         state = self._eigen_state(spacing)
         basis, maps, A = state['basis'], state['maps'], state['A']
+        zero = dict(solves=0, iters=0, seconds=0.0)               # a new map's solves all count toward this step
+        before = [None if emap is None else dict(emap.stats) if held is state else zero for emap in maps]
         J = lambda c: A(c).to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
@@ -3247,6 +3270,7 @@ class TomoFit:
         out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
         iters = [None if emap is None else dict(emap.last_iters) for emap in maps]
         self.last_eigen['elastic_iters'] = iters[0] if self.R == 1 else iters
+        self.last_eigen.update(_elastic_profile(maps, before, t0))
         return out
 
     @torch.no_grad()

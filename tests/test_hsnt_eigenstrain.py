@@ -152,3 +152,52 @@ def test_noise_bounds_match_dense_traces():
         for key, exact in (('crb', crb), ('bayes', bayes), ('map_noise', mapn)):
             assert abs(est[comp][key] / float(exact) ** 0.5 - 1) < 0.08, (comp, key, est[comp][key], float(exact) ** 0.5)
     assert est['cg_residual'] < 1e-8
+
+
+def test_speed_options_keep_the_solutions():
+    """The elastic map's speed options (warm starts, the coarsest grid's direct solve, the fused multigrid, a float64
+    preconditioner) give the same strains as the defaults to the solver's tolerance, and the fused grid transfers, the
+    fused stencil and the dense coarse operator equal the plain ones."""
+    import torch
+    import mbirtorch.hsnt.strain.eigenstrain as eig
+
+    w = _box()
+    ref = eig.EigenstrainMap(w, 0.3, tol=1e-9)
+    g = torch.Generator().manual_seed(4)
+    es = [torch.randn(12, 12, 12, 6, generator=g, dtype=torch.float64) * (w > 0)[..., None] for _ in range(2)]
+    es.append(es[0] + 0.01 * es[1])                          # a right-hand side near an earlier one
+    want = [(ref.apply(e), ref.adjoint(e)) for e in es]
+    L = ref.levels[-1]
+    x = torch.randn(L.n + 1, L.n + 1, L.n + 1, 3, generator=g).to(L.S.dtype)
+    Kx = L.K(x)
+    assert float((L.dense().to(x.dtype) @ x.reshape(-1) - Kx.reshape(-1)).norm()) < 1e-5 * float(Kx.norm())
+    xf = torch.randn(2 * L.n + 1, 2 * L.n + 1, 2 * L.n + 1, 3, generator=g, dtype=torch.float64)
+    assert torch.allclose(eig._prolong(x.double(), True), eig._prolong(x.double(), False), atol=1e-12)
+    assert torch.allclose(eig._restrict(xf, True), eig._restrict(xf, False), atol=1e-12)
+    L.fused = True
+    assert float((L.K(x) - Kx).norm()) < 1e-5 * float(Kx.norm())
+    tol = 1e-6
+    options = [dict(warm='none'), dict(warm='span'), dict(coarse_direct=True), dict(mg_dtype=torch.float64),
+               dict(warm='none', coarse_direct=True, fused=True)]
+    for kw in options:
+        M = eig.EigenstrainMap(w, 0.3, tol=tol, **kw)
+        for e, (ya, yt) in zip(es, want):
+            assert float((M.apply(e) - ya).norm()) < 100 * tol * float(ya.norm()), kw
+            assert float((M.adjoint(e) - yt).norm()) < 100 * tol * float(yt.norm()), kw
+
+
+def test_cuda_graph_v_cycle():
+    """On a GPU, the V-cycle replayed as a CUDA graph gives the same strains as the V-cycle run kernel by kernel."""
+    import pytest
+    import torch
+    import mbirtorch.hsnt.strain.eigenstrain as eig
+    if not torch.cuda.is_available():
+        pytest.skip('needs a GPU')
+    w = _box().cuda()
+    g = torch.Generator(device='cuda').manual_seed(5)
+    es = torch.randn(12, 12, 12, 6, generator=g, device='cuda', dtype=torch.float64) * (w > 0)[..., None]
+    kw = dict(tol=1e-6, coarse_direct=True, fused=True, warm='none')
+    plain, graph = eig.EigenstrainMap(w, 0.3, **kw), eig.EigenstrainMap(w, 0.3, graph=True, **kw)
+    a, b = plain.apply(es), graph.apply(es)
+    assert graph._graph
+    assert float((a - b).norm()) <= 1e-10 * float(a.norm())
