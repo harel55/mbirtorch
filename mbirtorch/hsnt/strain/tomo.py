@@ -99,6 +99,7 @@ CURVATURE_LANCZOS_STEPS = 400   # ... from this many Lanczos steps (full reortho
 CURVATURE_POWER_STEPS = 40      # ... after this many power steps for the largest eigenvalue (the spectral shift)
 CURVATURE_SHIFT_MARGIN = 1.05   # ... the shift, as a multiple of that largest eigenvalue
 CURVATURE_SEED = 20261128       # ... the random start vectors (reproducible)
+SPECTRAL_LANCZOS_STEPS = 120   # eigen_spectral_measure: Lanczos steps (the resolution of the spectral split)
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
@@ -2816,12 +2817,9 @@ class TomoFit:
         return lams.cpu(), vecs.cpu(), lam_max
 
     @torch.no_grad()
-    def eigen_curvature_modes(self, spacing, k=CURVATURE_MODES, steps=CURVATURE_LANCZOS_STEPS):
-        """The k smallest eigenvalues and eigenvectors of the data's Gauss-Newton curvature in the eigenstrain
-        coefficients (the eigenstrain_step's curvature without its ridge; volume fractions held), at the current state.
-        Use it to find the strain patterns that the data leave nearly undetermined, and the condition number that sets
-        how many conjugate-gradient iterations an eigenstrain step needs. Returns (eigenvalues (k,), coefficient
-        eigenvectors (k, m, m, m, 6), largest eigenvalue). The strain of a coefficient vector c is eigen_strain(c)."""
+    def _eigen_curvature_op(self, spacing):
+        """The data's Gauss-Newton curvature in the eigenstrain coefficients at the current state (volume fractions
+        held, no ridge), as a function, and the coefficients' shape."""
         state = self._eigen_state(spacing)
         basis, emap = state['basis'], state['map']
         fit, R, V = self.fit, self.R, self.V
@@ -2843,7 +2841,43 @@ class TomoFit:
             hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
             return Jt(V[..., None] * hU)
 
-        shape = basis.shape()
+        return H, basis.shape()
+
+    @torch.no_grad()
+    def eigen_spectral_measure(self, spacing, v, steps=SPECTRAL_LANCZOS_STEPS):
+        """How the coefficient vector v splits over the eigenvalues of the data's curvature in the eigenstrain
+        coefficients: Lanczos from v (full reorthogonalization); the Ritz values and the share of |v|^2 at each
+        (Gauss quadrature). Use it to see whether an error lies in weakly or strongly determined directions. Returns
+        (Ritz values (k,), shares (k,), largest Ritz value)."""
+        H, _ = self._eigen_curvature_op(spacing)
+        unit = lambda x: x / x.norm().clamp_min(1e-300)
+        Q = [unit(v.double())]; alpha, beta = [], []
+        for j in range(steps):
+            w = H(Q[j]); a = float((w * Q[j]).sum()); alpha.append(a)
+            w = w - a * Q[j] - (beta[-1] * Q[j - 1] if j else 0.0)
+            for q in Q:
+                w = w - float((w * q).sum()) * q
+            for q in Q:
+                w = w - float((w * q).sum()) * q
+            b = float(w.norm())
+            if b < 1e-12 * max(abs(a), 1e-300) or j == steps - 1:
+                break
+            beta.append(b); Q.append(w / b)
+        m = len(alpha)
+        T = torch.diag(torch.tensor(alpha, dtype=torch.float64)) + torch.diag(torch.tensor(beta[:m - 1], dtype=torch.float64), 1) \
+            + torch.diag(torch.tensor(beta[:m - 1], dtype=torch.float64), -1)
+        ev, U = torch.linalg.eigh(T)
+        return ev, U[0] ** 2, float(ev.max())
+
+    @torch.no_grad()
+    def eigen_curvature_modes(self, spacing, k=CURVATURE_MODES, steps=CURVATURE_LANCZOS_STEPS):
+        """The k smallest eigenvalues and eigenvectors of the data's Gauss-Newton curvature in the eigenstrain
+        coefficients (the eigenstrain_step's curvature without its ridge; volume fractions held), at the current state.
+        Use it to find the strain patterns that the data leave nearly undetermined, and the condition number that sets
+        how many conjugate-gradient iterations an eigenstrain step needs. Returns (eigenvalues (k,), coefficient
+        eigenvectors (k, m, m, m, 6), largest eigenvalue). The strain of a coefficient vector c is eigen_strain(c)."""
+        H, shape = self._eigen_curvature_op(spacing)
+        V = self.V
         return self._lanczos_smallest(H, lambda gen: torch.randn(shape, generator=gen, device=V.device, dtype=torch.float64), k, steps)
 
     def eigen_strain(self, c, spacing):
