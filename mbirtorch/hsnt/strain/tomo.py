@@ -2683,7 +2683,9 @@ class TomoFit:
     def stressfn_step(self, spacing, cg_iters=EIGEN_CG_ITERS):
         """One Gauss-Newton step of the strain parametrized by a stress function on cubic B-splines `spacing` voxels
         apart over the whole grid (stressfn.StressFunctionMap): the stress is in equilibrium inside the sample by
-        construction, and a penalty (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
+        construction (with the attribute stressfn_match, on the eigenstrain's body: voxels filled at least
+        EIGEN_MIN_FILL of the median, the largest connected piece, stiffness weighted by the fill), and a penalty
+        (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
         surface free of traction. The sample's shape and holes need no special treatment. Use it like
         eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
         coefficient and the objective's decrease. last_eigen also reports the RMS traction left on the surface."""
@@ -2691,12 +2693,20 @@ class TomoFit:
         if self.R != 1 or self.elastic is None:
             raise ValueError('stressfn_step needs one material with elastic constants')
         own = self.material_voxels()
+        weights = None
+        if getattr(self, 'stressfn_match', False):              # the eigenstrain's body and stiffness weights
+            v = self.V.detach()[..., 0]; o_ = own[..., 0]
+            typ = v[o_].median() if bool(o_.any()) else torch.ones((), device=v.device, dtype=v.dtype)
+            fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
+            weights = self._largest_piece(fill.clamp(0, 1) * (o_ & (fill > EIGEN_MIN_FILL)))
+            own = (weights > 0)[..., None]
         key = (hash(own.cpu().numpy().tobytes()), int(spacing))
         state = getattr(self, '_stressfn', None)
         if state is None or state['key'] != key:
             self._eq_inside = own
             self._refresh_plane_fit_normal(own.any(-1))
-            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]), diagonal=STRESSFN_DIAGONAL)
+            smap = StressFunctionMap(own[..., 0], spacing, float(self.elastic[0][1]), diagonal=STRESSFN_DIAGONAL,
+                                     weights=weights)
             J = lambda c: smap.apply(c)[..., None, :].to(self.E.dtype)
             P = lambda c: self._surface_traction(smap.apply(c)[..., None, :])
             Pt = lambda g: smap._vjp(P, g)

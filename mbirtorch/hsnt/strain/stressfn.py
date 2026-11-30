@@ -48,15 +48,19 @@ def _levi_civita(device, dtype):
 class StressFunctionMap:
     """The linear map from stress-function coefficients (m, m, m, 6) to the elastic strain per voxel (n, n, n, 6) in
     the sample's voxels (zero elsewhere), with apply and adjoint. body (n, n, n) is True in the sample's voxels, and nu
-    is Poisson's ratio. Derivatives are taken in units of the spacing, which keeps the coefficients near the
+    is Poisson's ratio. With weights (n, n, n), the stiffness of each voxel is weighted (the eigenstrain map's rule), so the
+    strain is C^-1 sigma / w where w > 0 and zero elsewhere. Derivatives are taken in units of the spacing, which keeps the coefficients near the
     size of the strains. With diagonal=True, Phi has only its diagonal entries (Maxwell's stress functions, (m, m, m, 3)
     coefficients). This removes the fields Phi that give no stress, which makes the fit better conditioned."""
 
-    def __init__(self, body, spacing, nu, dtype=torch.float64, diagonal=False):
+    def __init__(self, body, spacing, nu, dtype=torch.float64, diagonal=False, weights=None):
         self.n = body.shape[0]; self.s = int(spacing); self.nu = float(nu); self.diagonal = bool(diagonal)
         self.m = int(math.ceil(self.n / self.s)) + 3
         self.device, self.dtype = body.device, dtype
         self.body = body.to(dtype)[..., None]
+        if weights is not None:                    # a partly filled voxel carries the stress with stiffness w (as the
+            w = weights.to(dtype)[..., None]       # eigenstrain's elastic map does), so its strain is C^-1 sigma / w
+            self.body = torch.where(w > 0, 1.0 / w.clamp_min(torch.finfo(dtype).tiny), torch.zeros_like(w))
         t = (torch.arange(self.n, device=body.device, dtype=dtype) + 0.5) / self.s       # voxel centres, in spacings
         j = torch.arange(self.m, device=body.device, dtype=dtype) - 1                     # control points, in spacings
         self.B = [_bspline(t[:, None] - j[None, :], k) for k in range(3)]                 # (n, m) for orders 0, 1, 2
