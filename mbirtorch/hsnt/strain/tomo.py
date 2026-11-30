@@ -103,6 +103,8 @@ SPECTRAL_LANCZOS_STEPS = 120   # eigen_spectral_measure: Lanczos steps (the reso
 BOUND_PROBES = 8                # eigen_noise_bound: random probes per strain component (Hutchinson trace estimates)
 BOUND_CG_ITERS = 300            # ... conjugate-gradient iterations of each solve with the curvature
 BOUND_CG_TOL = 1e-6             # ... the solves stop at this relative residual
+EVIDENCE_DIAG_PERIOD = 5        # strain_evidence: the colouring period that finds the equilibrium prior's diagonal (its
+#                                 curvature couples voxels up to two apart)
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
@@ -3029,6 +3031,195 @@ class TomoFit:
         return _noise_bounds(H, lambda e: basis.adjoint(emap.adjoint(e)),
                              scale * 0.5 / sd ** 2, Q, Qt, scale * 0.5 / ssd ** 2 if ssd else 0.0, body.to(self.V.device),
                              components, probes, cg_iters, tol, g)
+
+    @torch.no_grad()
+    def eigen_evidence(self, spacing, smooth_sds, probes=None, steps=None, seed=None):
+        """The Laplace approximation of the log evidence of the eigenstrain fit's coefficient prior (the weak ridge and
+        the smoothness prior eigen_smooth_sd) at each smoothness standard deviation in smooth_sds, from the current
+        state (evidence.py).  Use it to choose eigen_smooth_sd from the data: the largest evidence wins.  The state need
+        not be a fit at each strength: a one-step Newton correction (the quadratic approximation around the current
+        coefficients) moves it to each strength's optimum, with the data's curvature held at the current state.  The
+        coefficient prior is Gaussian, so its log-determinant is exact (cosine transform); log det(F + P) is estimated
+        by stochastic Lanczos quadrature of I + P^-1/2 F P^-1/2 with the same probes at every strength.  Volume
+        fractions, spectra and the other parameters are held.  None for probes, steps and seed takes evidence's
+        defaults.  Returns one dict per strength: 'smooth_sd', 'log_evidence' and its parts ('nll', 'prior',
+        'newton_gain', 'logdet_prior', 'logdet_ratio' = log det(I + P^-1/2 F P^-1/2) and its standard error), the
+        predicted strain change 'step_rms' (RMS over the voxels, strain units) and the solve's residual."""
+        from . import evidence as ev
+        probes = ev.SLQ_PROBES if probes is None else probes
+        steps = ev.SLQ_STEPS if steps is None else steps
+        seed = ev.SLQ_SEED if seed is None else seed
+        state = self._eigen_state(spacing)
+        basis, emap = state['basis'], state['map']
+        c = state['c'].double()
+        J = lambda x: emap.apply(basis.apply(x))[..., None, :].to(self.E.dtype)
+        Jt = lambda g: basis.adjoint(emap.adjoint(g[..., 0, :].double()))
+        Hd, shape = self._eigen_curvature_op(spacing)
+        fit, R, V = self.fit, self.R, self.V
+        if state['Jc'] is None:
+            state['Jc'] = J(c)
+        cache = fit._state(fit.g)
+        nc = 3 * R if self.anisotropic else 2 * R
+        G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
+        devs = []
+        for sl in fit.chunks():
+            G[sl] = fit.ray_system(sl, cache, deviance=devs)[0]
+        nll = all_sum_float(float(sum(devs)), fit.device)
+        G = G.float()
+        bU = self._back(G[:, :R], G[:, R:2 * R], G[:, 2 * R:] if self.anisotropic else None)[1]
+        g_data = Jt(V[..., None] * bU)
+        scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
+        sd_r = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD
+        ridge = scale * 0.5 / sd_r ** 2
+        U, mu = ev.neumann_dct(shape[0], device=c.device)
+        lap = mu[:, None, None] + mu[None, :, None] + mu[None, None, :]            # D^T D's eigenvalues on the grid
+        Dc2 = float((_grid_differences(c) ** 2).sum())
+        draw = lambda gen: (torch.randint(0, 2, shape, generator=gen, device=c.device) * 2 - 1).double()
+        out = []
+        for sd in smooth_sds:
+            rho = 0.0 if sd is None else scale * 0.5 / float(sd) ** 2
+            p = (2 * ridge + 2 * rho * lap)[..., None].expand(shape)                # P's eigenvalues (per component)
+            w = lambda x, e=-0.5: ev.grid_transform(p ** e * ev.grid_transform(x, U), U, inverse=True)
+            K = lambda x: x + w(Hd(w(x)))                                           # I + P^-1/2 F P^-1/2
+            g = g_data + 2 * ridge * c + (2 * rho * _grid_differences_adjoint(_grid_differences(c), shape) if rho else 0.0)
+            gain, x, res = ev.newton_gain(K, w(g), what='eigen_evidence')
+            step = w(x)                                                             # the Newton step in the coefficients
+            ld = ev.slq_logdet(K, draw, probes, steps, seed, device=c.device)
+            logdet_p = float(p.log().sum())
+            prior = ridge * float((c * c).sum()) + rho * Dc2
+            out.append(dict(smooth_sd=sd, log_evidence=ev.laplace_log_evidence(nll, prior, gain, logdet_p, logdet_p + ld['value']),
+                            nll=nll, prior=prior, newton_gain=gain, logdet_prior=logdet_p, logdet_ratio=ld['value'],
+                            logdet_ratio_se=ld['se'], step_rms=float(J(step).double().pow(2).mean().sqrt()),
+                            solve_residual=res))
+        return out
+
+    def _local_diagonal(self, op, period=EVIDENCE_DIAG_PERIOD):
+        """The diagonal of a linear operator op on strain fields (shaped as E) that couples only voxels fewer than
+        `period` apart along each axis, by probing: one product per colour of a periodic colouring (period^3 colours per
+        material and component).  Use it for the equilibrium and traction prior, whose stencils reach two voxels."""
+        out = torch.zeros(self.E.shape, device=self.E.device, dtype=torch.float64)
+        for a in range(period):
+            for b in range(period):
+                for c in range(period):
+                    sel = torch.zeros(self.E.shape[:3], device=self.E.device, dtype=torch.bool)
+                    sel[a::period, b::period, c::period] = True
+                    for r in range(self.R):
+                        for k in range(self.C):
+                            e = torch.zeros_like(out)
+                            e[..., r, k] = sel.double()
+                            out[..., r, k] += op(e)[..., r, k] * sel
+        return out
+
+    @torch.no_grad()
+    def strain_evidence(self, settings, probes=None, steps=None, seed=None, normalizer='local'):
+        """The Laplace approximation of the log evidence of the per-voxel strain priors (the weak ridge, the smoothness
+        prior and, with elastic constants, the equilibrium and traction prior), at each entry of settings, from the
+        current state (evidence.py).  Use it to choose smooth_sd or traction_sd from the data: the largest evidence wins.
+        Each entry of settings is a dict of the attributes it changes, 'smooth_sd' and/or 'traction_sd' (a number); the
+        others keep their current values.  The state need not be a fit at each setting: a one-step Newton correction (a
+        quadratic approximation around the current strain) moves it to each setting's optimum, within the zero-mean
+        constraint when the fit has one.  The volume fractions and the other parameters are held, and the data's
+        curvature is that of the current state.
+        The q-GGMRF smoothness prior is not Gaussian, so this is an approximation beyond Laplace's: the posterior's
+        curvature uses the prior's own second derivative at the current strain, and the prior's normalizing constant is
+        that of a Gaussian with the prior's curvature at the current strain (normalizer='local') or at zero strain
+        (normalizer='mode', the quadratic limit of the q-GGMRF; for the quadratic prior the two agree).  The prior's
+        value is its true value.  Both log-determinants are estimated by stochastic Lanczos quadrature with the same
+        probes at every setting, on the operators scaled by their diagonals.  None for probes, steps and seed takes
+        evidence's defaults.  Returns one dict per setting: the setting, 'log_evidence' and its parts ('nll', 'prior',
+        'newton_gain', 'logdet_prior', 'logdet_posterior' and their standard errors), the predicted strain change
+        'step_rms' (strain units) and the solve's residual."""
+        from . import evidence as ev
+        assert normalizer in ('local', 'mode'), normalizer
+        probes = ev.SLQ_PROBES if probes is None else probes
+        steps = ev.SLQ_STEPS if steps is None else steps
+        seed = ev.SLQ_SEED if seed is None else seed
+        self.refresh_spread()
+        self.fit.refresh_open_beam()
+        self._sync_if_needed()
+        fit, R, C = self.fit, self.R, self.C
+        cache = fit._state(fit.g)
+        nc = 3 * R if self.anisotropic else 2 * R
+        G = torch.zeros(fit.P, nc, device=fit.device, dtype=torch.float64)
+        F = torch.zeros(fit.P, nc, nc, device=fit.device, dtype=torch.float64)
+        devs = []
+        for sl in fit.chunks():
+            G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
+        nll = all_sum_float(float(sum(devs)), fit.device)
+        G, F = G.float(), F.float()
+        V, E = self.V, self.E
+        dt = E.dtype
+        g_data = (V[..., None] * self._back(G[:, :R], G[:, R:2 * R], G[:, 2 * R:] if self.anisotropic else None)[1]).double()
+
+        def H_data(x):                                            # the data's curvature in the strain (volumes held)
+            z = self._fwd(torch.zeros_like(V), V[..., None] * x.to(dt), trace=self.anisotropic)
+            y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
+            return (V[..., None] * self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]).double()
+
+        P_ = F.shape[0]                                           # the data's diagonal, as the volume step's preconditioner
+        dUU = torch.diagonal(F[:, R:2 * R, R:2 * R], dim1=1, dim2=2)
+        bUU = self.proj.back(torch.cat([torch.zeros(P_, R, device=F.device), (dUU[:, :, None] * self.w_ray[:, None, :] ** 2).reshape(P_, R * C)], 1))[..., R:].reshape(*V.shape[:3], R, C)
+        d_data = (V[..., None] ** 2 * bUU).double()
+        proj_E = self._mean_projector(V, torch.ones_like(E, dtype=torch.bool), full=self.zero_mean_step == 'full') \
+            if self.zero_mean_step else None
+        Ed = E.double()
+        draw = lambda gen: (torch.randint(0, 2, E.shape, generator=gen, device=E.device) * 2 - 1).double()
+        held = {k: getattr(self, k, None) for k in ('smooth_sd', 'smooth_E', 'traction_sd', '_traction_sd_map')}
+        out, eq_diags = [], {}
+        try:
+            for st in settings:
+                assert set(st) <= {'smooth_sd', 'traction_sd'}, st
+                for k, v in held.items():                         # each setting changes only its own attributes
+                    setattr(self, k, v)
+                if 'smooth_sd' in st:
+                    self.smooth_sd = st['smooth_sd']
+                    self.smooth_E = 0.0 if st['smooth_sd'] is None else self._smooth_vs() / float(st['smooth_sd']) ** 2
+                if 'traction_sd' in st:
+                    self.traction_sd = st['traction_sd']; self._traction_sd_map = None
+                s = self._scale_E()
+                s = s.double() if torch.is_tensor(s) else s
+                ridge = 2 * self.lam_E * s
+                swts, cwts = self._strain_wts(E), self._strain_wts(E, curvature=True)
+                cwts = None if cwts is None else [w.double() for w in cwts]
+                if self.elastic is not None:
+                    mask = self._eq_mask()
+                    res_ = lambda Y: self._eq_residual(Y, mask)
+                    def eq(X):
+                        with torch.enable_grad():
+                            return self.eq_w * torch.func.vjp(res_, X)[1](res_(X))[0]
+                    eq_value = 0.5 * self.eq_w * float((res_(self._elastic(Ed)) ** 2).sum())
+                    key = repr(getattr(self, 'traction_sd', None))      # the diagonal depends on the traction SD only
+                    if key not in eq_diags:
+                        eq_diags[key] = self._local_diagonal(eq)
+                    d_eq = eq_diags[key]
+                else:
+                    eq, eq_value, d_eq = (lambda X: torch.zeros_like(X)), 0.0, 0.0
+                P = lambda x: ridge * x + self.strain_lap(x, cwts) + eq(x)
+                A = lambda x: H_data(x) + P(x)
+                d_P = ridge + (self.strain_diag(cwts).double() if cwts is not None else self.strain_diag(None)) + d_eq
+                d_P = torch.as_tensor(d_P, device=E.device, dtype=torch.float64).expand(E.shape).contiguous()
+                g = g_data + ridge * Ed + self.strain_lap(Ed, None if swts is None else [w.double() for w in swts]) + eq(Ed)
+                prior = self.lam_E * float((Ed ** 2 * s).sum()) + float(self._strain_prior_value(E)) + eq_value
+                gain, x, res = ev.newton_gain(A, g, precond=lambda r: r / (d_P + d_data), project=proj_E,
+                                              what='strain_evidence')
+                post = ev.slq_logdet(A, draw, probes, steps, seed, device=E.device, diag=d_P + d_data)
+                if normalizer == 'mode' and cwts is not None:     # the q-GGMRF's quadratic limit at zero strain
+                    P0 = lambda x: ridge * x + self.smooth_E * self._smooth_apply(x) * s + eq(x)
+                    d0 = (ridge + self.strain_diag(None) + d_eq)
+                    d0 = torch.as_tensor(d0, device=E.device, dtype=torch.float64).expand(E.shape).contiguous()
+                    pri = ev.slq_logdet(P0, draw, probes, steps, seed, device=E.device, diag=d0)
+                else:
+                    pri = ev.slq_logdet(P, draw, probes, steps, seed, device=E.device, diag=d_P)
+                out.append(dict(st, log_evidence=ev.laplace_log_evidence(nll, prior, gain, pri['value'], post['value']),
+                                nll=nll, prior=prior, newton_gain=gain, logdet_prior=pri['value'], logdet_prior_se=pri['se'],
+                                logdet_posterior=post['value'], logdet_posterior_se=post['se'],
+                                logdet_difference_se=float(torch.tensor([b - a for a, b in zip(pri['values'], post['values'])]).std()
+                                                           / math.sqrt(probes)) if probes > 1 else math.nan,
+                                step_rms=float(x.pow(2).mean().sqrt()), solve_residual=res, normalizer=normalizer))
+        finally:
+            for k, v in held.items():
+                setattr(self, k, v)
+        return out
 
     def eigen_strain(self, c, spacing):
         """The strain (n, n, n, 6) of eigenstrain coefficients c on the current eigenstrain map."""
