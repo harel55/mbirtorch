@@ -137,6 +137,35 @@ class StressFunctionMap:
         """The transpose of apply at g (n, n, n, 6)."""
         return self._vjp(self.apply, g)
 
+    def normal_symbol(self):
+        """The Fourier symbol of the normal operator (adjoint of apply after apply) for a sample that fills all space with
+        unit stiffness weights, on this map's coefficient grid taken as periodic: (m, m, m, C, C) complex, C the number of
+        coefficients per grid point. The operator grows like the fourth power of the frequency, and it is zero on the
+        stress functions that give no stress. Use it to build a preconditioner that is applied by FFT."""
+        C = self.shape()[-1]
+        mc = 2 * SUPPORT + 3                                   # a grid on which the centre's neighbours are all whole
+        box = StressFunctionMap(torch.ones(self.s * (mc - 3), self.s * (mc - 3), self.s * (mc - 3), dtype=torch.bool,
+                                           device=self.device), self.s, self.nu, dtype=self.dtype, diagonal=self.diagonal)
+        mid, reach = mc // 2, SUPPORT - 1                      # coefficients more than reach apart do not interact
+        stencil = torch.zeros(self.m, self.m, self.m, C, C, device=self.device, dtype=self.dtype)
+        idx = torch.arange(-reach, reach + 1, device=self.device)
+        for q in range(C):
+            e = torch.zeros(box.shape(), device=self.device, dtype=self.dtype)
+            e[mid, mid, mid, q] = 1
+            col = box.adjoint(box.apply(e))[mid - reach:mid + reach + 1, mid - reach:mid + reach + 1,
+                                            mid - reach:mid + reach + 1]
+            w = idx % self.m                                   # the offsets, wrapped onto the periodic grid
+            for i, wi in enumerate(w.tolist()):
+                for j, wj in enumerate(w.tolist()):
+                    stencil[wi, wj, w, :, q] += col[i, j]
+        return torch.fft.fftn(stencil.to(torch.complex128), dim=(0, 1, 2))
+
+    @staticmethod
+    def fft_apply(op, r):
+        """op (m, m, m, C, C) applied to coefficients r (m, m, m, C) as a convolution on the periodic grid, by FFT."""
+        R = torch.fft.fftn(r.to(torch.complex128), dim=(0, 1, 2))
+        return torch.fft.ifftn(torch.einsum('xyzpq,xyzq->xyzp', op, R), dim=(0, 1, 2)).real.to(r.dtype)
+
 
 def _compliance(sig, lamw, muw):
     """The strain C^-1 sig of the stress sig (..., 6) for the isotropic stiffness with Lame fields lamw, muw (...),

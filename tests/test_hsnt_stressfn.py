@@ -49,3 +49,19 @@ def test_adjoint_and_column_norms(diagonal):
         idx = idx[:3] + (idx[3] % M.shape()[-1],)
         e = torch.zeros(M.shape(), dtype=torch.float64); e[idx] = 1
         assert abs(float((M.apply(e) ** 2).sum()) - float(cols[idx])) < 1e-10 * (1 + float(cols[idx]))
+
+
+@pytest.mark.parametrize('diagonal', [False, True])
+def test_normal_symbol(diagonal):
+    """normal_symbol, applied by fft_apply, equals adjoint after apply for coefficients far from the grid's edges in a
+    sample that fills the grid."""
+    import torch
+    from mbirtorch.hsnt.strain.stressfn import StressFunctionMap
+
+    M = StressFunctionMap(torch.ones(40, 40, 40, dtype=torch.bool), 4, 0.3, diagonal=diagonal)
+    m = M.m
+    c = torch.zeros(M.shape(), dtype=torch.float64)
+    c[m // 2 - 1:m // 2 + 2, m // 2 - 1:m // 2 + 2, m // 2 - 1:m // 2 + 2] = torch.randn(
+        3, 3, 3, M.shape()[-1], generator=torch.Generator().manual_seed(2), dtype=torch.float64)
+    a, b = M.adjoint(M.apply(c)), M.fft_apply(M.normal_symbol(), c)
+    assert float((a - b).abs().max()) < 1e-10 * float(a.abs().max())
