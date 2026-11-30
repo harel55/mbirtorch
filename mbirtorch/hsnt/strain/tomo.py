@@ -2655,6 +2655,9 @@ class TomoFit:
             self.E = state['Jc'].contiguous()
             self.sync()
             return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best
+        if not torch.equal(self.E, state['Jc']):                 # no step taken: the strain is still the coefficients'
+            self.E = state['Jc'].contiguous()                     # (2026-11-30: without this a fit whose first step
+            self.sync()                                           # failed kept the per-voxel strain for good)
         return 0.0, 0.0
 
     def _surface_traction(self, E):
