@@ -187,7 +187,10 @@ def _vcycle(levels, i, r):
         for _ in range(MG_COARSE_ITERS):
             if not rz > 0:
                 break
-            q = L.K(d); a = rz / float((d * q).sum()); x = x + a * d; res = res - a * q
+            q = L.K(d); dq = float((d * q).sum())
+            if not dq > 0:                                    # a residual so small that its curvature underflows
+                break
+            a = rz / dq; x = x + a * d; res = res - a * q
             z = res / L.diag; rz_new = float((res * z).sum()); d = z + (rz_new / rz) * d; rz = rz_new
         return x
     x = MG_OMEGA * r / L.diag
