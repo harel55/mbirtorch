@@ -118,3 +118,37 @@ def test_grid_differences_adjoint():
     d = _grid_differences(c)
     g = torch.randn(d.shape, generator=gen, dtype=torch.float64)
     assert torch.allclose((d * g).sum(), (c * _grid_differences_adjoint(g, c.shape)).sum())
+
+
+def test_noise_bounds_match_dense_traces():
+    """The Hutchinson noise bounds (TomoFit.eigen_noise_bound) agree with dense traces on a small random problem."""
+    import torch
+    from mbirtorch.hsnt.strain.tomo import _noise_bounds, _grid_differences, _grid_differences_adjoint
+    torch.manual_seed(0)
+    n, m, probes = 4, 3, 400                                    # strain grid side, coefficient grid side, probes
+    shape = (m, m, m, 6)
+    nc, ne = m ** 3 * 6, n ** 3 * 6
+    M = torch.randn(ne, nc, dtype=torch.float64) / ne ** 0.5    # the strain map
+    B = torch.randn(nc, nc, dtype=torch.float64)
+    Hm = B @ B.T / nc + 1e-3 * torch.eye(nc, dtype=torch.float64)   # the data's curvature (positive definite)
+    ridge, rho = 1e-3, 0.3
+    body = torch.zeros(n, n, n, dtype=torch.bool); body[1:, :, 1:] = True
+    H = lambda c: (Hm @ c.reshape(-1)).reshape(shape)
+    Jt = lambda e: (M.T @ e.reshape(-1)).reshape(shape)
+    Qt = lambda q: _grid_differences_adjoint(q, shape)
+    g = torch.Generator().manual_seed(1)
+    est = _noise_bounds(H, Jt, ridge, _grid_differences, Qt, rho, body, (0, 2), probes, 400, 1e-10, g)
+    Qm = torch.stack([_grid_differences(e.reshape(shape)) for e in torch.eye(nc, dtype=torch.float64)], 1)
+    A1 = Hm + 2 * ridge * torch.eye(nc, dtype=torch.float64)
+    A2 = A1 + 2 * rho * Qm.T @ Qm
+    for comp in (0, 2):
+        sel = torch.zeros(n, n, n, 6, dtype=torch.float64); sel[..., comp] = body.double()
+        S = M[sel.reshape(-1) > 0]
+        nb = int(body.sum())
+        crb = torch.trace(S @ torch.linalg.solve(A1, S.T)) / nb
+        bayes = torch.trace(S @ torch.linalg.solve(A2, S.T)) / nb
+        A2i = torch.linalg.inv(A2)
+        mapn = torch.trace(S @ A2i @ Hm @ A2i @ S.T) / nb
+        for key, exact in (('crb', crb), ('bayes', bayes), ('map_noise', mapn)):
+            assert abs(est[comp][key] / float(exact) ** 0.5 - 1) < 0.08, (comp, key, est[comp][key], float(exact) ** 0.5)
+    assert est['cg_residual'] < 1e-8

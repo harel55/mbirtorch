@@ -100,6 +100,9 @@ CURVATURE_POWER_STEPS = 40      # ... after this many power steps for the larges
 CURVATURE_SHIFT_MARGIN = 1.05   # ... the shift, as a multiple of that largest eigenvalue
 CURVATURE_SEED = 20261128       # ... the random start vectors (reproducible)
 SPECTRAL_LANCZOS_STEPS = 120   # eigen_spectral_measure: Lanczos steps (the resolution of the spectral split)
+BOUND_PROBES = 8                # eigen_noise_bound: random probes per strain component (Hutchinson trace estimates)
+BOUND_CG_ITERS = 300            # ... conjugate-gradient iterations of each solve with the curvature
+BOUND_CG_TOL = 1e-6             # ... the solves stop at this relative residual
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
@@ -207,6 +210,45 @@ class MultiAxisModelWithViewOffsets(MultiAxisParallelModel):
     def _project_points_batch(self, points, view_params):
         row, channel = super()._project_points_batch(points, view_params[:, :2])
         return row, channel + view_params[:, 2:3] / self.get_params('delta_det_channel')
+
+def _cg_spd_solve(A, b, iters, tol):
+    """x with A x = b for a symmetric positive definite operator A, by at most `iters` conjugate-gradient iterations
+    from zero, stopping at relative residual `tol`. Returns (x, relative residual)."""
+    x = torch.zeros_like(b); r = b.clone(); p = r.clone(); rr = float((r * r).sum()); b0 = rr ** 0.5
+    for _ in range(iters):
+        Ap = A(p); a = rr / float((p * Ap).sum())
+        x = x + a * p; r = r - a * Ap
+        rn = float((r * r).sum())
+        if rn ** 0.5 <= tol * b0:
+            return x, rn ** 0.5 / max(b0, 1e-300)
+        p = r + (rn / rr) * p; rr = rn
+    return x, rr ** 0.5 / max(b0, 1e-300)
+
+
+def _noise_bounds(H, Jt, ridge, Q, Qt, rho, body, components, probes, iters, tol, gen):
+    """The strain noise bounds of TomoFit.eigen_noise_bound from the data's curvature H in the coefficients, the transpose
+    Jt of the strain map (coefficients to (n, n, n, 6)), the ridge weight, and the prior rho |Q c|^2 (Q None: no
+    prior). Hutchinson estimates over the voxels of body for each component, from `probes` random sign vectors."""
+    A1 = lambda d: H(d) + 2 * ridge * d
+    A2 = (lambda d: A1(d) + 2 * rho * Qt(Q(d))) if Q is not None else A1
+    n_body = int(body.sum())
+    out, worst = {}, 0.0
+    for comp in components:
+        sums = {'crb': 0.0, 'map_noise': 0.0, 'bayes': 0.0}
+        for _ in range(probes):
+            z = torch.zeros(body.shape + (6,), device=body.device, dtype=torch.float64)
+            z[..., comp] = (torch.randint(0, 2, body.shape, generator=gen, device=body.device).double() * 2 - 1) * body
+            v = Jt(z)
+            u1, r1 = _cg_spd_solve(A1, v, iters, tol)
+            u2, r2 = _cg_spd_solve(A2, v, iters, tol) if Q is not None else (u1, r1)
+            worst = max(worst, r1, r2)
+            sums['crb'] += float((v * u1).sum()); sums['bayes'] += float((v * u2).sum())
+            sums['map_noise'] += float((u2 * H(u2)).sum())
+        out[comp] = {k: max(val, 0.0) / probes / n_body for k, val in sums.items()}
+        out[comp] = {k: val ** 0.5 for k, val in out[comp].items()}
+    out['cg_residual'] = worst
+    return out
+
 
 
 class Projector:
@@ -2961,6 +3003,32 @@ class TomoFit:
         H, shape = self._eigen_curvature_op(spacing)
         V = self.V
         return self._lanczos_smallest(H, lambda gen: torch.randn(shape, generator=gen, device=V.device, dtype=torch.float64), k, steps)
+
+    @torch.no_grad()
+    def eigen_noise_bound(self, spacing, body, components=(0, 1, 2), probes=BOUND_PROBES, cg_iters=BOUND_CG_ITERS,
+                          tol=BOUND_CG_TOL):
+        """Lower bounds on the strain noise of the eigenstrain fit at the current state, from the data's Fisher
+        information F in the eigenstrain coefficients (volume fractions held), as the root-mean-square over the voxels of
+        `body` (n, n, n bool) for each strain component in `components`. Use it to judge how close the fit's measured
+        noise is to the best possible. Returns a dict per component with
+        'crb': the Cramer-Rao bound of an unbiased estimate (F plus the weak ridge only),
+        'map_noise': the noise of the estimate with the ridge and the smoothness prior (eigen_smooth_sd), linearized,
+        'bayes': the Bayesian bound (the posterior spread with that prior; it includes the prior's bias),
+        and the largest relative residual of the conjugate-gradient solves. Each value is a Hutchinson estimate from
+        `probes` random sign vectors; each probe costs two solves of up to `cg_iters` curvature products."""
+        H, shape = self._eigen_curvature_op(spacing)
+        state = self._eigen_state(spacing)
+        basis, emap = state['basis'], state['map']
+        sd = getattr(self, 'eigen_ridge_sd', None) or EIGEN_RIDGE_SD
+        scale = float(self.voxel_scale ** 3) if hasattr(self, 'voxel_scale') else 1.0
+        ssd = getattr(self, 'eigen_smooth_sd', None)
+        Q = Qt = None
+        if ssd:
+            Q, Qt = _grid_differences, (lambda q: _grid_differences_adjoint(q, shape))
+        g = torch.Generator(device=self.V.device).manual_seed(CURVATURE_SEED)
+        return _noise_bounds(H, lambda e: basis.adjoint(emap.adjoint(e)),
+                             scale * 0.5 / sd ** 2, Q, Qt, scale * 0.5 / ssd ** 2 if ssd else 0.0, body.to(self.V.device),
+                             components, probes, cg_iters, tol, g)
 
     def eigen_strain(self, c, spacing):
         """The strain (n, n, n, 6) of eigenstrain coefficients c on the current eigenstrain map."""
