@@ -4488,3 +4488,13 @@ def test_volume_step_with_inc_prior():
     l0 = a.loss()
     u, d = a.volume_step()
     assert math.isfinite(u) and d > 0 and a.loss() < l0, (u, d, l0, a.loss())
+
+
+def test_incompatibility_transpose():
+    """incompatibility_T is the transpose of incompatibility: <inc x, y> = <x, inc^T y>."""
+    from mbirtorch.hsnt.strain.incompat import incompatibility, incompatibility_T
+    g = torch.Generator().manual_seed(8)
+    x = torch.randn(9, 10, 11, 2, 6, generator=g, dtype=torch.float64)
+    y = torch.randn(9, 10, 11, 2, 6, generator=g, dtype=torch.float64)
+    a, b = float((incompatibility(x) * y).sum()), float((x * incompatibility_T(y)).sum())
+    assert abs(a - b) < 1e-12 * abs(a)

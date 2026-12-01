@@ -62,9 +62,27 @@ def incompatibility(E, absolute=False):
     of a nonnegative E (incompatibility_rows uses it)."""
     out = torch.zeros_like(E)
     for (k, l), terms in INC_TERMS.items():
-        d = _forward(_forward(E, VOLUME_AXIS[l], absolute), VOLUME_AXIS[k], absolute)
+        inputs = sorted({i for _, i, _ in terms})
+        d = _forward(_forward(E[..., inputs], VOLUME_AXIS[l], absolute), VOLUME_AXIS[k], absolute)
         for o, i, c in terms:
-            out[..., o] += (abs(c) if absolute else c) * d[..., i]
+            out[..., o] += (abs(c) if absolute else c) * d[..., inputs.index(i)]
+    return out
+
+
+def _forward_T(y, axis):
+    """The transpose of the forward difference along a volume axis (periodic): y[i - 1] - y[i]."""
+    return torch.roll(y, 1, axis) - y
+
+
+def incompatibility_T(Z):
+    """The transpose of incompatibility (absolute=False) applied to Z (n, n, n, ..., 6)."""
+    out = torch.zeros_like(Z)
+    for (k, l), terms in INC_TERMS.items():
+        inputs = sorted({i for _, i, _ in terms})
+        g = torch.zeros(*Z.shape[:-1], len(inputs), device=Z.device, dtype=Z.dtype)
+        for o, i, c in terms:
+            g[..., inputs.index(i)] += c * Z[..., o]
+        out[..., inputs] += _forward_T(_forward_T(g, VOLUME_AXIS[k]), VOLUME_AXIS[l])
     return out
 
 
