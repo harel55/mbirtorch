@@ -265,11 +265,16 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
 
 def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8, max_passes=5,
          warmup_pixels=16384, compile_mode="auto", report=None, weights=None, spatial_shape=None, pool_T=None,
-         pool_mask=None, start="averaged", dose=None):
+         pool_mask=None, start="averaged", dose=None, ray_index=None):
     """This function fits the transmission T at the given rank.  T is a float32 numpy array or
     tensor with shape (pixels, bins).  A tensor on the solve's device is used without a copy.
     The function returns (W, H, report).  W and H are the numpy factors,
     and ``report`` is a dict that describes what the fit did.
+
+    With the pixels split over processes (torch.distributed), ``ray_index`` holds the global
+    index of each of this process's pixels, and T holds only those pixels.  The fit is then the
+    streamed fit, with its sums taken over all processes (``_stream_factorization``), and its
+    start drawn from all pixels.  Every process gets the same H.  This needs spatial_shape None.
 
     The argument ``spatial_shape`` is the shape (views, rows, cols) of the pixels, or None.  When
     it is given, the fit takes its starting spectra from ``_averaged_start``.  When T holds only
@@ -290,7 +295,17 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
     if start not in ("averaged", "subset"):
         raise ValueError(f"start must be 'averaged' or 'subset', got {start!r}")
     P, K = T.shape
-    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels)
+    if ray_index is None:
+        mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels)
+    else:
+        from .strain._dist import all_max, all_sum_float
+        if spatial_shape is not None:
+            raise ValueError("a fit split over processes (ray_index) needs spatial_shape None")
+        # The subset for the start is drawn from all processes' pixels, and every process must draw the same one.
+        P_all = int(all_sum_float(float(P), "cpu"))
+        mode, chunk, warmup, note = _plan(P_all, K, device, "mle", "stream", chunk_pixels, compile_mode, warmup_pixels)
+        chunk = min(chunk, P)
+        warmup = -int(all_max(torch.tensor([-warmup], dtype=torch.float64, device=device)).item())
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note)
     if mode == "stream":
@@ -328,7 +343,8 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
                                                     warmup_pixels=warmup, device=device,
                                                     verbose=int(log.isEnabledFor(logging.DEBUG)), stats=stats,
                                                     compile_mode="on" if compile_mode == "on" else "off",
-                                                    chunk_sizes=[c.shape[0] for c in chunks], H_init=H0, weights=wd)
+                                                    chunk_sizes=[c.shape[0] for c in chunks], H_init=H0, weights=wd,
+                                                    ray_index=ray_index)
         W = torch.cat(W_chunks)
         rep.update(passes=int(passes), loss_per_pass=stats.get("loss"), kkt_per_pass=stats.get("kkt"))
         Td = None

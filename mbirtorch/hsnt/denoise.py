@@ -217,6 +217,21 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
     return [W.reshape(*lead, H.shape[0]), H]
 
 
+def _dehydrate_split(T, num_materials, ray_index, device=None, open_beam=None, max_passes=5, rel_tol=1e-8):
+    """This function is ``dehydrate`` for transmission data whose pixels are split over processes
+    (torch.distributed).  Each process passes its own pixels T (pixels, bins) and their global
+    indices ``ray_index``.  The fit is the streamed fit, and its sums are taken over all processes,
+    so every process gets the same spectra H and the maps W of its own pixels.  The result does not
+    depend on how the pixels are split, up to rounding.  It returns [W, H] as ``dehydrate`` does."""
+    from ._device import _default_device
+    from ._fit import _fit
+    T, shape = _to_transmission(T, "transmission")
+    weights = _bin_weights(open_beam, shape[-1])
+    W, H, _ = _fit(T, int(num_materials), device=_default_device(device), mode="stream", rel_tol=rel_tol,
+                   max_passes=int(max_passes), weights=weights, ray_index=np.asarray(ray_index, dtype=np.int64))
+    return [W, H]
+
+
 def _open_beam_per_bin(open_beam, bins):
     """This function converts the ``open_beam`` of ``dehydrate`` to a float64 scalar or a 1-D
     float64 array with one count per bin.  A full open beam scan is averaged over all axes but the

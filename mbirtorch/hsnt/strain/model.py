@@ -42,7 +42,7 @@ from scipy.stats import norm
 
 from ..._memory_estimate import device_budget_bytes
 from .bragg import legendre_columns, reflections
-from ._dist import all_sum, all_sum_float, rank
+from ._dist import all_gather_objects, all_sum, all_sum_float, rank
 
 
 class RayTexture:
@@ -1524,6 +1524,10 @@ class FitB:
         self._kept = None                 # _keep_start records the kept model parts here.
         # rays_evaluated counts the rays whose model mean has computed since the fit was made (pass_count).
         self.rays_evaluated = 0
+        # With the rays split over processes, ray_index (rays,) numpy holds the global index of each of this process's
+        # rays (warmup sets it). fisher_subset then draws its rays from the global indices, so the subset does not
+        # depend on the split. None draws from this process's rays.
+        self.ray_index = None
 
     # -- The measured transmission T (rays, bins). The passes read it one chunk at a time through T_chunk. They take the
     # number of rays from P and the compute device from device. So the storage of T can change without changing them.
@@ -1664,6 +1668,7 @@ class FitB:
             if self.ray_weight is not None:
                 S = S * self.ray_weight[sl, None]
             S_sum.index_add_(0, pix[sl], S)
+        all_sum(S_sum)                                  # with the rays split over processes, every process's views
         self.shared_open_beam = dict(O=O, pix=pix, s=s_, S_sum=S_sum, b=O.clone())
         self.refresh_open_beam()
 
@@ -1689,6 +1694,7 @@ class FitB:
                 if self.ray_weight is not None:
                     m = m * self.ray_weight[sl, None]
                 A.index_add_(0, ob["pix"][sl], m)
+        all_sum(A)                                      # with the rays split over processes, every process's views
         ob["b"] = (ob["O"] + ob["S_sum"]) / (1 + A)
         ob["A"] = A
         ratio = (ob["O"] / ob["b"].clamp_min(1e-12))
@@ -1707,7 +1713,8 @@ class FitB:
         ob = self.shared_open_beam
         self.refresh_open_beam()
         xlogy = lambda y, mu: torch.where(y > 0, y * torch.log(y.clamp_min(1e-300) / mu.clamp_min(1e-300)), torch.zeros_like(y))
-        tot = float(xlogy(ob["O"], ob["b"]).sum())
+        # With the rays split over processes, the first process adds the open beam's own term, so it counts once.
+        tot = float(xlogy(ob["O"], ob["b"]).sum()) if rank() == 0 else 0.0
         cache = self._state(self.g)
         with torch.no_grad():
             for sl in self.chunks():
@@ -1715,7 +1722,7 @@ class FitB:
                 mu = self.mean(sl, cache=cache)[0].double() * d
                 y = self.T_chunk(sl).double() * d
                 tot += float(xlogy(y, mu).sum())
-        return 2 * tot
+        return 2 * all_sum_float(tot, self.device)
 
     # -- the likelihood. With open_beam_obs set (the open beam's counts over the sample's at T = 1), the transmission was
     # divided by a measured open beam, whose counting noise makes each count's variance d m (1 + m / n): the residual
@@ -2920,6 +2927,28 @@ class FitB:
         rays = None if self.ray_weight is None else torch.nonzero(self.ray_weight > 0).flatten()
         n_kept = self.P if rays is None else int(rays.numel())
         total = int(all_sum_float(n_kept, dev))                                # over the processes that share the rays
+        index = getattr(self, "ray_index", None)
+        if index is not None and asked < total:
+            # The strata are drawn over the global indices of all processes' kept rays, so the subset is the same for
+            # any split. Each process keeps the sampled rays that it holds.
+            mine = np.asarray(index, dtype=np.int64)
+            mine = mine if rays is None else mine[rays.cpu().numpy()]
+            every = np.sort(np.concatenate(all_gather_objects(mine)))
+            gen = torch.Generator().manual_seed(FISHER_RAYS_SEED)
+            edge = torch.arange(asked + 1, dtype=torch.int64) * total // asked
+            size = edge[1:] - edge[:-1]
+            pos = edge[:-1] + (torch.rand(asked, generator=gen, dtype=torch.float64) * size).long()
+            pos = torch.minimum(pos, edge[1:] - 1).numpy()
+            picked = every[pos]
+            hit = np.nonzero(np.isin(mine, picked))[0]
+            n = int(hit.size)
+            local = torch.as_tensor(hit, device=dev)
+            pick = local if rays is None else rays[local]
+            count = size[np.searchsorted(picked, mine[hit])].to(dev, self.M.dt)
+            chunks = [(pick[i:i + gch], count[i:i + gch]) for i in range(0, n, gch)]
+            self.fisher_subset_info = dict(rays=int(all_sum_float(n, dev)), asked=asked, kept=total)
+            self._fisher_sel = (key, _Keys([self.ray_weight]), chunks)
+            return chunks
         if asked >= total or not n_kept:
             n = n_kept
         else:                                     # This process's share of the subset, at least one ray.

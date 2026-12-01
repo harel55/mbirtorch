@@ -29,7 +29,7 @@ import torch
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
 from .bragg import warm_start, BraggSpectrum
-from ._dist import all_sum, all_sum_float, broadcast_objects, rank
+from ._dist import active, all_sum, all_sum_float, broadcast_objects, rank
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
@@ -2487,8 +2487,8 @@ class TomoFit:
         every view's derivatives, and each view solves its own small system. Each parameter's step is held to zero mean
         in each series, because the series' mount (mount_step) carries the mean, and capped at VIEW_OFFSET_MAX_STEP and
         VIEW_ANGLE_MAX_STEP; a backtracking line search on the loss accepts it. series lists the series to refine
-        (default: all). The projector must support set_view_offsets (and set_view_angles), and the rays must not be split
-        over processes. The strain's beam-direction weights keep the nominal angles. offsets=False refines the angles
+        (default: all). The projector must support set_view_offsets (and set_view_angles), and each view's rays must be
+        on one process. The strain's beam-direction weights keep the nominal angles. offsets=False refines the angles
         alone. Returns the accepted offsets and angles per series."""
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         proj, fit, R, C = self.proj, self.fit, self.R, self.C
@@ -2529,14 +2529,17 @@ class TomoFit:
                 put(s_, e0)
                 cols.append(to_wu((a_ - b_) / (2 * h), w).double())
             nv = len(x0[0]); J = torch.stack(cols, 2)                                    # (Ps, 2R, k)
-            assert J.shape[0] % nv == 0, 'the rays of a series must not be split over processes'
+            assert J.shape[0] % nv == 0, "each view's rays must be on one process"
             k = J.shape[2]
             g = torch.einsum('pa,pak->pk', G[sl], J).reshape(nv, -1, k).sum(1)            # (views, k)
             Fv = torch.einsum('pak,pab,pbl->pkl', J, F[sl], J).reshape(nv, -1, k, k).sum(1)
             diag = torch.diagonal(Fv, dim1=1, dim2=2)
             A = Fv + torch.diag_embed(damp * diag + torch.finfo(Fv.dtype).tiny)
             d = -torch.linalg.solve(A, g[..., None])[..., 0]                               # (views, k)
-            d = d - d.mean(0)
+            if active():                      # the mean over the series' views on every process
+                d = d - all_sum(d.sum(0)) / all_sum_float(float(nv), d.device)
+            else:
+                d = d - d.mean(0)
             caps = torch.tensor([c for *_, c in params], device=d.device, dtype=d.dtype)
             d = torch.maximum(torch.minimum(d, caps), -caps)
             steps.append((s_, x0, d.cpu().numpy()))
@@ -3675,7 +3678,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None):
+           t_prefetch=True, fit_options=None, ray_index=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -3732,8 +3735,16 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     well, and it is on by default. With 'host', it lets each pass's copies overlap its computation, and the numbers stay
     the same. fit_options is a dict of FitB attributes, such as dict(lean_syncs=False), or None. warmup sets them on
     each fit right after it makes the fit. Use it to turn a speed option off for the whole pipeline, as an A/B
-    comparison does."""
+    comparison does.
+    ray_index (rays,) holds the global index of each of T's rays when the rays are split over processes
+    (torch.distributed, one process per GPU). Each process then passes its own rays: whole views, with proj, weights,
+    ray_mask and shared_open_beam's pixel and exposure for those views only. The warm start's factorization is then
+    split over the processes as well (the streamed fit, hsnt.denoise._dehydrate_split), and the global step's ray
+    subset (fisher_rays) is drawn from the global indices, so the fit does not depend on the split, up to rounding.
+    It is required when the rays are split, and it may be given without a split (arange(rays)) to run the same
+    streamed warm start in one process."""
     from mbirtorch import hsnt
+    from mbirtorch.hsnt.denoise import _dehydrate_split
     from .model import _compute_device
     dev_ = _compute_device(device)
     # With 'auto', T moves once to the place that the fit keeps it, so that the steps below read it there. With
@@ -3755,7 +3766,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
                                    detector_tiles, device=t_dev)
         phi = np.asarray(noise_info['dispersion_per_bin']) if per_bin_dispersion else noise_info['dispersion']
         if shared_open_beam is not None:              # the air rays' variance includes the open beam's: keep the detector's
-            open_beam_obs = 1.0 / float(np.mean(np.asarray(shared_open_beam['exposure'], dtype=np.float64)))
+            expo = np.asarray(shared_open_beam['exposure'], dtype=np.float64)       # the mean over all processes' rays
+            open_beam_obs = 1.0 / (all_sum_float(float(expo.sum()), dev_) / all_sum_float(float(expo.size), dev_))
         if open_beam_obs is not None:
             phi = phi / (1 + 1 / open_beam_obs)
             noise_info['detector_dispersion'] = float(np.mean(phi)); noise_info['open_beam_obs'] = float(open_beam_obs)
@@ -3769,13 +3781,25 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     # the counts per bin as the strain fit's likelihood counts them (the open beam over the noise dispersion), so the
     # warm start weights each bin as the fit does
     open_beam = np.broadcast_to(np.asarray(d, dtype=np.float64), (T.shape[-1],))
+    if active() and ray_index is None:
+        raise ValueError('warmup: the rays are split over processes, so ray_index must give their global indices')
+    if ray_index is not None:
+        ray_index = np.asarray(ray_index, dtype=np.int64)
+        if ray_index.shape != (T.shape[0],):
+            raise ValueError(f'warmup: ray_index must hold one index per ray ({T.shape[0]}), not {ray_index.shape}')
     if ray_mask is None:
-        W0, H0 = hsnt.dehydrate(T, 'transmission', num_materials=R, device=dev, verbose=0, open_beam=open_beam)
+        if ray_index is None:
+            W0, H0 = hsnt.dehydrate(T, 'transmission', num_materials=R, device=dev, verbose=0, open_beam=open_beam)
+        else:
+            W0, H0 = _dehydrate_split(T, R, ray_index, device=dev, open_beam=open_beam)
         W0 = W0.reshape(-1, R)
     else:                                       # the spectra from the kept rays only; left-out rays start at zero
         keep = ray_mask.cpu().numpy().astype(bool)
-        Wk, H0 = hsnt.dehydrate(T[ray_mask.to(T.device)], 'transmission', num_materials=R, device=dev, verbose=0,
-                                   open_beam=open_beam)
+        if ray_index is None:
+            Wk, H0 = hsnt.dehydrate(T[ray_mask.to(T.device)], 'transmission', num_materials=R, device=dev, verbose=0,
+                                    open_beam=open_beam)
+        else:
+            Wk, H0 = _dehydrate_split(T[ray_mask.to(T.device)], R, ray_index[keep], device=dev, open_beam=open_beam)
         W0 = np.zeros((T.shape[0], R), dtype=Wk.dtype); W0[keep] = Wk.reshape(-1, R)
     # each material: a given starting spectrum (init_spectra row), a given lattice type and parameter (searched within
     # a0 * (1 +- a_range)), or nothing (lattice type None: its type and parameter searched over every cubic type)
@@ -3883,6 +3907,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     fit = FitB(M, T_fit, g, Wr, torch.zeros(M.J, M.K, device=device), eps=torch.zeros_like(Wr), chunk=chunk, inflation=inflation,
                ray_mask=ray_mask, **t_kw)
     _apply_fit_options(fit, fit_options)
+    fit.ray_index = ray_index                         # the global ray indices, for the global step's ray subset
     if fit.t_half_info is None:
         fit.t_half_info = half_info
     if h_tab:
