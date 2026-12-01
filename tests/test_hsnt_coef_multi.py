@@ -24,6 +24,8 @@ SAME_TOL = 1e-8                                      # relative tolerance for ma
 SOLVE_REL = 10                                       # maps with elastic solves agree to this many times the solves' tolerance
 INIT_CG_ITERS = 2                                    # iterations of the eigenstrain's least-squares start (kept short)
 FD_TOL = 1e-3                                        # relative tolerance of the finite-difference derivative
+DECREASE_TOL = 1e-6                                  # the step's reported decrease vs the objective, relative (no elastic
+                                                     # solves; with them, SOLVE_REL x tomo.EIGEN_SOLVE_TOL)
 
 
 def _fit(materials, seed=0):
@@ -176,7 +178,9 @@ def test_two_material_step_descends_and_gradient(kind):
     l0 = obj(c0)
     assert decrease > 0 and alpha > 0
     assert obj(c1) < l0
-    assert abs((l0 - obj(c1)) - decrease) < 1e-6 * decrease
+    from mbirtorch.hsnt.strain.tomo import EIGEN_SOLVE_TOL
+    tol = SOLVE_REL * EIGEN_SOLVE_TOL if kind == 'eigen' else DECREASE_TOL
+    assert abs((l0 - obj(c1)) - decrease) < tol * decrease
     x = (c1 - c0) / alpha                         # the Newton step
     h = FD_STEP
     fd = (obj(c0 + h * x) - obj(c0 - h * x)) / (2 * h)
