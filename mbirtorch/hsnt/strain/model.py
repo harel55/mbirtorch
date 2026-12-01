@@ -520,14 +520,22 @@ def _copy_stream(device):
     return _COPY_STREAMS[device]
 
 
-def edge_step(off, hf, width=None, where=False):
+def edge_step(off, hf, width=None, where=False, skew=None):
     """Each fine bin's share below a Bragg edge: off is the edge's position less the bin's lower end, hf the bin width
     (the edge a sharp step, so the share is clamp(off / hf, 0, 1)). With width (the standard deviation of the edge's
     position, broadcastable to off), the share's expectation over a Gaussian edge position:
     (G(off) - G(off - hf)) / hf with G(u) = u Phi(u / width) + width phi(u / width). It is the sum of the edges of a ray
     whose strain along the beam has that spread (to second order in the spread; see FitB.eps_sd). With where=True, the
     function gives the same values without waiting for the GPU. It then evaluates the spread's formula on every
-    element, so use it only for small arrays, such as a window's (FitB.lean_syncs)."""
+    element, so use it only for small arrays, such as a window's (FitB.lean_syncs).
+
+    skew (broadcastable to off, used only with width) is the third cumulant k3 of the edge's position, in the units of
+    off cubed. The share is then its expectation over the first Edgeworth density of the edge's position,
+    phi_w(x) - (k3 / 6) phi_w'''(x), where phi_w is the Gaussian density with the standard deviation width. That
+    expectation is S(off) + (k3 / 6) S'''(off). S is the Gaussian share above, and S''' is its third derivative with
+    respect to off: S''' = (G3(off) - G3(off - hf)) / hf with G3(u) = -(u / width^3) phi(u / width). As a function of
+    the bin's lower end x, the term is -(k3 / 6) d^3 S / dx^3. Use skew when a ray's strain along the beam is skewed
+    (FitB.eps_k3)."""
     sharp = (off / hf).clamp(0, 1)
     if width is None:
         return sharp
@@ -537,29 +545,73 @@ def edge_step(off, hf, width=None, where=False):
     near = (w > EDGE_SPREAD_MIN * hf) & (off > -EDGE_SPREAD_REACH * w) & (off < hf + EDGE_SPREAD_REACH * w)
     o, ww = _near_values(near, off, w, hf, where)
     G = lambda u: u * 0.5 * torch.erfc(-u / (ww * math.sqrt(2))) + ww * torch.exp(-0.5 * (u / ww) ** 2) / math.sqrt(2 * math.pi)
+    val = (G(o) - G(o - hf)) / hf
+    if skew is not None:
+        k = _near_skew(near, skew, off, where)
+        val = val + k / 6 * (_skew_g3(o, ww) - _skew_g3(o - hf, ww)) / hf
     if where:
-        return torch.where(near, (G(o) - G(o - hf)) / hf, sharp)
-    return sharp.index_put((near,), (G(o) - G(o - hf)) / hf)
+        return torch.where(near, val, sharp)
+    return sharp.index_put((near,), val)
 
 
-def edge_step_slopes(off, hf, width=None, where=False):
+def edge_step_slopes(off, hf, width=None, where=False, skew=None):
     """The derivatives of edge_step(off, hf, width) with respect to off and to width, as edge_step evaluates it (the
     sharp step's slope 1 / hf inside the bin, the spread step's within EDGE_SPREAD_REACH widths of the edge). The
-    argument where has the same meaning as in edge_step."""
+    argument where has the same meaning as in edge_step.
+
+    With skew (see edge_step), the derivatives are those of edge_step(off, hf, width, skew=skew), and a third value is
+    returned. It is the derivative with respect to skew, S''' / 6."""
     d_off = ((off > 0) & (off < hf)).to(off.dtype) / hf
     d_w = torch.zeros_like(off)
     if width is None:
-        return d_off, d_w
+        return (d_off, d_w) if skew is None else (d_off, d_w, torch.zeros_like(off))
     w = torch.as_tensor(width, dtype=off.dtype, device=off.device).clamp_min(1e-12 * hf).expand_as(off)
     near = (w > EDGE_SPREAD_MIN * hf) & (off > -EDGE_SPREAD_REACH * w) & (off < hf + EDGE_SPREAD_REACH * w)
     o, ww = _near_values(near, off, w, hf, where)
     Phi = lambda u: 0.5 * torch.erfc(-u / (ww * math.sqrt(2)))
     phi = lambda u: torch.exp(-0.5 * (u / ww) ** 2) / math.sqrt(2 * math.pi)
+    if skew is None:
+        if where:
+            return torch.where(near, (Phi(o) - Phi(o - hf)) / hf, d_off), torch.where(near, (phi(o) - phi(o - hf)) / hf, d_w)
+        d_off = d_off.index_put((near,), (Phi(o) - Phi(o - hf)) / hf)
+        d_w = d_w.index_put((near,), (phi(o) - phi(o - hf)) / hf)
+        return d_off, d_w
+    k = _near_skew(near, skew, off, where)
+    # The skew term (k / 6) S''' has the derivative (k / 6) S'''' with respect to off, (k / 6) dS'''/dwidth with respect
+    # to the width and S''' / 6 with respect to k. G4 and G3w are the matching derivatives of G3.
+    G4 = lambda u: ((u / ww) ** 2 - 1) * phi(u) / ww ** 3
+    G3w = lambda u: -u * phi(u) * ((u / ww) ** 2 - 3) / ww ** 4
+    vals = ((Phi(o) - Phi(o - hf)) / hf + k / 6 * (G4(o) - G4(o - hf)) / hf,
+            (phi(o) - phi(o - hf)) / hf + k / 6 * (G3w(o) - G3w(o - hf)) / hf,
+            (_skew_g3(o, ww) - _skew_g3(o - hf, ww)) / (6 * hf))
+    base = (d_off, d_w, torch.zeros_like(off))
     if where:
-        return torch.where(near, (Phi(o) - Phi(o - hf)) / hf, d_off), torch.where(near, (phi(o) - phi(o - hf)) / hf, d_w)
-    d_off = d_off.index_put((near,), (Phi(o) - Phi(o - hf)) / hf)
-    d_w = d_w.index_put((near,), (phi(o) - phi(o - hf)) / hf)
-    return d_off, d_w
+        return tuple(torch.where(near, v, b) for v, b in zip(vals, base))
+    return tuple(b.index_put((near,), v) for v, b in zip(vals, base))
+
+
+def _skew_g3(u, w):
+    """Returns the third derivative of edge_step's G at u for the spread w: -(u / w^3) phi(u / w), with phi the standard
+    normal density. edge_step uses it for the skew term."""
+    return -u * torch.exp(-0.5 * (u / w) ** 2) / (math.sqrt(2 * math.pi) * w ** 3)
+
+
+def _spread_parts(sd):
+    """Returns the strain spread and the third cumulant of the strain along the beam from the argument sd of
+    Hybrid2.spectra and its kin. sd is None, a spread tensor (Pc, R) or a pair (spread, third cumulant) of such tensors
+    (FitB._sd with FitB.eps_k3). The third cumulant is None unless sd is a pair."""
+    if isinstance(sd, tuple):
+        return sd
+    return sd, None
+
+
+def _near_skew(near, skew, off, where):
+    """Returns the third cumulants skew (broadcastable to off) at the elements where edge_step evaluates the spread's
+    formula (_near_values). With where, these are all the elements, and the elements away from the edge get 0."""
+    k = torch.as_tensor(skew, dtype=off.dtype, device=off.device).expand_as(off)
+    if not where:
+        return k[near]
+    return torch.where(near, k, torch.zeros_like(off))
 
 
 def _near_values(near, off, w, hf, where):
@@ -572,31 +624,35 @@ def _near_values(near, off, w, hf, where):
     return torch.where(near, off, torch.zeros_like(off)), torch.where(near, w, torch.full_like(off, hf))
 
 
-def _window_terms(off, w, hf, t, ee, h, valid, kp4, A):
+def _window_terms(off, w, hf, t, ee, h, valid, kp4, A, k3=None):
     """The windowed spectrum's per-bin edge terms (Pc, n_e, wb): height x edge step x slope x cubic4 factor, for the
     window offsets off. w (Pc, n_e, 1) the edge's spread (zeros for none), kp4 (n_e, wb) k4 x P4 or None, A (Pc,) the
     rays' texture term or None. The same values as edge_step and spectra's window, evaluated on the whole window with
     torch.where (the window is a few tens of bins), so torch.compile can fuse it (WINDOW_COMPILE)."""
+    # k3 (Pc, n_e, 1) is the third cumulant of the edge's position (edge_step's skew), or None.
     sharp = (off / hf).clamp(0, 1)
     ww = w.clamp_min(1e-12 * hf)
     sq2 = math.sqrt(2.0); isq2pi = 1.0 / math.sqrt(2 * math.pi)
     G = lambda u: u * 0.5 * torch.erfc(-u / (ww * sq2)) + ww * torch.exp(-0.5 * (u / ww) ** 2) * isq2pi
     near = (w > EDGE_SPREAD_MIN * hf) & (off > -EDGE_SPREAD_REACH * ww) & (off < hf + EDGE_SPREAD_REACH * ww)
-    step = torch.where(near, (G(off) - G(off - hf)) / hf, sharp)
+    smooth = (G(off) - G(off - hf)) / hf
+    if k3 is not None:
+        smooth = smooth + k3 / 6 * (_skew_g3(off, ww) - _skew_g3(off - hf, ww)) / hf
+    step = torch.where(near, smooth, sharp)
     shape = 1 - t[None, :, None] * (off - 0.5 * hf) / ee[:, :, None]
     if kp4 is not None:
         shape = shape * (1 + kp4[None] * A[:, None, None]).clamp_min(CUBIC4_FLOOR)
     return h[None, :, None] * step * shape * valid[None]
 
 
-def _assemble_spectrum(C0, Bq, q, C1, BqA, A, off, w, hf, t, ee, h, valid, kp4, idx, x2, smooth):
+def _assemble_spectrum(C0, Bq, q, C1, BqA, A, off, w, hf, t, ee, h, valid, kp4, idx, x2, smooth, k3=None):
     """The windowed spectrum (Pc, Kf) from its parts (see Hybrid2._ray_spectrum): below the windows the matrix
     products C0 + q Bq (+ A C1 + (A q) BqA with a texture), the windows' bin-by-bin edge terms added at idx, times
     x^2, plus the smooth part. One function, so torch.compile can fuse its passes over the (rays x bins) arrays."""
     out = C0[None, :] + q @ Bq
     if A is not None:
         out = out + A[:, None] * C1[None, :] + (A[:, None] * q) @ BqA
-    win = _window_terms(off, w, hf, t, ee, h, valid, kp4, A)
+    win = _window_terms(off, w, hf, t, ee, h, valid, kp4, A, k3)
     out = out.index_add(1, idx, win.reshape(win.shape[0], -1).to(out.dtype))
     return x2[None, :] * out + smooth[None, :]
 
@@ -969,7 +1025,8 @@ class Hybrid2:
         (texture_factor; tex: given factors per material (views, edges, Kf), e.g. a phantom's true textures, which
         are then summed over every bin); without views the spectra are a random
         powder's. sd (Pc, R): each ray's spread of strain along the beam; each edge is then the sum of the ray's shifted
-        edges (edge_step). plan is one WindowPlan per material for these rays (FitB.window_plan), or None."""
+        edges (edge_step). plan is one WindowPlan per material for these rays (FitB.window_plan), or None.
+        sd may also be a pair (spread, third cumulant), both (Pc, R). The edges then carry edge_step's skew term."""
         x = self.lamf / self.lam_ref
         out = []
         for r, (m, sl) in enumerate(zip(self.mats, self.slices)):
@@ -993,7 +1050,9 @@ class Hybrid2:
                 dt = self.dt
                 e_r, af = self._lattice_strain(r, eps)
                 off, ee = self._edge_offsets(e, e_r)
-                step = edge_step(off, self.hf, None if sd is None else (ee * af * sd[:, r:r + 1].to(dt))[:, :, None])
+                width, skew = self._edge_spread(r, ee, af, sd)
+                step = edge_step(off, self.hf, None if width is None else width[:, :, None],
+                                 skew=None if skew is None else skew[:, :, None])
                 shape = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]       # 1 + t (lam - ee) / ee
                 shape = shape * self.linked_shape(self.lamf.to(dt)[None, None, :], ee[:, :, None], h.to(dt)[None, :, None],
                                                   m["mult"].to(dt)[None, :, None], xp).to(dt)
@@ -1007,13 +1066,26 @@ class Hybrid2:
     def _ray_edges(self, g, r, eps, sd):
         """Returns material r's unstrained edges e (n_e,) in float64. It also returns, under the per-ray dilations eps
         (Pc, R), each ray's strain per edge (Pc, n_e or 1), the ray's edges ee (Pc, n_e) in the model's dtype, and the
-        spreads of the ray's edges (Pc, n_e). The spreads are None without sd."""
+        spreads of the ray's edges (Pc, n_e). The spreads are None without sd.
+        The fifth value is the third cumulant of each edge's position (Pc, n_e), or None (_edge_spread)."""
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         e = 2.0 * g[sl["a"]] / torch.sqrt(m["ns"])                                      # unstrained edges (n_e,)
         e_r, af = self._lattice_strain(r, eps)
         ee = (e[None, :] * (1 + e_r.double())).to(dt)                                   # (Pc, n_e)
-        width = None if sd is None else ee * af * sd[:, r:r + 1].to(dt)
-        return e, e_r, ee, width
+        width, skew = self._edge_spread(r, ee, af, sd)
+        return e, e_r, ee, width, skew
+
+    def _edge_spread(self, r, ee, af, sd):
+        """Returns the standard deviation (Pc, n_e) of each of material r's ray edges ee (Pc, n_e) and the third cumulant
+        (Pc, n_e) of its position. af is each edge's factor on the strain (_lattice_strain), and sd is spectra's
+        argument of that name. The standard deviation is ee af times the strain's, and the third cumulant is (ee af)^3
+        times the strain's. Either value is None when sd does not give it."""
+        sd, k3 = _spread_parts(sd)
+        if sd is None:
+            return None, None
+        dt = self.dt
+        width = ee * af * sd[:, r:r + 1].to(dt)
+        return width, (None if k3 is None else (ee * af) ** 3 * k3[:, r:r + 1].to(dt))
 
     def _texture_term(self, g, r, views):
         """Returns each ray's cubic4 texture term A (Pc,) in float64 for material r. The term is the sum over the
@@ -1057,7 +1129,7 @@ class Hybrid2:
         the smallest and the largest position of each edge and the largest spread of each edge, as float64 tensors
         (n_e,). FitB.window_plan combines the extents of all rays into one window width."""
         with torch.no_grad():
-            e, _, ee, width = self._ray_edges(g, r, eps, sd)
+            e, _, ee, width, _ = self._ray_edges(g, r, eps, sd)
             return self._edge_extent(e, ee, width)
 
     def window_width(self, lo_e, hi_e, wd):
@@ -1082,7 +1154,8 @@ class Hybrid2:
             return None
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
-        e, e_r, ee, width = self._ray_edges(g, r, eps, sd)
+        e, e_r, ee, width, skew = self._ray_edges(g, r, eps, sd)
+        k3 = None if skew is None else skew[:, :, None].to(dt)
         A = self._texture_term(g, r, views)                                               # each ray's texture term
         st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)
         p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8                                         # (n_e, Kf)
@@ -1125,7 +1198,7 @@ class Hybrid2:
             w3 = torch.zeros_like(off[..., :1]) if width is None else width[:, :, None].to(dt)
             return _assemble_kernel(off.is_cuda)(
                 (((1 - t) * h) @ below).to(dt), Bq, q, C1, BqA, Ad, off, w3, float(self.hf), t.to(dt), ee, h.to(dt),
-                valid.to(dt), kp4, idx.reshape(-1), (x * x).to(dt), smooth.to(dt))
+                valid.to(dt), kp4, idx.reshape(-1), (x * x).to(dt), smooth.to(dt), k3)
         out = ((1 - t) * h) @ below                                                      # (Kf,)
         Bq = ((t * h)[:, None] * lam[None, :] * below)                                   # (n_e, Kf)
         q = 1 / ee
@@ -1140,7 +1213,7 @@ class Hybrid2:
         lw = lam[idx]                                                                    # (n_e, wb)
         off = (e[:, None] - lw + 0.5 * self.hf).to(dt)[None] + (e[None, :] * e_r.double()).to(dt)[:, :, None]
         w3 = None if width is None else width[:, :, None].to(dt)
-        step = edge_step(off, self.hf, w3, where=plan is not None)
+        step = edge_step(off, self.hf, w3, where=plan is not None, skew=k3)
         shape0 = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
         shape = shape0
         if A is not None:
@@ -1152,7 +1225,7 @@ class Hybrid2:
         mu = (x * x).to(dt)[None, :] * out + smooth.to(dt)[None, :]
         if with_de:
             return (mu,) + self._strain_slopes(r, eps, e, q, Bq, None if A is None else BqA, A, off, w3, step, shape0,
-                                               None if A is None else fac, lw, h, t, valid, idx, x, plan is not None)
+                                               None if A is None else fac, lw, h, t, valid, idx, x, plan is not None, k3)
         if not with_da:
             return mu
         with torch.no_grad():
@@ -1168,11 +1241,14 @@ class Hybrid2:
                 dBqA = ((td * hd * k4)[:, None] * lam[None, :] * below * dp4)
                 dout = dout + Ad[:, None] * dC1.to(dt)[None, :] + (Ad[:, None] * qa) @ BqA.detach().to(dt) \
                     + (Ad[:, None] * q.detach()) @ dBqA.to(dt)
-            s_off, s_w = edge_step_slopes(off.detach(), self.hf, None if w3 is None else w3.detach(), where=plan is not None)
+            s_off, s_w, *s_k = edge_step_slopes(off.detach(), self.hf, None if w3 is None else w3.detach(),
+                                                where=plan is not None, skew=None if k3 is None else k3.detach())
             ad = a.to(dt)
             dstep = s_off * (ee.detach() / ad)[:, :, None]                                   # the edge moves by edge / a
             if w3 is not None:
                 dstep = dstep + s_w * (w3.detach() / ad)                                     # and its spread with it
+            if k3 is not None:
+                dstep = dstep + s_k[0] * (3 * k3.detach() / ad)                              # and its third cumulant
             dshape = td.to(dt)[None, :, None] * lw.to(dt)[None] * qa[:, :, None]             # t lambda d(1 / edge) / da
             dwin = dstep * shape0.detach() + step.detach() * dshape
             if A is not None:
@@ -1211,23 +1287,28 @@ class Hybrid2:
         smooth = c[0] * nbs + c[1] * x + self.B.double() @ s_
         return self._ray_spectrum(g, r, eps, views, sd, x, smooth, plan=None if plan is None else plan[r], with_de=True)
 
-    def _strain_slopes(self, r, eps, e, q, Bq, BqA, A, off, w3, step, shape0, fac, lw, h, t, valid, idx, x, where):
+    def _strain_slopes(self, r, eps, e, q, Bq, BqA, A, off, w3, step, shape0, fac, lw, h, t, valid, idx, x, where,
+                       k3=None):
         """Returns the derivatives (Pc, Kf) of material r's windowed spectrum (_ray_spectrum) with respect to each ray's
         strain along the beam and with respect to its mean trace. The second derivative is None unless eps carries the
         traces in columns R..2R. Each edge's lattice strain is alpha eps + beta tau (Hybrid2.set_dec), and without
         set_dec it is eps. A unit of lattice strain moves the edge by e, its unstrained position. That changes 1 / edge
         below the window. Within the window it moves the edge step, the step's spread and the slope term. The texture
         factor does not depend on the strain. The other arguments are _ray_spectrum's parts, with the names used there.
-        where has the same meaning as in edge_step."""
+        where has the same meaning as in edge_step. k3 is the third cumulant of each edge's position (Pc, n_e, 1), or
+        None. It scales with the edge's position cubed."""
         m = self.mats[r]; dt = self.dt
         with torch.no_grad():
             ed = e.detach().to(dt)
             qd = q.detach()
             dq = -ed[None, :] * qd * qd                                                  # d(1 / edge) per unit strain
-            s_off, s_w = edge_step_slopes(off.detach(), self.hf, None if w3 is None else w3.detach(), where=where)
+            s_off, s_w, *s_k = edge_step_slopes(off.detach(), self.hf, None if w3 is None else w3.detach(), where=where,
+                                                skew=None if k3 is None else k3.detach())
             dstep = s_off * ed[None, :, None]                                            # the edge moves by e
             if w3 is not None:
                 dstep = dstep + s_w * (w3.detach() * (ed[None, :] * qd)[:, :, None])     # and its spread with it
+            if k3 is not None:
+                dstep = dstep + s_k[0] * (3 * k3.detach() * (ed[None, :] * qd)[:, :, None])  # and its third cumulant
             dshape = t.detach().to(dt)[None, :, None] * lw.to(dt)[None] * dq[:, :, None]  # t lambda d(1 / edge)
             dwin = dstep * shape0.detach() + step.detach() * dshape
             if fac is not None:
@@ -1262,7 +1343,9 @@ class Hybrid2:
             x = (self.lamf / self.lam_ref).to(dt)
             e_r, af = self._lattice_strain(r, eps)
             off, ee = self._edge_offsets(2.0 * a / torch.sqrt(m["ns"]), e_r)
-            step = edge_step(off, self.hf, None if sd is None else (ee * af * sd[:, r:r + 1].to(dt))[:, :, None])
+            width, skew = self._edge_spread(r, ee, af, sd)
+            step = edge_step(off, self.hf, None if width is None else width[:, :, None],
+                             skew=None if skew is None else skew[:, :, None])
             shape = 1 - t[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
             return x * x * step * shape
 
@@ -1473,6 +1556,9 @@ class FitB:
         self.open_beam_obs = None        # the open beam's counts over the sample's at T = 1 (None: an exact open beam)
         self.shared_open_beam = None     # set_shared_open_beam: one measured open beam shared by every view
         self.eps_sd = None               # (rays, R) each ray's spread of strain along the beam (TomoFit.refresh_spread)
+        # eps_k3 (rays, R) is each ray's third central moment of the strain along the beam, or None. TomoFit sets it with
+        # edge_skew. The edges then carry edge_step's skew term.
+        self.eps_k3 = None
         self.tex_Q = None                # texture field: per material, the rays' basis weights (rays, nb) (TomoFit.sync)
         self.chunk = chunk
         self.ridge = (1e-3 * all_sum_float(self.P, self.device) * float(model.d.mean())) if ridge is None else ridge
@@ -1742,7 +1828,11 @@ class FitB:
 
     def _sd(self, sl):
         """The strain spread of the rays sl (Pc, R), or None."""
-        return None if self.eps_sd is None else self.eps_sd[sl]
+        # With eps_k3, the value is the pair (spread, third cumulant), and the edges carry edge_step's skew term.
+        if self.eps_sd is None:
+            return None
+        k3 = getattr(self, "eps_k3", None)
+        return self.eps_sd[sl] if k3 is None else (self.eps_sd[sl], k3[sl])
 
     def chunks(self):
         P = self.P
@@ -1971,7 +2061,8 @@ class FitB:
     def _kept_items(self, g):
         """Returns the tensors that the model parts n and beta depend on at g, besides the model's own settings."""
         tex = list(self.tex_Q) if self.tex_Q is not None else [None]
-        return [g, self.W, self.eps, self.eps_sd, self.ray_view] + tex + self._model_parts(self.M)
+        return [g, self.W, self.eps, self.eps_sd, getattr(self, "eps_k3", None), self.ray_view] + tex \
+            + self._model_parts(self.M)
 
     def drop_kept(self):
         """Frees the model parts that lean_passes kept."""
