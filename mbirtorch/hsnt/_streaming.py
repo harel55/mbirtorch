@@ -42,27 +42,52 @@ _W_REL_TOL, _W_MAX_STEPS, _LS_TRIALS = 1e-8, 300, 4
 _START_MAX_STEPS, _START_REL_TOL = 300, 1e-6
 
 
-def _subset_fit(chunks, num_materials, warmup_pixels, device, compile_mode, sizes=None, weights=None):
+def _subset_fit(chunks, num_materials, warmup_pixels, device, compile_mode, sizes=None, weights=None,
+                ray_index=None):
     """This function fits W and H by a joint Newton solve on a random subset of the pixels.  The
     subset holds ``warmup_pixels`` pixels, drawn from all chunks with seed 0.  The streamed solve
     starts from the H of this fit when it is given no starting spectra.  The function returns
-    (T_sub, W_sub, H): the subset's transmission and maps on the device, and the spectra."""
+    (T_sub, W_sub, H): the subset's transmission and maps on the device, and the spectra.
+
+    With the pixels split over processes (torch.distributed), ``ray_index`` holds the global index
+    of each of this process's pixels, in the order of the chunks.  The subset is then drawn from
+    the global indices and gathered on every process, so it is the same for any split."""
     sizes = np.array(sizes if sizes is not None else [c.shape[0] for c in chunks])
     offsets = np.concatenate([[0], np.cumsum(sizes)])
-    picks = np.sort(np.random.default_rng(0).choice(offsets[-1], min(warmup_pixels, offsets[-1]), replace=False))
-    parts = []
+    split = ray_index is not None
+    if split:
+        from .strain._dist import all_sum_float, broadcast_objects, gather_rows
+        total = int(all_sum_float(float(offsets[-1]), "cpu"))
+    else:
+        total = int(offsets[-1])
+    picks = np.sort(np.random.default_rng(0).choice(total, min(warmup_pixels, total), replace=False))
+    parts, ids = [], []
     for i, c in enumerate(chunks):
-        local = picks[(picks >= offsets[i]) & (picks < offsets[i + 1])] - offsets[i]
+        if split:
+            mine = np.asarray(ray_index[offsets[i]:offsets[i + 1]], dtype=np.int64)
+            hit = np.isin(mine, picks)
+            local, ids_i = np.nonzero(hit)[0], mine[hit]
+        else:
+            local = picks[(picks >= offsets[i]) & (picks < offsets[i + 1])] - offsets[i]
+            ids_i = local
         if local.size:
             parts.append(c[torch.from_numpy(local).to(c.device)])
-    T_sub = torch.cat(parts, 0).to(device)
+            ids.append(ids_i)
+    if split:
+        mine_T = torch.cat(parts, 0) if parts else chunks[0][:0]
+        T_sub = gather_rows(np.concatenate(ids) if ids else np.empty(0, np.int64), mine_T)[0].to(device)
+    else:
+        T_sub = torch.cat(parts, 0).to(device)
     W_sub, H, _ = _nnal_factorization(T_sub, num_materials, max_steps=_START_MAX_STEPS, rel_tol=_START_REL_TOL,
                                       compile_mode=compile_mode, weights=weights)
+    if split:                       # The first process's spectra start every process, so all hold the same H.
+        H = broadcast_objects([H.cpu()])[0].to(device)
     return T_sub, W_sub, H
 
 
 def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, warmup_pixels=16384, device=None,
-                          compile_mode='off', verbose=0, stats=None, chunk_sizes=None, H_init=None, weights=None):
+                          compile_mode='off', verbose=0, stats=None, chunk_sizes=None, H_init=None, weights=None,
+                          ray_index=None):
     """This function factorizes a dataset that is too large for device memory.
 
     The function processes the data one chunk of pixels at a time.  It first fits H by a joint
@@ -98,6 +123,12 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
         weights (torch.Tensor, optional): One weight per bin, as a (1, bins) tensor on the
             device.  Each entry's loss is multiplied by the weight of its bin (see
             ``_nnal_prep``).  Defaults to None, which gives every entry the weight 1.
+        ray_index (numpy.ndarray, optional): The global index of each of this process's pixels,
+            in the order of the chunks, when the pixels are split over processes
+            (torch.distributed).  Each process then solves W for its own pixels, and the sums for
+            the steps on H are taken over all processes, so every process holds the same H.  The
+            result equals the unsplit fit's up to rounding and the W solves' tolerance.  Defaults
+            to None, which means that the pixels are not split.
 
     Returns:
         (W_chunks, H, passes): W_chunks is a list of CPU tensors, one for each chunk.  H is the
@@ -114,9 +145,14 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
     if H_init is not None:
         H = H_init.to(device)
     else:
-        H = _subset_fit(chunks, R, warmup_pixels, device, compile_mode, sizes=sizes, weights=weights)[2]
+        H = _subset_fit(chunks, R, warmup_pixels, device, compile_mode, sizes=sizes, weights=weights,
+                        ray_index=ray_index)[2]
     rows, cols = torch.triu_indices(R, R, device=H.device)
     pin = torch.device(device).type == 'cuda'
+    if ray_index is not None:       # With the pixels split over processes, these complete the sums over pixels.
+        from .strain._dist import all_max, all_sum
+    else:
+        all_max = all_sum = (lambda t: t)
 
     def to_device(c):
         if c.device.type == 'cpu' and pin:
@@ -159,6 +195,9 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
                 scale += (W.T @ Tc).to(torch.float64)
                 w_peak = torch.maximum(w_peak, W.amax(0))
                 del Tc, W
+            for t_ in (grad, flat, base, scale):
+                all_sum(t_)
+            all_max(w_peak)
             loss = base.sum(dtype=torch.float64)
             finite = all(bool(torch.isfinite(x).all()) for x in (loss, grad, flat))
             if not finite:
@@ -223,6 +262,9 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
                     if with_snap:
                         trial_snap[t] += rowwise(Xt - Bs, Tc, prep, 0, dtype=torch.float64)
                 del Tc, W, X, B, Bs
+            all_sum(trial)
+            if with_snap:
+                all_sum(trial_snap)
             # The Armijo test uses the same rounding tolerance as block_newton_step (see
             # _ARMIJO_FLOOR).  The test is applied to each bin and each trial step.
             noise = _newton._ARMIJO_FLOOR * torch.finfo(H.dtype).eps * base.abs()
