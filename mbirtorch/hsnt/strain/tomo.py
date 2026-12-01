@@ -1636,21 +1636,26 @@ class TomoFit:
         the rows whose stencil lies inside the material (material_voxels), and 0 elsewhere.  It is kept until the
         material mask changes."""
         inside = self.material_voxels()
-        if self._inc_cache is None or self._inc_cache[0] is not inside:
+        if getattr(self, '_inc_cache', None) is None or self._inc_cache[0] is not inside:
             w = torch.tensor(INC_NORM_WEIGHTS, device=inside.device, dtype=self.E.dtype)
             self._inc_cache = (inside, incompatibility_rows(inside).to(self.E.dtype) * w)
         return self._inc_cache[1]
 
-    def _inc_apply(self, x, rows=None):
+    def _inc_apply(self, x, rows=None, weight=None):
         """The incompatibility prior's curvature (or, at x = E, its gradient) applied to x, before the prior scaling.
-        It is inc_w inc^T (W inc x), with W the row weights (_inc_rows, or rows when given)."""
+        It is w inc^T (W inc x), with W the row weights (_inc_rows, or rows when given) and w the weight (inc_w, or
+        weight when given)."""
         W = self._inc_rows() if rows is None else rows
+        w = self.inc_w if weight is None else weight
         with torch.enable_grad():
-            return self.inc_w * torch.func.vjp(incompatibility, x)[1](W * incompatibility(x))[0]
+            return w * torch.func.vjp(incompatibility, x)[1](W * incompatibility(x))[0]
 
-    def _inc_value(self, E):
-        """The incompatibility prior's value at E, with the prior scaling."""
+    def _inc_value(self, E, weight=None):
+        """The incompatibility prior's value at E.  With weight given, it uses that weight in place of inc_w and no
+        prior scaling."""
         z = (self._inc_rows() * incompatibility(E).pow(2)).double()
+        if weight is not None:
+            return 0.5 * weight * float(z.sum())
         s = getattr(self, 'prior_scale', None)
         tot = (z.sum((0, 1, 2, 4)) * s.double()).sum() if s is not None else z.sum()
         return 0.5 * self.inc_w * float(tot)
@@ -3142,7 +3147,7 @@ class TomoFit:
 
     @torch.no_grad()
     def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None,
-                          Q=None, Qt=None, rho_q=0.0, make_precond=None):
+                          Q=None, Qt=None, rho_q=0.0, make_precond=None, strain_penalty=None):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
         (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
         is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
@@ -3151,7 +3156,9 @@ class TomoFit:
         curvature product. With Q (a linear map on the coefficients, Qt its transpose), the penalty rho_q |Q c|^2 is added
         as well (a smoothness prior; its curvature is left out of the preconditioner). With make_precond (and col_J), the
         preconditioner is make_precond(factor, diagonal) in place of the diagonal: a function from a residual to its
-        preconditioned residual. With the attribute coef_cg_trace True, last_eigen also holds each iteration's relative residual and the
+        preconditioned residual. With strain_penalty, a pair (apply, value) of a quadratic penalty on the strain J c
+        (apply: its gradient at a strain, which is its curvature times the strain; value: its value), the penalty is
+        added through J (its curvature is counted with the data's in the preconditioner's factor). With the attribute coef_cg_trace True, last_eigen also holds each iteration's relative residual and the
         quadratic model's decrease, the step length and the update's factor (cg_trace). Sets self.E and self.last_eigen. Returns the Newton decrement per
         coefficient and the objective's decrease."""
         fit, R = self.fit, self.R
@@ -3176,7 +3183,8 @@ class TomoFit:
             F, bU = self._data_system()
             gE = V[..., None] * bU
         c = state['c']
-        g_c = Jt(gE) + 2 * ridge * c
+        sp_add = (lambda a, X: a) if strain_penalty is None else (lambda a, X: a + strain_penalty[0](X))   # a + gradient at X
+        g_c = Jt(sp_add(gE, Ec)) + 2 * ridge * c
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
         Qc = Q(c) if Q is not None else None
@@ -3187,12 +3195,12 @@ class TomoFit:
             Jd = J(d)
             if levels:
                 y = torch.einsum('pab,pb->pa', F, self._level_jvp(Jd, V, Ec).float())
-                Hd = Jt(self._level_back(y, V, Ec)) + 2 * ridge * d
+                Hd = Jt(sp_add(self._level_back(y, V, Ec), Jd)) + 2 * ridge * d
             else:
                 z = self._fwd(torch.zeros_like(V), V[..., None] * Jd, trace=self.anisotropic)
                 y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).float())
                 hU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)[1]
-                Hd = Jt(V[..., None] * hU) + 2 * ridge * d
+                Hd = Jt(sp_add(V[..., None] * hU, Jd)) + 2 * ridge * d
             Pd = None
             if P is not None:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
@@ -3232,7 +3240,8 @@ class TomoFit:
         Qx = Q(x) if Q is not None else None
         pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         data = (lambda E_: self._level_pass(V, E_)[0]) if levels else (lambda E_: float(self.data_loss(V, E_)))
-        obj = lambda al: data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        sp_value = (lambda E_: 0.0) if strain_penalty is None else strain_penalty[1]
+        obj = lambda al: data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al) + sp_value(Jc + al * Jx)
         if levels:
             # The line search's strains run from Jc to Jc + EIGEN_LINE_MAX Jx. The levels are set again to span them, so
             # that no trial strain leaves the grid, and every value of the search, l0 included, is on that one grid.
@@ -3755,7 +3764,10 @@ class TomoFit:
         are not used. The first step starts from the
         least-squares fit of the current strain. With the attribute eigen_smooth_sd set, a smoothness prior on the
         coefficients is added: the sum of squared differences of neighbouring grid coefficients over 2 eigen_smooth_sd^2
-        (fixed strength, so the data outweigh it as the counts grow). The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
+        (fixed strength, so the data outweigh it as the counts grow). With the attribute eigen_inc_sd set, the
+        incompatibility prior (TomoFit inc_sd) at that standard deviation acts on the elastic strain, with no prior
+        scaling. Inside the body the elastic strain's incompatibility is minus the eigenstrain's, so it is a prior on the
+        eigenstrain's dislocation density, and eigenstrains that cause no stress are not penalized. The start uses (eigen_init_cg_iters conjugate-gradient iterations, EIGEN_INIT_CG_ITERS by
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
         unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. The attribute
@@ -3799,7 +3811,12 @@ class TomoFit:
         if sd:                                                    # a fixed smoothness prior on each material's coefficients
             P, Pt = self._block_differences(tuple(state['c'].shape))
             rho = float(self.voxel_scale ** 3 * 0.5 / sd ** 2) if hasattr(self, 'voxel_scale') else 0.5 / sd ** 2
-        out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J)
+        isd = getattr(self, 'eigen_inc_sd', None)
+        pen = None
+        if isd:                                                   # the incompatibility prior on the elastic strain
+            w = getattr(self, 'voxel_scale', 1.0) ** -1 / float(isd) ** 2
+            pen = (lambda X: self._inc_apply(X, weight=w), lambda X: self._inc_value(X, weight=w))
+        out = self._coefficient_step(state, J, Jt, cg_iters, P, Pt, rho, col_J=col_J, strain_penalty=pen)
         iters = [None if emap is None else dict(emap.last_iters) for emap in maps]
         self.last_eigen['elastic_iters'] = iters[0] if self.R == 1 else iters
         self.last_eigen.update(_elastic_profile(maps, before, t0))
