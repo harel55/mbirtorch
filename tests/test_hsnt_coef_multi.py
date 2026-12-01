@@ -198,3 +198,35 @@ def test_touching_materials_warn_once(capsys):
     b[5] = True
     tf._warn_touching([a, b]); tf._warn_touching([a, b])
     assert capsys.readouterr().out.count('WARNING') == 1
+
+
+INC_SD = 1e-3                                        # the incompatibility prior on the elastic strain, when a test turns it on
+
+
+def test_eigenstrain_step_with_inc_prior_descends_and_gradient():
+    """An eigenstrain step with the incompatibility prior on the elastic strain (eigen_inc_sd) and no coefficient
+    smoothness lowers the objective, and its predicted first-order change matches a finite difference along the step."""
+    from mbirtorch.hsnt.strain.tomo import EIGEN_SOLVE_TOL, EIGEN_RIDGE_SD
+    tf = _fit([0, 1])
+    tf.eigen_inc_sd = INC_SD
+    st = tf._eigen_state(SPACING_EIGEN)
+    with torch.no_grad():
+        tf.E = st['A'](st['c']).to(tf.E.dtype).contiguous()
+        st['Jc'] = None; st['Pc'] = None
+        tf.sync()
+    c0 = st['c'].clone()
+    _, decrease = tf.eigenstrain_step(SPACING_EIGEN, cg_iters=CG_ITERS)
+    alpha, dec = tf.last_eigen['alpha'], tf.last_eigen['decrement']
+    c1 = st['c']
+    ridge = tf.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2
+    w = tf.voxel_scale ** -1 / INC_SD ** 2
+
+    def obj(c):
+        E = st['A'](c).to(tf.E.dtype)
+        return float(tf.data_loss(tf.V, E)) + ridge * float((c ** 2).sum()) + tf._inc_value(E, weight=w)
+    l0 = obj(c0)
+    assert decrease > 0 and alpha > 0 and obj(c1) < l0
+    assert abs((l0 - obj(c1)) - decrease) < SOLVE_REL * EIGEN_SOLVE_TOL * decrease
+    x = (c1 - c0) / alpha
+    fd = (obj(c0 + FD_STEP * x) - obj(c0 - FD_STEP * x)) / (2 * FD_STEP)
+    assert abs(fd - (-dec)) < FD_TOL * abs(dec), (fd, -dec)
