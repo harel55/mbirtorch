@@ -1900,7 +1900,8 @@ class FitB:
         """T_chunk returns the transmission of the rays sl on the device where the fit computes."""
         if self._t_default:
             return self._T[sl]
-        x = self._fetch(sl) if self.t_prefetch else self._T[sl].to(self._device, non_blocking=True)
+        ts = sl if isinstance(sl, slice) else sl.to(self._T.device)      # ray indices on T's own device
+        x = self._fetch(sl) if self.t_prefetch else self._T[ts].to(self._device, non_blocking=True)
         if x.dtype != self._t_cdt:           # With float16 storage, the device converts the chunk after the copy.
             x = x.to(self._t_cdt)
         if self._T_ratio is not None:        # With a shared open beam, this repeats refresh_open_beam's expression.
@@ -1913,8 +1914,8 @@ class FitB:
         it returns, it starts to copy the next rows on a side stream. The next rows are as many rows as sl holds, and
         they follow sl. At the end of T, the next rows are the first chunk of the next pass. A tensor of ray indices is
         copied at once, with no prefetch."""
-        if not isinstance(sl, slice):
-            return self._T[sl].to(self._device, non_blocking=True)
+        if not isinstance(sl, slice):                      # The indices go to T's own device first.
+            return self._T[sl.to(self._T.device)].to(self._device, non_blocking=True)
         main = torch.cuda.current_stream(self._device)
         start, stop, step = sl.indices(self.P)
         pending, self._pending = self._pending, None
