@@ -1496,6 +1496,8 @@ class Hybrid2:
                      idx=idx, valid=valid, below=below, lw=lw, h=h, t=t, start=k0,  # start: held, so that its id stays unique
                      off0=(e[:, None] - lw + 0.5 * self.hf).to(dt)[None], e=e)
         parts["Bqd"] = parts["Bq"].to(dt)
+        parts.update(tdt=t.to(dt), hdt=h.to(dt), vdt=valid.to(dt), idx_flat=idx.reshape(-1),
+                     xx=((self.lamf / self.lam_ref) * (self.lamf / self.lam_ref)).to(dt))   # x x, x as in spectra
         if A is not None:
             k4 = m["k4"]
             parts["C1"] = (((1 - t) * h * k4) @ (below * p4)).to(dt)
@@ -1523,10 +1525,13 @@ class Hybrid2:
             Ad = None if A is None else A.to(dt)
             extra = () if A6 is None else (S["C6"], S["BqA6"].to(dt), A6.to(dt), S["kp6"])
             w3 = torch.zeros_like(off[..., :1]) if width is None else width[:, :, None].to(dt)
+            sm = S.get("smooth")
+            if sm is None:                                         # smooth depends on g alone (spectra)
+                sm = S["smooth"] = smooth.to(dt)
             return _assemble_kernel(off.is_cuda)(
                 S["base"], S["Bqd"], q, None if A is None else S["C1"], None if A is None else S["BqA"].to(dt), Ad, off,
-                w3, float(self.hf), t.to(dt), ee, h.to(dt), valid.to(dt), None if A is None else S["kp4"],
-                idx.reshape(-1), (x * x).to(dt), smooth.to(dt), k3, *extra)
+                w3, float(self.hf), S["tdt"], ee, S["hdt"], S["vdt"], None if A is None else S["kp4"],
+                S["idx_flat"], S["xx"], sm, k3, *extra)
         out = S["base"][None, :] + q @ S["Bqd"]
         if A is not None:
             Ad = A.to(dt)
