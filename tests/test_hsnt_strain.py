@@ -1438,8 +1438,25 @@ def _fisher_distance(a, b):
 
 @pytest.fixture(scope='module')
 def option_default():
-    """The default run of _option_run."""
-    return _option_run()
+    """The default run of _option_run, with the hard tau floor (see _option_tests_hard_tau_floor)."""
+    from mbirtorch.hsnt.strain import model
+    soft = model.IC_TAU_SOFT_FLOOR
+    model.IC_TAU_SOFT_FLOOR = False
+    try:
+        return _option_run()
+    finally:
+        model.IC_TAU_SOFT_FLOOR = soft
+
+
+@pytest.fixture(autouse=True)
+def _option_tests_hard_tau_floor(request, monkeypatch):
+    """The global step option tests (those that use option_default) run with the hard tau floor. Their small fit
+    barely determines the resolution kernel: with the smooth floor its slowing-down times wander for many steps, so
+    OPTION_TEST_STEPS steps of two options do not reach the same point, while with the hard floor they fall to 0 and
+    stay there. The tests check the options' steps, not the kernel."""
+    if 'option_default' in request.fixturenames:
+        from mbirtorch.hsnt.strain import model
+        monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', False)
 
 
 def _decreasing(losses):
