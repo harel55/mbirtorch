@@ -3123,14 +3123,15 @@ class TomoFit:
         The q-GGMRF smoothness prior is not Gaussian, so this is an approximation beyond Laplace's: the posterior's
         curvature uses the prior's own second derivative at the current strain, and the prior's normalizing constant is
         that of a Gaussian with the prior's curvature at the current strain (normalizer='local') or at zero strain
-        (normalizer='mode', the quadratic limit of the q-GGMRF; for the quadratic prior the two agree).  The prior's
+        (normalizer='mode', the quadratic limit of the q-GGMRF; for the quadratic prior the two agree).  normalizer='both'
+        gives both, the second as 'log_evidence_mode', from the same posterior log-determinant.  The prior's
         value is its true value.  Both log-determinants are estimated by stochastic Lanczos quadrature with the same
         probes at every setting, on the operators scaled by their diagonals.  None for probes, steps and seed takes
         evidence's defaults.  Returns one dict per setting: the setting, 'log_evidence' and its parts ('nll', 'prior',
         'newton_gain', 'logdet_prior', 'logdet_posterior' and their standard errors), the predicted strain change
         'step_rms' (strain units) and the solve's residual."""
         from . import evidence as ev
-        assert normalizer in ('local', 'mode'), normalizer
+        assert normalizer in ('local', 'mode', 'both'), normalizer
         probes = ev.SLQ_PROBES if probes is None else probes
         steps = ev.SLQ_STEPS if steps is None else steps
         seed = ev.SLQ_SEED if seed is None else seed
@@ -3203,19 +3204,23 @@ class TomoFit:
                 gain, x, res = ev.newton_gain(A, g, precond=lambda r: r / (d_P + d_data), project=proj_E,
                                               what='strain_evidence')
                 post = ev.slq_logdet(A, draw, probes, steps, seed, device=E.device, diag=d_P + d_data)
-                if normalizer == 'mode' and cwts is not None:     # the q-GGMRF's quadratic limit at zero strain
-                    P0 = lambda x: ridge * x + self.smooth_E * self._smooth_apply(x) * s + eq(x)
-                    d0 = (ridge + self.strain_diag(None) + d_eq)
-                    d0 = torch.as_tensor(d0, device=E.device, dtype=torch.float64).expand(E.shape).contiguous()
-                    pri = ev.slq_logdet(P0, draw, probes, steps, seed, device=E.device, diag=d0)
-                else:
-                    pri = ev.slq_logdet(P, draw, probes, steps, seed, device=E.device, diag=d_P)
-                out.append(dict(st, log_evidence=ev.laplace_log_evidence(nll, prior, gain, pri['value'], post['value']),
-                                nll=nll, prior=prior, newton_gain=gain, logdet_prior=pri['value'], logdet_prior_se=pri['se'],
-                                logdet_posterior=post['value'], logdet_posterior_se=post['se'],
-                                logdet_difference_se=float(torch.tensor([b - a for a, b in zip(pri['values'], post['values'])]).std()
-                                                           / math.sqrt(probes)) if probes > 1 else math.nan,
-                                step_rms=float(x.pow(2).mean().sqrt()), solve_residual=res, normalizer=normalizer))
+                row = dict(st, nll=nll, prior=prior, newton_gain=gain, logdet_posterior=post['value'],
+                           logdet_posterior_se=post['se'], step_rms=float(x.pow(2).mean().sqrt()), solve_residual=res)
+                for nm in (('local', 'mode') if normalizer == 'both' else (normalizer,)):
+                    if nm == 'mode' and cwts is not None:          # the q-GGMRF's quadratic limit at zero strain
+                        P0 = lambda x: ridge * x + self.smooth_E * self._smooth_apply(x) * s + eq(x)
+                        d0 = (ridge + self.strain_diag(None) + d_eq)
+                        d0 = torch.as_tensor(d0, device=E.device, dtype=torch.float64).expand(E.shape).contiguous()
+                        pri = ev.slq_logdet(P0, draw, probes, steps, seed, device=E.device, diag=d0)
+                    else:
+                        pri = ev.slq_logdet(P, draw, probes, steps, seed, device=E.device, diag=d_P)
+                    sfx = '_mode' if (nm == 'mode' and normalizer == 'both') else ''
+                    row['log_evidence' + sfx] = ev.laplace_log_evidence(nll, prior, gain, pri['value'], post['value'])
+                    row['logdet_prior' + sfx] = pri['value']
+                    row['logdet_difference_se' + sfx] = float(torch.tensor([b - a for a, b in zip(pri['values'], post['values'])]).std()
+                                                              / math.sqrt(probes)) if probes > 1 else math.nan
+                row['normalizer'] = normalizer
+                out.append(row)
         finally:
             for k, v in held.items():
                 setattr(self, k, v)
