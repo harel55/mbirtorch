@@ -2820,7 +2820,7 @@ class TomoFit:
             raise NotImplementedError('edge_levels needs isotropic elastic constants (no Hybrid2.set_dec)')
         if fit.M.tex_nb > 1 or getattr(self, 'Tx', None) is not None:
             raise NotImplementedError('edge_levels needs a texture per view or none (no texture field)')
-        if fit.P != self.proj.V * self._rays_per_view():
+        if fit.P != self.proj.V * self._rays_per_view() or active():     # (a split: each process holds some views)
             raise NotImplementedError('edge_levels needs all rays in one process')
         if self.level_count() < 2:
             raise ValueError('edge_levels needs at least 2 levels')
