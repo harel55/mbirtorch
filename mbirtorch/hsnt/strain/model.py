@@ -1333,8 +1333,10 @@ class Hybrid2:
         e, e_r, ee, width, skew = self._ray_edges(g, r, eps, sd)
         k3 = None if skew is None else skew[:, :, None].to(dt)
         A = self._texture_term(g, r, views)                                               # each ray's texture term
-        st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)
-        p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8                                         # (n_e, Kf)
+        st = p4 = None                                                                     # the texture's parts, with a texture only
+        if A is not None:
+            st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)
+            p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8                                     # (n_e, Kf)
         if A is not None:
             if plan is not None and plan.floor is not None:
                 if plan.floor:
