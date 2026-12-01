@@ -28,7 +28,7 @@ import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
-from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS
+from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
 from .bragg import warm_start, BraggSpectrum
 from ._dist import all_sum, all_sum_float, broadcast_objects, rank
 
@@ -2800,6 +2800,16 @@ class TomoFit:
             return None
         return EDGE_LEVELS if L is True else int(L)
 
+    def _warn_mean_edges(self, what):
+        """Warns once when edge_levels is set and the step or bound named by what uses the mean-strain edge model."""
+        if self.level_count() is None:
+            return
+        _warn_once(self, ('mean_edges', what),
+                   f'edge_levels is set, but {what} uses the mean-strain edge model (each ray\'s edge at its mean '
+                   f'strain). Its results belong to that model, not to the strain-level model that the coefficient '
+                   f'steps fit, and they can differ slightly where the strain varies along the rays. Set edge_levels '
+                   f'to None before this call if the two must match.')
+
     def _level_check(self):
         """Raises an error when the edge_levels model cannot describe this fit."""
         fit = self.fit
@@ -3348,6 +3358,7 @@ class TomoFit:
                                  'bonded, with several materials). The stiffness stays as given, and the fit is otherwise '
                                  'unchanged. Set bonded = True with several materials to fit it.')
             return None
+        self._warn_mean_edges('stiffness_step')
         R = self.R
         state = self._eigen_state(spacing) if kind == 'eigen' else self._stressfn_state(spacing)
         bmap, c, A = state['maps'][0], state['c'], state['A']
@@ -3773,6 +3784,7 @@ class TomoFit:
         """The data's Gauss-Newton curvature in the eigenstrain coefficients at the current state (volume fractions
         held, no ridge), as a function, and the coefficients' shape: (m, m, m, 6) for one material, and
         (R, m, m, m, 6) for several."""
+        self._warn_mean_edges('the curvature of eigen_noise_bound and eigen_spectral_measure')
         state = self._eigen_state(spacing)
         basis, A, At = state['basis'], state['A'], state['At']
         fit, R, V = self.fit, self.R, self.V
