@@ -3579,9 +3579,29 @@ class FitB:
             return False
         return 0.0 <= err2 < GLOBAL_SUBSET_GRAD_TOL ** 2 * step2
 
+    def _subset_noise_se(self, idx, F):
+        """Returns the subset gradient's expected sampling error in the step, in standard errors (root mean square over
+        the live parameters of F), from the covariance that subset_fisher kept, or None without one."""
+        noise = getattr(self, "_subset_noise", None)
+        if noise is None or noise[0] != list(idx):
+            return None
+        d = torch.diagonal(F)
+        live = d > INFO_FLOOR * d.max()
+        if not bool(live.any()):
+            return None
+        try:
+            err2 = float(torch.trace(torch.linalg.solve(F[live][:, live], noise[1][live][:, live])))
+        except RuntimeError:
+            return None
+        return math.sqrt(max(err2, 0.0) / int(live.sum()))
+
     def _subset_grad(self, idx, F):
         """Returns the gradient for the global parameters idx from the fisher_rays subset by automatic differentiation
-        (global_grad on the subset), when _subset_grad_ok accepts it with the Fisher information F, else None."""
+        (global_grad on the subset), when _subset_grad_ok accepts it with the Fisher information F, else None. It is not
+        computed when the last step was too small for the subset's sampling error (GLOBAL_SUBSET_GRAD_TOL)."""
+        err = self._subset_noise_se(idx, F)
+        if err is None or self.last_step_se * GLOBAL_SUBSET_GRAD_TOL <= err:
+            return None
         grad = self.global_grad(idx, rays=self.fisher_subset(len(idx)))
         return grad if self._subset_grad_ok(idx, grad, F) else None
 
