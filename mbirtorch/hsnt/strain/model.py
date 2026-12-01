@@ -991,8 +991,8 @@ def _projected_newton_rows(V, grad, F, row_loss, cap=None):
 
 # ================================================================================================ stage B
 IC_TAU_FLOOR = 1e-7         # the Ikeda-Carpenter kernel's smallest slowing-down time a0 + a1 lambda (Angstrom)
-IC_TAU_SOFT_FLOOR = False   # apply IC_TAU_FLOOR as a smooth floor (softplus); the hard floor has no derivative below it,
-                            # so a0 = a1 = 0 is a trap: the global step can never move them up again (2026-12-01)
+IC_TAU_SOFT_FLOOR = True    # apply IC_TAU_FLOOR as a smooth floor (softplus; False: the hard clamp). The hard floor has no
+                            # derivative below it, so a0 = a1 = 0 was a trap that the global step never left (2026-12-01)
 IC_OVERSAMPLE = 4          # the Ikeda-Carpenter kernel's offset grid: this many points per fine wavelength bin
 IC_MARGIN = 20             # fine bins of offset grid beyond the band on each side
 

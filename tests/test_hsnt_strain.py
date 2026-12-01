@@ -78,6 +78,42 @@ def test_ikeda_carpenter_kernel():
         assert abs(lam[np.argmin(np.abs(T - 0.5))] - e) < 2 * (lam[1] - lam[0])
 
 
+IC_FLOOR_TEST_STEPS = 6          # test_ic_soft_floor_releases_tau: global steps of the kernel from a0 = a1 = 0
+
+
+def test_ic_soft_floor_unchanged_above_floor(monkeypatch):
+    """The Ikeda-Carpenter kernel with the smooth floor (IC_TAU_SOFT_FLOOR, the default) equals the hard clamp's when
+    the slowing-down time a0 + a1 lambda is well above the floor."""
+    from mbirtorch.hsnt.strain import model
+    lam = np.linspace(1.9, 4.41, 1400)
+    M = model.Hybrid2(lam, np.ones_like(lam), [('fcc', (3.52 * 0.99, 3.52 * 1.01))], smooth_degree=5, n_contam=1,
+                      device='cpu')
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor([0.0, 0.0012, 0.0004, 0.0006, 0.0, 0.0002], dtype=torch.float64)
+    soft = M.band(g)
+    monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', False)
+    assert torch.equal(soft, M.band(g))
+
+
+def test_ic_soft_floor_releases_tau(monkeypatch):
+    """A kernel fit started at a0 = a1 = 0 (their lower bound), with data made with a0 > 0: with the hard clamp, the
+    global steps can never move a0 or a1 (no derivative at the bound), and with the smooth floor they move up."""
+    from mbirtorch.hsnt.strain import model
+    res = None
+    moved = {}
+    for soft in (False, True):
+        monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', soft)
+        fit = _small_fit()
+        M = fit.M
+        res = list(range(M.res_sl[0], M.res_sl[0] + 6))
+        g = fit.g.clone(); g[M.res_sl[0] + 2] = 0.0; g[M.res_sl[0] + 3] = 0.0; fit.g = g    # a0 = a1 = 0
+        for _ in range(IC_FLOOR_TEST_STEPS):
+            fit.global_step(which=res)
+        moved[soft] = float(fit.g[M.res_sl[0] + 2] + fit.g[M.res_sl[0] + 3])
+    assert moved[False] == 0.0
+    assert moved[True] > 0.0
+
+
 def test_traction_free_faces():
     """A uniform uniaxial strain along x gives traction only on the faces normal to x; zero strain gives none."""
     import torch
