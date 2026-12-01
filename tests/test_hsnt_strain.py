@@ -892,9 +892,10 @@ def test_fft_compact_data_block_projectors(fine):
     assert rel < 1e-5, rel
 
 
-def _volume_step_fit(seed=0, one_model_views=True):
+def _volume_step_fit(seed=0, one_model_views=True, **options):
     """A TomoFit for one volume step on a MultiProjector with mounts: one bcc material in a cube, flat data, random
-    strain tensors, random view weights and the equilibrium prior. one_model_views is passed to the MultiProjector."""
+    strain tensors, random view weights and the equilibrium prior. one_model_views is passed to the MultiProjector, and
+    options to TomoFit."""
     from mbirtorch.hsnt.strain.model import Hybrid2, FitB
     from mbirtorch.hsnt.strain.tomo import TomoFit
     C = 6
@@ -915,7 +916,7 @@ def _volume_step_fit(seed=0, one_model_views=True):
     V = torch.zeros(N, N, N, 1); V[3:9, 3:9, 3:9] = 0.05
     E = 1e-4 * torch.randn(N, N, N, 1, C, generator=gen)
     w = 2 * torch.rand(pr.V, C, generator=gen) - 1
-    return TomoFit(fit, pr, V.to(dev), E.to(dev), weights=w.to(dev), elastic=[(211e9, 0.29)])
+    return TomoFit(fit, pr, V.to(dev), E.to(dev), weights=w.to(dev), elastic=[(211e9, 0.29)], **options)
 
 
 def test_volume_step_fft_compact():
@@ -5330,3 +5331,76 @@ def test_the_pull_map_splits_the_step_by_term():
         assert float(p[k]['E'].norm()) > 0, k
     torch.testing.assert_close(a.E, b.E, atol=STEP_RERUN_ATOL, rtol=0)
     torch.testing.assert_close(a.V, b.V, atol=STEP_RERUN_ATOL, rtol=0)
+
+
+INC_FD_STEP = 1e-9          # the finite-difference step of the incompatibility prior's gradient test (strain units)
+INC_FD_RTOL = 1e-5          # its relative tolerance
+
+
+def test_incompatibility_of_compatible_fields_is_zero():
+    """The incompatibility of the symmetric gradient of a random displacement is zero to rounding, an affine strain has
+    none on the rows inside the volume, and E_xx = y^2 has (inc E)_zz = 2 (unit voxels) and no other row."""
+    from mbirtorch.hsnt.strain.incompat import incompatibility, incompatibility_rows, symmetric_gradient
+    n = 10
+    g = torch.Generator().manual_seed(5)
+    u = torch.randn(n, n, n, 3, generator=g, dtype=torch.float64)
+    E = symmetric_gradient(u)
+    assert float(incompatibility(E).abs().max()) < 1e-12 * float(E.abs().max())
+    rows = incompatibility_rows(torch.ones(n, n, n, 1, dtype=torch.bool))[..., 0, :]
+    y, x, z = torch.meshgrid(*(torch.arange(n, dtype=torch.float64),) * 3, indexing='ij')   # volume axes (y, x, z)
+    A = torch.randn(6, 4, generator=g, dtype=torch.float64)
+    affine = torch.stack([A[k, 0] + A[k, 1] * x + A[k, 2] * y + A[k, 3] * z for k in range(6)], -1)
+    assert float((incompatibility(affine) * rows).abs().max()) < 1e-10
+    E = torch.zeros(n, n, n, 6, dtype=torch.float64); E[..., 0] = y ** 2
+    inc = incompatibility(E) * rows
+    assert torch.allclose(inc[..., 2][rows[..., 2]], torch.full_like(inc[..., 2][rows[..., 2]], 2.0))
+    assert float(inc[..., [0, 1, 3, 4, 5]].abs().max()) == 0.0
+
+
+def test_incompatibility_rows_inside_material():
+    """A row of the incompatibility is kept only when its stencil touches voxels of the material alone."""
+    from mbirtorch.hsnt.strain.incompat import incompatibility, incompatibility_rows
+    n = 12
+    inside = torch.zeros(n, n, n, 1, dtype=torch.bool); inside[2:9, 3:10, 2:8] = True
+    rows = incompatibility_rows(inside)
+    g = torch.Generator().manual_seed(6)
+    E = torch.randn(n, n, n, 1, 6, generator=g, dtype=torch.float64)
+    E2 = E.clone(); E2[~inside[..., 0]] = torch.randn(int((~inside).sum()), 1, 6, generator=g, dtype=torch.float64)
+    assert torch.equal(incompatibility(E)[rows], incompatibility(E2)[rows])     # the kept rows never see outside voxels
+    assert bool(rows.any()) and not bool(rows[~inside].any())
+
+
+def test_inc_strain_prior_gradient_and_options():
+    """The incompatibility prior's gradient (strain_lap at E) matches finite differences of its value, alone
+    (strain_prior='inc') and added to the quadratic smoothness prior (inc_sd); its diagonal matches the curvature's in the
+    interior, and with it off the strain prior is the smoothness prior alone."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit, INC_SD
+    n = 10
+    g = torch.Generator().manual_seed(7)
+    E = 3e-4 * torch.randn(n, n, n, 1, 6, generator=g, dtype=torch.float64)
+    V = torch.zeros(n, n, n, 1, dtype=torch.float64); V[1:9, 2:9, 1:8] = 1.0
+    for prior, smooth_E in (('inc', 0.0), ('quadratic', 1.0 / 8e-4 ** 2)):
+        tf = object.__new__(TomoFit)
+        tf.R, tf.C, tf.voxel_scale, tf.smooth_sd, tf.smooth_order = 1, 6, 1.0, 8e-4, 2
+        tf.smooth_E, tf.strain_prior, tf.E, tf.V = smooth_E, prior, E, V
+        tf.mask_method, tf.mask_freeze, tf._mask, tf._inc_cache = 'max', True, None, None
+        tf.inc_w = 1.0 / INC_SD ** 2
+        grad = tf.strain_lap(E, tf._strain_wts(E))
+        for i in ((4, 4, 4, 0, 0), (2, 3, 2, 0, 3), (7, 7, 6, 0, 5), (0, 0, 0, 0, 1)):
+            Ep, Em = E.clone(), E.clone(); Ep[i] += INC_FD_STEP; Em[i] -= INC_FD_STEP
+            fd = (tf._strain_prior_value(Ep) - tf._strain_prior_value(Em)) / (2 * INC_FD_STEP)
+            assert abs(fd - float(grad[i])) <= INC_FD_RTOL * max(abs(fd), float(grad.abs().max())), (prior, i, fd, float(grad[i]))
+        X = torch.zeros_like(E); X[(4, 4, 4, 0, 3)] = 1.0
+        diag = tf.strain_diag(None)
+        assert abs(float(tf.strain_lap(X, None)[(4, 4, 4, 0, 3)]) - float(diag[..., 3].max())) < 1e-6 * float(diag.max())
+    tf.inc_w = 0.0
+    assert tf._strain_prior_value(E) == tf._smooth_prior_value(E)
+    assert torch.equal(tf.strain_lap(E, None), tf.smooth_E * tf._smooth_apply(E))
+
+
+def test_volume_step_with_inc_prior():
+    """A volume step with the incompatibility prior in place of the smoothness prior lowers the objective."""
+    a = _volume_step_fit(strain_prior='inc')
+    l0 = a.loss()
+    u, d = a.volume_step()
+    assert math.isfinite(u) and d > 0 and a.loss() < l0, (u, d, l0, a.loss())
