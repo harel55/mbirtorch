@@ -127,6 +127,7 @@ BOUND_CG_ITERS = 300            # ... conjugate-gradient iterations of each solv
 BOUND_CG_TOL = 1e-6             # ... the solves stop at this relative residual
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
+EQ_COMPILE = False              # volume_step: compile the equilibrium prior's operator by torch.compile (TomoFit.eq_compile)
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
                                 # of the stress RMS on the material's surface voxels (the plane-fit traction of the weld
                                 # phantom's true strain is 0.065 of it on its flat faces; smooth test fields 0.02-0.05)
@@ -759,6 +760,7 @@ class TomoFit:
     on E (smooth_sd per neighbour difference), optionally on V (density_smooth), and for C = 6 optionally 3D stress
     equilibrium (elastic: (Young's modulus, Poisson ratio) per material) on the voxels whose six neighbours hold the
     material, with standard deviation EQUILIBRIUM_SD of the divergence of stress / Young's modulus per voxel."""
+    _EQ_COMPILED = {}                   # the compiled equilibrium operators (_compiled_eq), one per fit
 
     def __init__(self, fit, proj, V, E, weights=None, smooth_sd=STRAIN_SMOOTH_SD, density_smooth=False, elastic=None,
                  eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, support=False, precond='fft', density_prior='qggmrf',
@@ -1771,9 +1773,10 @@ class TomoFit:
             out.append(torch.stack(faces, -2))
         return torch.stack(out, -3)
 
-    def _eq_residual(self, E, mask):
+    def _eq_residual(self, E, mask, surface=None):
         """The equilibrium prior's residual: div(sigma) / Young's modulus on the interior, and with traction=True the
-        face tractions, flattened per voxel."""
+        face tractions, flattened per voxel. surface is the traction's surface geometry from _surface_parts, or None to
+        compute it here."""
         if getattr(self, 'eq_stencil', 'central') == 'both':
             div = torch.cat([self._divergence(E, mask[0], 'central').reshape(*E.shape[:3], -1),
                              self._divergence(E, mask[1], 'corner').reshape(*E.shape[:3], -1)], -1)
@@ -1782,8 +1785,8 @@ class TomoFit:
         if not self.traction:
             return div
         model = getattr(self, 'traction_model', 'axis')
-        t = self._traction_normal(E) if model in ('normal', 'planefit') else self._traction_cutcell(E) if model == 'cutcell' \
-            else self._traction(E)
+        t = self._traction_normal(E, surface) if model in ('normal', 'planefit') else self._traction_cutcell(E) \
+            if model == 'cutcell' else self._traction(E)
         sc = self._traction_scale()
         if torch.is_tensor(sc):                                                     # per voxel and material
             t = t * sc.reshape(sc.shape + (1,) * (t.dim() - sc.dim())).to(t.dtype)
@@ -1895,16 +1898,29 @@ class TomoFit:
             n = plane_fit_normals(occ.transpose(2, 0, 1)).transpose(1, 2, 0, 3)    # volume axes (y, x, z) <-> (z, y, x)
             self._plane_fit_cache = (key, torch.as_tensor(n, dtype=self.V.dtype, device=occupied.device))
 
-    def _traction_normal(self, E):
+    def _traction_normal(self, E, surface=None):
         """Traction / Young's modulus on the free surface, (n, n, n, R, 3), at the voxels of _traction's faces: the
         outward normal n is minus the gradient of the material's fill fraction (its volume fraction over its median on
         the voxels that hold it, clipped to [0, 1]); the surface lies (fill - 1/2) w voxels from the voxel centre along n (w = |n_x| + |n_y| +
         |n_z|, the voxel's width along n); and the traction there is sigma . n plus that distance times the normal
-        derivative of sigma . n, by differences toward the material's interior."""
+        derivative of sigma . n, by differences toward the material's interior. surface is the geometry from
+        _surface_parts, or None to compute it here."""
+        surface = self._surface_parts() if surface is None else surface
+        out = []
+        for r, (Em, nu) in enumerate(self.elastic):
+            nrm, fill, bnd = surface[r]
+            s = self._stress(E[..., r, :], nu)                                    # xx, yy, zz, xy, yz, xz
+            out.append(self._normal_traction(s, nrm, fill, bnd))
+        return torch.stack(out, -2)
+
+    def _surface_parts(self):
+        """Returns, per material, the surface geometry of _traction_normal: the outward normal (n, n, n, 3), the fill
+        fraction (n, n, n) and the boundary voxels (n, n, n). They depend on the volume fractions and the material
+        masks only, so a caller that applies the equilibrium prior many times at one state computes them once."""
         inside = self._eq_inside
         occupied = inside.any(-1)
         out = []
-        for r, (Em, nu) in enumerate(self.elastic):
+        for r in range(len(self.elastic)):
             ins = inside[..., r]
             bnd = torch.zeros_like(ins)
             for ax in range(3):
@@ -1914,9 +1930,55 @@ class TomoFit:
                 if getattr(self, '_plane_fit_cache', None) is None:
                     self._refresh_plane_fit_normal(occupied)
                 nrm = self._plane_fit_cache[1]
-            s = self._stress(E[..., r, :], nu)                                    # xx, yy, zz, xy, yz, xz
-            out.append(self._normal_traction(s, nrm, fill, bnd))
-        return torch.stack(out, -2)
+            out.append((nrm, fill, bnd))
+        return out
+
+    def _eq_operator(self, mask):
+        """Returns the equilibrium prior's gradient as a function of the strain X, eq_w L^T L X, with L the equilibrium
+        residual (_eq_residual) on mask. Use it to apply the prior many times at one state of the volume fractions, as
+        the conjugate gradients of a volume step do. The traction's surface geometry is computed once, here, and the
+        results are the same as computing it at each call. With eq_compile True (EQ_COMPILE), the function is
+        compiled by torch.compile, which fuses its many small operations into a few kernels; its results then differ
+        from the uncompiled ones at the level of rounding."""
+        surface = self._surface_parts() if self.traction and getattr(self, 'traction_model', 'axis') in ('normal', 'planefit') \
+            else None
+        w = self.eq_w
+
+        def apply(X):
+            r, back = torch.func.vjp(lambda Y: self._eq_residual(Y, mask, surface), X)
+            return w * back(r)[0]
+        if not getattr(self, 'eq_compile', EQ_COMPILE):
+            return apply
+        key = (self._eq_compile_key(mask, surface), w)
+        kept = getattr(self, '_eq_compiled', None)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        fn = self._compiled_eq(mask, surface, w)
+        self._eq_compiled = (key, fn)
+        return fn
+
+    @staticmethod
+    def _eq_compile_key(mask, surface):
+        """Returns the identities and versions of the tensors that the compiled equilibrium operator holds."""
+        ts = [mask] + ([t for part in surface for t in part] if surface is not None else [])
+        return tuple((id(t), t._version) for t in ts)
+
+    def _compiled_eq(self, mask, surface, w):
+        """Returns eq_w L^T L X (as _eq_operator) as a function compiled by torch.compile, with mask, the surface
+        geometry and the weight w bound as inputs, so that the compiled code is reused while their shapes stay the
+        same."""
+        flat = [t for part in surface for t in part] if surface is not None else []
+        n_mat = len(surface) if surface is not None else 0
+        compiled = TomoFit._EQ_COMPILED.get(id(self))
+        if compiled is None:
+            def op(X, mask_, w_, *flat_):
+                surf = [tuple(flat_[3 * i:3 * i + 3]) for i in range(n_mat)] if n_mat else None
+                r, back = torch.func.vjp(lambda Y: self._eq_residual(Y, mask_, surf), X)
+                return w_ * back(r)[0]
+            compiled = torch.compile(op, dynamic=False)
+            TomoFit._EQ_COMPILED[id(self)] = compiled
+        wt = torch.tensor(float(w), device=mask.device, dtype=self.E.dtype)
+        return lambda X: compiled(X, mask, wt, *flat)
 
     @staticmethod
     def _normal_traction(s, nrm, fill, bnd):
@@ -2090,8 +2152,7 @@ class TomoFit:
         gT = G[:, 2 * R:] if self.anisotropic else None
         V, E = self.V, self.E
         mask = self._eq_mask() if self.elastic is not None else None
-        eq = (lambda X: self.eq_w * torch.func.vjp(lambda Y: self._eq_residual(Y, mask), X)[1](self._eq_residual(X, mask))[0]) \
-            if self.elastic is not None else (lambda X: torch.zeros_like(X))
+        eq = self._eq_operator(mask) if self.elastic is not None else (lambda X: torch.zeros_like(X))
         bGW, bGU = self._back(G[:, :R], G[:, R:2 * R], gT)
         self._wts = wts = self._dens_wts(V)
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
@@ -2122,6 +2183,8 @@ class TomoFit:
 
         def H_full(xV, xE):
             hV, hE = H_data(xV, xE)
+            if self.hold_strain:                       # the strain's rows are held, so their priors' products are left out
+                return (hV + self.dens_lap(xV, wts)) * free, torch.zeros_like(hE)
             return ((hV + self.dens_lap(xV, wts)) * free,
                     (hE + 2 * self.lam_E * xE * self._scale_E() + self.strain_lap(xE, cwts) + eq(xE)) * fE)
 

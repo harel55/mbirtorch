@@ -261,6 +261,9 @@ CUBIC6_BOUND = 1.0               # cubic46: the bound on each degree-6 texture c
 TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COEFFS}
 EDGE_SPREAD_MIN = 1e-3           # edge_step: an edge spread below this share of a fine bin is a sharp step
 WINDOW_COMPILE = True             # compile the windowed spectrum's assembly on a GPU (fused passes; no-gradient evaluations)
+SHARED_WINDOW = False             # FitB.shared_window: one spectral window per material for all chunks of a pass, its fixed parts
+                                  # computed once per state (rounding-level changes; needs lean_syncs)
+DEVIANCE_COMPILE = False          # FitB.deviance_compile: compile each chunk's deviance and its sum on a GPU (rounding-level changes)
 EDGE_SPREAD_REACH = 8.0          # edge spread: bins farther than this many widths from an edge take the sharp step's share
 SHAPE_MODELS = (None, "extinction", "texture", "cubic4", "cubic46")   # the shape models Hybrid2 accepts
 CONTAM_INNER_ITERS = 300     # inner accelerated proximal-gradient iterations of the contamination Newton step
@@ -799,6 +802,24 @@ def _assemble_kernel(on_cuda):
     return _assemble_compiled
 
 
+_deviance_compiled = {}
+
+
+def _deviance_kernel(dim):
+    """The deviance terms (deviance_terms) summed in float64, over everything (dim None) or over dim, compiled by
+    torch.compile once per dim, for any size."""
+    fn = _deviance_compiled.get(dim)
+    if fn is None:
+        if dim is None:
+            def total(m, T, d, n):
+                return deviance_terms(m, T, d, n).sum(dtype=torch.float64)
+        else:
+            def total(m, T, d, n):
+                return deviance_terms(m, T, d, n).sum(dim, dtype=torch.float64)
+        fn = _deviance_compiled[dim] = torch.compile(total, dynamic=True)
+    return fn
+
+
 def _float64(x):
     """Returns the tensor x in float64. A value that is not a tensor, such as a Python float or None, is returned as it
     is."""
@@ -985,11 +1006,12 @@ class WindowPlan:
     (FitB.lean_syncs). With it, Hybrid2._ray_spectrum need not wait for the GPU. width is the window width in fine bins,
     and it is at least the chunk's own width. With width None, the chunk's own width is read from the GPU. floor is True
     when a ray of the chunk could reach CUBIC4_FLOOR. With floor None, the chunk's rays are checked on the GPU. Any plan
-    also makes the window's edge steps use torch.where."""
-    __slots__ = ("width", "floor")
+    also makes the window's edge steps use torch.where. start (shared_window) is each edge's first window bin over all
+    rays of the pass, (n_e,), or None; with it, every chunk of the pass uses the same window bins."""
+    __slots__ = ("width", "floor", "start")
 
-    def __init__(self, width=None, floor=None):
-        self.width, self.floor = width, floor
+    def __init__(self, width=None, floor=None, start=None):
+        self.width, self.floor, self.start = width, floor, start
 
 
 def _functorch_wrapped(t):
@@ -1323,6 +1345,10 @@ class Hybrid2:
         if A is not None and A.dim() == 2:                         # cubic46: the degree-4 and degree-6 terms
             A, A6 = A[:, 0], A[:, 1]
             p6 = legendre_p6(st)                                                           # (n_e, Kf)
+        shared = (plan is not None and plan.start is not None and plan.width is not None and not with_da
+                  and not torch.is_grad_enabled() and not _functorch_wrapped(g) and not _functorch_wrapped(eps))
+        if shared:
+            return self._ray_spectrum_shared(g, r, eps, e, e_r, ee, width, k3, A, A6, p4, p6, x, smooth, plan, with_de)
         with torch.no_grad():
             f0 = float(self.lamf[0]) if plan is None else self.f0; Kf = self.Kf
             k0, k1 = self._window_bins(*self._edge_extent(e, ee, width), f0)
@@ -1442,6 +1468,85 @@ class Hybrid2:
             dwin = (hd.to(dt)[None, :, None] * dwin) * valid.to(dt)[None]
             dout = dout.index_add(1, idx.reshape(-1), dwin.reshape(dwin.shape[0], -1))
         return mu, (x * x).to(dt)[None, :] * dout
+
+    def _shared_parts(self, g, r, plan, A, A6, p4, p6):
+        """Returns the parts of material r's windowed spectrum that depend on g and the plan's window only, not on the
+        rays (shared_window). They are computed once and kept while g is the same tensor, unchanged, and the plan has
+        the same window."""
+        key = (r, id(g), g._version, id(plan.start), plan.width, self.dt, A is None, A6 is None)
+        memo = getattr(self, "_shared_memo", None)
+        if memo is None or memo[0] != (id(g), g._version, self.dt):
+            memo = self._shared_memo = ((id(g), g._version, self.dt), {})
+        kept = memo[1].get(key)
+        if kept is not None:
+            return kept
+        m, sl = self.mats[r], self.slices[r]; dt = self.dt
+        h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
+        e = 2.0 * g[sl["a"]] / torch.sqrt(m["ns"])
+        Kf, lam, wb = self.Kf, self.lamf, plan.width
+        k0 = plan.start
+        idx = k0[:, None] + torch.arange(wb, device=k0.device)[None, :]                       # (n_e, wb)
+        valid = idx < Kf
+        idx = idx.clamp(max=Kf - 1)
+        below = (torch.arange(Kf, device=k0.device)[None, :] < k0[:, None]).double()           # (n_e, Kf)
+        lw = lam[idx]
+        parts = dict(base=(((1 - t) * h) @ below).to(dt), Bq=((t * h)[:, None] * lam[None, :] * below),
+                     idx=idx, valid=valid, below=below, lw=lw, h=h, t=t,
+                     off0=(e[:, None] - lw + 0.5 * self.hf).to(dt)[None], e=e)
+        parts["Bqd"] = parts["Bq"].to(dt)
+        if A is not None:
+            k4 = m["k4"]
+            parts["C1"] = (((1 - t) * h * k4) @ (below * p4)).to(dt)
+            parts["BqA"] = ((t * h * k4)[:, None] * lam[None, :] * below * p4)
+            parts["kp4"] = (k4[:, None] * p4.gather(1, idx)).to(dt)
+        if A6 is not None:
+            k6 = m["k6"]
+            parts["C6"] = (((1 - t) * h * k6) @ (below * p6)).to(dt)
+            parts["BqA6"] = ((t * h * k6)[:, None] * lam[None, :] * below * p6)
+            parts["kp6"] = (k6[:, None] * p6.gather(1, idx)).to(dt)
+        memo[1][key] = parts
+        return parts
+
+    def _ray_spectrum_shared(self, g, r, eps, e, e_r, ee, width, k3, A, A6, p4, p6, x, smooth, plan, with_de):
+        """_ray_spectrum with shared_window: every chunk of a pass uses the plan's window (plan.start, plan.width), so
+        the parts that depend on g alone are kept across chunks (_shared_parts). The window holds every ray's edges,
+        so the sums equal _ray_spectrum's to rounding. Without with_de it returns the spectra (Pc, Kf), and with it
+        also their strain derivatives, as _ray_spectrum does."""
+        m = self.mats[r]; dt = self.dt
+        S = self._shared_parts(g, r, plan, A, A6, p4, p6)
+        h, t, idx, valid, lw = S["h"], S["t"], S["idx"], S["valid"], S["lw"]
+        q = 1 / ee
+        off = S["off0"] + (e[None, :] * e_r.double()).to(dt)[:, :, None]
+        if not with_de:
+            Ad = None if A is None else A.to(dt)
+            extra = () if A6 is None else (S["C6"], S["BqA6"].to(dt), A6.to(dt), S["kp6"])
+            w3 = torch.zeros_like(off[..., :1]) if width is None else width[:, :, None].to(dt)
+            return _assemble_kernel(off.is_cuda)(
+                S["base"], S["Bqd"], q, None if A is None else S["C1"], None if A is None else S["BqA"].to(dt), Ad, off,
+                w3, float(self.hf), t.to(dt), ee, h.to(dt), valid.to(dt), None if A is None else S["kp4"],
+                idx.reshape(-1), (x * x).to(dt), smooth.to(dt), k3, *extra)
+        out = S["base"][None, :] + q @ S["Bqd"]
+        if A is not None:
+            Ad = A.to(dt)
+            out = out + Ad[:, None] * S["C1"][None, :] + (Ad[:, None] * q) @ S["BqA"].to(dt)
+        if A6 is not None:
+            A6d = A6.to(dt)
+            out = out + A6d[:, None] * S["C6"][None, :] + (A6d[:, None] * q) @ S["BqA6"].to(dt)
+        w3 = None if width is None else width[:, :, None].to(dt)
+        step = edge_step(off, self.hf, w3, where=True, skew=k3)
+        shape0 = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
+        shape, fac = shape0, None
+        if A is not None:
+            fac_raw = 1 + S["kp4"][None] * A.to(dt)[:, None, None]
+            if A6 is not None:
+                fac_raw = fac_raw + S["kp6"][None] * A6.to(dt)[:, None, None]
+            fac = fac_raw.clamp_min(CUBIC4_FLOOR)
+            shape = shape0 * fac
+        win = (h.to(dt)[None, :, None] * step * shape) * valid.to(dt)[None]
+        out = out.index_add(1, idx.reshape(-1), win.reshape(win.shape[0], -1))
+        mu = (x * x).to(dt)[None, :] * out + smooth.to(dt)[None, :]
+        return (mu,) + self._strain_slopes(r, eps, e, q, S["Bq"], S.get("BqA"), A, off, w3, step, shape0, fac, lw, h,
+                                           t, valid, idx, x, True, k3, BqA6=S.get("BqA6"), A6=A6)
 
     def spectra_da(self, g, eps, r, views=None, sd=None, plan=None):
         """Material r's per-ray spectra and their derivative with respect to its lattice parameter a, both (Pc, Kf), in
@@ -2048,6 +2153,16 @@ class FitB:
         """Each ray and bin's share of the negative log-likelihood of the rays sl at the model m."""
         return deviance_terms(m, T, self.dose(sl), getattr(self, "open_beam_obs", None))
 
+    def deviance_sum(self, sl, m, T, dim=None):
+        """The deviance of the rays sl at the model m, summed in float64 over all rays and bins (dim None) or over the
+        bins of each ray (dim 1). With the attribute deviance_compile True (DEVIANCE_COMPILE) on a GPU, the terms and
+        their sum are one compiled kernel, and the sum then differs from the uncompiled one at the level of rounding."""
+        d, n = self.dose(sl), getattr(self, "open_beam_obs", None)
+        if getattr(self, "deviance_compile", DEVIANCE_COMPILE) and m.is_cuda:
+            return _deviance_kernel(dim)(m, T, d, n)
+        t = deviance_terms(m, T, d, n)
+        return t.sum(dtype=torch.float64) if dim is None else t.sum(dim, dtype=torch.float64)
+
     def residual(self, sl, T, mm):
         """The likelihood's derivative with respect to the model mm (clamped away from 0) for the rays sl."""
         r = self.dose(sl) * (1 - T / mm)
@@ -2172,6 +2287,7 @@ class FitB:
         if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture"):
             return None
         widths = None if eps_all is None else self._window_widths(g, eps_all)
+        starts = getattr(self, "_window_starts", None) if widths is not None and self._shared_window() else None
         hits = self._floor_hits(g)
         plan = []
         # A tensor of ray indices (fisher_subset) has no span, so each of its chunks checks its own rays for the floor.
@@ -2184,7 +2300,8 @@ class FitB:
                 h = hits[r]; floor = bool(np.searchsorted(h, start) < np.searchsorted(h, stop))
             elif hits[r] is not None and hits[r].size == 0:
                 floor = False
-            plan.append(WindowPlan(None if widths is None else widths[r], floor))
+            plan.append(WindowPlan(None if widths is None else widths[r], floor,
+                                   None if starts is None or widths[r] is None else starts[r]))
         return plan
 
     def _window_widths(self, g, eps_all):
@@ -2199,6 +2316,8 @@ class FitB:
         if kept is not None and kept[0] is M and kept[1].match(key):
             return kept[2]
         gd = g.detach()
+        if self._shared_window():
+            return self._window_widths_batched(M, key, gd, eps_all, sd)
         with torch.no_grad():
             wide, own = [], []
             for r in range(M.R):
@@ -2213,6 +2332,41 @@ class FitB:
                 wide.append(M.window_width(lo, hi, wd))
                 own.append(ow)
             wide, own = torch.stack([torch.stack(wide), torch.stack(own)]).tolist()   # The plan waits for the GPU here.
+        return self._set_widths(M, key, wide, own)
+
+    def _shared_window(self):
+        """Returns True when the passes over the rays use one window per material for all chunks (shared_window)."""
+        return bool(getattr(self, "shared_window", SHARED_WINDOW)) and getattr(self, "lean_syncs", False)
+
+    def _window_widths_batched(self, M, key, gd, eps_all, sd):
+        """This is _window_widths for shared_window: the extents of all rays come from one evaluation, and each
+        chunk's own width from reductions over the chunks. It also keeps each material's first window bin over all
+        rays (_window_starts), for the plans."""
+        P, c = self.P, self.chunk
+        n_ch = -(-P // c)
+        pad = n_ch * c - P
+        with torch.no_grad():
+            wide, own, starts = [], [], []
+            for r in range(M.R):
+                e, _, ee, width, _ = M._ray_edges(gd, r, eps_all, sd)
+                eed = ee.detach().double()
+                wdt = torch.zeros_like(eed) if width is None else width.detach().double()
+                if pad:                                          # the last chunk's rows, repeated, fill the last chunk
+                    eed = torch.cat([eed, eed[-1:].expand(pad, -1)]); wdt = torch.cat([wdt, wdt[-1:].expand(pad, -1)])
+                eb, wb = eed.reshape(n_ch, c, -1), wdt.reshape(n_ch, c, -1)
+                lo_c, hi_c, wd_c = eb.amin(1), eb.amax(1), wb.amax(1)            # (chunks, n_e)
+                lo, hi, wd = lo_c.amin(0), hi_c.amax(0), wd_c.amax(0)
+                k0, k1 = M._window_bins(lo_c, hi_c, wd_c, M.f0)
+                wide.append(M.window_width(lo, hi, wd))
+                own.append((k1 - k0).max())
+                starts.append(M._window_bins(lo, hi, wd, M.f0)[0])
+            wide, own = torch.stack([torch.stack(wide), torch.stack(own)]).tolist()   # The plan waits for the GPU here.
+        self._window_starts = starts
+        return self._set_widths(M, key, wide, own)
+
+    def _set_widths(self, M, key, wide, own):
+        """Returns and keeps the window widths per material from the widest window over all rays (wide) and over any
+        one chunk (own), both in fine bins (see _window_widths)."""
         widths = []
         for r, (w, o) in enumerate(zip(wide, own)):
             plan, chunk_max = self._bucket(w), self._bucket(o)
@@ -2466,7 +2620,7 @@ class FitB:
                 else:
                     m, _, n, beta, _ = self.mean(sl, g, Ws, f, es, cache, eps_all=eps)
                     self._keep_part(kept, sl, n, beta)
-                tot += self._chunk_total(self.deviance_terms(sl, m, self.T_chunk(sl)).sum(dtype=torch.float64))
+                tot += self._chunk_total(self.deviance_sum(sl, m, self.T_chunk(sl)))
         tot = all_sum_float(float(tot), self.device)
         if current:
             self.remember_data_loss(tot)
@@ -2517,7 +2671,7 @@ class FitB:
 
             def row_loss(Vn):
                 Wn = Vn[:, :R]; en = None if self.eps is None else Vn[:, R:]
-                return self.deviance_terms(sl, self.mean(sl, W=Wn, eps=en, cache=cache)[0], T).sum(1, dtype=torch.float64)
+                return self.deviance_sum(sl, self.mean(sl, W=Wn, eps=en, cache=cache)[0], T, dim=1)
             V = _projected_newton_mixed(V, grad, F, row_loss, nonneg)
             self.W[sl] = V[:, :R]
             if self.eps is not None:
@@ -2535,7 +2689,7 @@ class FitB:
         grad = torch.einsum('pk,pkn->pn', self.residual(sl, T, mm), Jac).double()
         F = torch.einsum('pk,pka,pkb->pab', self.weight(sl, mm), Jac, Jac).double()
         if deviance is not None:
-            deviance.append(self._chunk_total(self.deviance_terms(sl, m, T).sum(dtype=torch.float64)))
+            deviance.append(self._chunk_total(self.deviance_sum(sl, m, T)))
         return grad, F
 
     def global_derivatives(self, idx):
@@ -2697,7 +2851,7 @@ class FitB:
     def ray_loss(self, sl, W, eps, cache, eps_all=None):
         """Deviance of each ray in sl at maps W and strains eps (no penalties). eps_all has the same meaning as in
         mean."""
-        return self.deviance_terms(sl, self.mean(sl, W=W, eps=eps, cache=cache, eps_all=eps_all)[0], self.T_chunk(sl)).sum(1, dtype=torch.float64)
+        return self.deviance_sum(sl, self.mean(sl, W=W, eps=eps, cache=cache, eps_all=eps_all)[0], self.T_chunk(sl), dim=1)
 
     # -- the strain-level edge model (TomoFit.edge_levels): each ray's attenuation is a sum over fixed strain levels
     def level_mean(self, sl, Wl, mus, cache):
