@@ -303,6 +303,19 @@ FISHER_RAYS_MAX_SHARE = 0.5
 FISHER_CHECK_TOL = 0.5
 # With lean_passes, the kept model parts take at most this share of the free memory of the fit's device.
 LEAN_KEEP_FREE_SHARE = 0.5
+# FitB.global_settle uses the next four values. A global step whose move is below GLOBAL_SETTLED_SE standard errors (root
+# mean square, in the data's Fisher metric) counts as settled. A step whose predicted move is that small is not tried.
+GLOBAL_SETTLED_SE = 0.1
+GLOBAL_SETTLE_PATIENCE = 2       # After this many settled steps in a row, global_step skips its calls.
+GLOBAL_SETTLE_EVERY = 5          # While it skips, every this many calls still take a step.
+# A skipped call takes a step after all when the rays' projected densities have changed by more than
+# GLOBAL_SETTLE_W_CHANGE (root mean square, relative) since the last step, or their mean strains by more than
+# GLOBAL_SETTLE_EPS_CHANGE (root mean square, weighted by the projected density).
+GLOBAL_SETTLE_W_CHANGE = 1e-2
+GLOBAL_SETTLE_EPS_CHANGE = 2e-5
+# With FitB.global_subset_grad, the gradient comes from the fisher_rays subset while the subset's expected sampling error
+# in the step is below this share of the step, both measured in standard errors.
+GLOBAL_SUBSET_GRAD_TOL = 0.3
 # With lean_syncs, one window width serves a whole pass only while it is at most this many times the widest chunk's own
 # width.
 WINDOW_PLAN_MAX_RATIO = 3.0
@@ -1803,6 +1816,33 @@ class FitB:
         self._kept = None                 # _keep_start records the kept model parts here.
         # rays_evaluated counts the rays whose model mean has computed since the fit was made (pass_count).
         self.rays_evaluated = 0
+        # The next five options make the global step faster. Each is off by default, and the step is then unchanged.
+        # global_settle: the global step skips its calls once its steps have settled (_settle_skip). A step whose
+        # predicted move is below GLOBAL_SETTLED_SE standard errors is not tried, so it costs no loss evaluations.
+        self.global_settle = False
+        self._settle = None              # _settle_record keeps the settled count and the rays' maps of the last step.
+        self.global_skipped = False      # True when the last call of global_step skipped the step
+        # global_batched: each Jacobian pass computes its columns in fewer and larger products, and it sums the gradient
+        # and the Fisher information as matrix products (global_jacobian). The results are the same up to rounding.
+        self.global_batched = False
+        # global_subset_grad: with the fisher_rays subset in use, the gradient comes from the subset too, while the
+        # subset's sampling error is small next to the step (GLOBAL_SUBSET_GRAD_TOL). A step is still taken only when
+        # the loss of all rays falls. Near the optimum the gradient comes from all rays, so the optimum is the same.
+        self.global_subset_grad = False
+        self._subset_noise = None        # subset_fisher keeps here the subset gradient's sampling covariance.
+        self.subset_grad_used = False    # True when the last global step took its gradient from the subset
+        # global_cache: the resolution band's derivatives with respect to the kernel's slots are kept while the slots do
+        # not change, so that the Fisher information and the gradient of one step compute them once. The results are
+        # the same.
+        self.global_cache = False
+        self._band_jac = None            # global_cache keeps the band's derivatives here with the slots' values.
+        # fisher_dtype: None (the default) computes the fisher_rays subset's Fisher pass in the model's dtype. torch.bfloat16 or
+        # torch.float16 computes that pass's band and matrix products in it, with float64 sums. Use it on a GPU, where
+        # these products are faster. The gradient and the loss keep the model's dtype, so the optimum is the same.
+        self.fisher_dtype = None
+        # global_chunk_rays: None (the default) or the number of rays per chunk of the Fisher passes (global_chunk).
+        # Larger chunks launch fewer GPU kernels and need more memory. The results are the same up to rounding.
+        self.global_chunk_rays = None
 
     # -- The measured transmission T (rays, bins). The passes read it one chunk at a time through T_chunk. They take the
     # number of rays from P and the compute device from device. So the storage of T can change without changing them.
@@ -2513,11 +2553,15 @@ class FitB:
         if any(M.res_sl[0] <= i < M.res_sl[1] for i in idx):
             r0, r1 = M.res_sl
 
-            def band_of(res):
-                return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
-            jb = torch.func.jacfwd(band_of)(g0[r0:r1])                                # (K, bw, 8)
-            for q in range(r1 - r0):
-                dRb[q] = M.band_matrix(jb[..., q])
+            kept = self._band_jacobian(g0) if getattr(self, "global_cache", False) else None
+            if kept is not None:
+                dRb = dict(kept[1])
+            else:
+                def band_of(res):
+                    return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
+                jb = torch.func.jacfwd(band_of)(g0[r0:r1])                                # (K, bw, 8)
+                for q in range(r1 - r0):
+                    dRb[q] = M.band_matrix(jb[..., q])
         return cache, dmu, dRb
 
     def penalty_system(self, idx):
@@ -2875,18 +2919,31 @@ class FitB:
         self.f = _projected_newton_rows(self.f.T.contiguous(), grad, F, per_bin_loss, cap=(0, CONTAM_MAX_SHARE)).T.contiguous()
 
     # -- globals: Levenberg-Marquardt Fisher scoring, derivatives by the chain rule
-    def global_jacobian(self, sl, cache, idx, dmu, dRb, dtex=None):
+    def global_jacobian(self, sl, cache, idx, dmu, dRb, dtex=None, low=None):
         """dm/dg for the indices idx, (len(idx), Pc, K): materials through mu, resolution through the band, kappa
-        through beta."""
+        through beta. With global_batched, the lattice parameters' spectra also serve as the model's spectra, and the
+        resolution kernel's columns pass the band in one product. low is a lower precision dtype for the band products
+        and the returned columns (fisher_dtype), or None for the model's dtype."""
         M = self.M
         mu, Rb, kap = cache
-        m, E, n, beta, s = self.mean(sl, cache=cache)
         W = self.W[sl]
         eps = None if self.eps is None else self.eps[sl]
-        terms = {}                                                                   # per material: x^2 step shape
-        out = []
         tex = self._texture(self.g); views = self._views(sl)
         plan = None if eps is None else self.window_plan(sl, self.g, self.eps)
+        batched = getattr(self, "global_batched", False)
+        da = {}                    # global_batched: each material's spectra and lattice derivative, computed once
+        if batched and eps is not None and all(slr["a"] in idx for slr in M.slices):
+            for r in range(M.R):
+                da[r] = M.spectra_da(self.g, eps, r, views, self._sd(sl), plan=plan)
+            if any(v is None for v in da.values()):
+                da = {}
+        if da:
+            m, E, n, beta, s = self.mean(sl, cache=cache, spectra=torch.stack([da[r][0] for r in range(M.R)], 1))
+        else:
+            m, E, n, beta, s = self.mean(sl, cache=cache)
+        terms = {}                                                                   # per material: x^2 step shape
+        out = []
+        kernel = []                # global_batched: the kernel slots' positions in out and their band derivatives
         for i in idx:
             if i < M.res_sl[0]:                                                      # a material parameter
                 r = next(rr for rr, slc in enumerate(M.slices) if slc["a"] <= i < slc["s"][1])
@@ -2938,7 +2995,7 @@ class FitB:
                     dm = terms[r][:, i - slr["h"][0]]
                     out.append(_BandLater(E * (W[:, r:r + 1] * dm.to(M.dt))))
                 elif eps is not None and i == slr["a"] and \
-                        (mu_da := M.spectra_da(self.g, eps, r, self._views(sl), self._sd(sl), plan=plan)) is not None:
+                        (mu_da := da.get(r) or M.spectra_da(self.g, eps, r, self._views(sl), self._sd(sl), plan=plan)) is not None:
                     # the lattice parameter: its closed-form derivative (every edge moves in proportion to a)
                     dm = mu_da[1]
                     out.append(_BandLater(E * (W[:, r:r + 1] * dm.to(M.dt))))
@@ -2951,7 +3008,10 @@ class FitB:
                 else:
                     out.append(_BandLater(E * (W[:, r:r + 1] * dmu[i][r][None, :])))
             elif i < M.res_sl[1]:
-                out.append(s * M.apply_band(E, dRb[i - M.res_sl[0]]))
+                if batched or low is not None:
+                    kernel.append((len(out), dRb[i - M.res_sl[0]])); out.append(None)
+                else:
+                    out.append(s * M.apply_band(E, dRb[i - M.res_sl[0]]))
             else:
                 jr = i - M.kap_sl[0]; j, r = divmod(jr, M.R)
                 out.append(-(self.f[j][None, :] * (beta[:, j:j + 1] * W[:, r:r + 1])))
@@ -2959,13 +3019,82 @@ class FitB:
         later = [k for k, o in enumerate(out) if isinstance(o, _BandLater)]
         if later:
             Pc = out[later[0]].x.shape[0]
-            B = M.apply_band(torch.cat([out[k].x for k in later], 0), Rb)
+            X = torch.cat([out[k].x for k in later], 0)
+            B = M.apply_band(X, Rb) if low is None else M.apply_band(X.to(low), Rb.to(low))
             for n_, k in enumerate(later):
                 out[k] = -s * B[n_ * Pc:(n_ + 1) * Pc]
+        if kernel:                 # the kernel's columns: one product of E with every slot's band derivative
+            dt = E.dtype if low is None else low
+            S = torch.cat([b.to(dt) for _, b in kernel], 0)                              # (slots x K, Kf)
+            B = (E.to(dt) @ S.T).reshape(E.shape[0], len(kernel), -1)
+            for n_, (k, _) in enumerate(kernel):
+                out[k] = s * B[:, n_]
+        if low is not None:
+            out = [o.to(low) for o in out]
         return torch.stack(out, 0), m
 
     def global_step(self, damping=1e-3, which=None, max_tries=8, system=None):
         """system: (grad, F) already computed at the current state for these indices, to reuse."""
+        settle = getattr(self, "global_settle", False)
+        self.global_skipped = False
+        if settle and system is None and self._settle_skip():
+            self.refresh_open_beam()
+            self._settle["skipped"] += 1
+            self.global_skipped = True
+            return self.loss(), damping
+        out = self._global_step(damping, which, max_tries, system, settle)
+        if settle:
+            self._settle_record()
+        return out
+
+    def _settle_skip(self):
+        """Returns True when global_settle may skip this call of global_step. That is the case after
+        GLOBAL_SETTLE_PATIENCE settled steps in a row, while fewer than GLOBAL_SETTLE_EVERY - 1 calls in a row were
+        skipped, and while the rays' maps have changed little since the last step (GLOBAL_SETTLE_W_CHANGE,
+        GLOBAL_SETTLE_EPS_CHANGE)."""
+        st = self._settle
+        if st is None or st["count"] < GLOBAL_SETTLE_PATIENCE or st["skipped"] >= GLOBAL_SETTLE_EVERY - 1:
+            return False
+        W0, e0 = st["W"], st["eps"]
+        if W0.shape != self.W.shape or (e0 is None) != (self.eps is None) or (e0 is not None and e0.shape != self.eps.shape):
+            return False
+        dev = self.device
+        W = self.W.double(); dW = W - W0.double()
+        w_change = math.sqrt(all_sum_float(float((dW * dW).sum()), dev)
+                             / max(all_sum_float(float((W * W).sum()), dev), torch.finfo(torch.float64).tiny))
+        if w_change > GLOBAL_SETTLE_W_CHANGE:
+            return False
+        if e0 is None:
+            return True
+        Wr = W.clamp_min(0).repeat(1, self.eps.shape[1] // W.shape[1])        # the traces' columns take W too
+        de = self.eps.double() - e0.double()
+        e_change = math.sqrt(all_sum_float(float((Wr * de * de).sum()), dev)
+                             / max(all_sum_float(float(Wr.sum()), dev), torch.finfo(torch.float64).tiny))
+        return e_change <= GLOBAL_SETTLE_EPS_CHANGE
+
+    def _settle_record(self):
+        """Records, for global_settle, a global step that ran: whether it settled (GLOBAL_SETTLED_SE) and the rays'
+        maps it saw."""
+        st = self._settle or dict(count=0)
+        st["count"] = st["count"] + 1 if self.last_step_se < GLOBAL_SETTLED_SE else 0
+        st["skipped"] = 0
+        st["W"] = self.W.detach().clone()
+        st["eps"] = None if self.eps is None else self.eps.detach().clone()
+        self._settle = st
+
+    def _move_se(self, dg, idx, idx_t, live, F):
+        """Returns the move dg of the global parameters in standard errors, root mean square over the live parameters,
+        with the data's Fisher information as global_step measures last_step_se."""
+        moved = dg[idx_t[live]]
+        if not len(moved):
+            return 0.0
+        lf = getattr(self, 'last_fisher_data', None)
+        Fd = lf[1] if lf is not None and lf[0] == list(idx) else F
+        return math.sqrt(max(float(moved @ (Fd[live][:, live] @ moved)), 0.0) / len(moved))
+
+    def _global_step(self, damping, which, max_tries, system, settle):
+        """This is global_step's step. settle True leaves out a step whose predicted move is below GLOBAL_SETTLED_SE
+        standard errors (global_settle)."""
         self.refresh_open_beam()                           # a shared open beam: the bound at the current state
         M = self.M
         lean = getattr(self, "lean_passes", False)
@@ -2999,6 +3128,9 @@ class FitB:
             step = torch.linalg.solve(A, grad[live])
             g_new = g0.clone(); g_new[idx_t[live]] = g0[idx_t[live]] - step
             g_new = torch.maximum(torch.minimum(g_new, M.ub), M.lb)
+            if settle and self._move_se(g_new - g0, idx, idx_t, live, F) < GLOBAL_SETTLED_SE:
+                self.last_step_se = 0.0                     # The predicted move is too small to try.
+                return l0, damping
             d1 = self.data_loss(g=g_new, keep=lean)           # lean_passes: the parts serve the contamination step
             l1 = d1 + self.penalties(g=g_new)
             if l1 < l0:
@@ -3039,6 +3171,13 @@ class FitB:
         # The Fisher information comes from a ray subset, and the gradient from all rays.
         if self.fisher_rays and self._fisher_sampled(len(idx)):
             return self._sampled_system(idx, lag, due)
+        if getattr(self, "global_subset_grad", False):
+            _warn_once(self, "global_subset_grad",
+                       "The global step takes its gradient from all rays, although global_subset_grad is on, because "
+                       "the Fisher information does not come from a ray subset (fisher_rays is 0, the subset would hold "
+                       f"at least {FISHER_RAYS_MAX_SHARE:.0%} of the rays, or the subset misjudged a parameter). The "
+                       "fit's results are the same, and each global step reads every ray for its gradient. To use a "
+                       "subset, set fisher_rays to fewer rays than that share.")
         if due:
             grad, F = self.global_system(idx)
             self._fisher = (list(idx), F, 1)
@@ -3051,11 +3190,12 @@ class FitB:
         kt = torch.as_tensor(keep, device=lag[1].device)
         return sub, self.global_grad(sub), lag[1][kt][:, kt]
 
-    def global_grad(self, idx):
+    def global_grad(self, idx, rays=None):
         """The gradient of the loss (with the spline penalty) for the global parameters idx, by automatic
         differentiation: about two loss evaluations, against one Jacobian per parameter for global_system. When idx
         holds resolution kernel slots, each pass also sums the loss's derivative with respect to the band matrix, and
-        band_grad turns that sum into the kernel's part of the gradient."""
+        band_grad turns that sum into the kernel's part of the gradient. rays is None for all rays, or a ray subset as
+        fisher_subset returns it, whose rays each count for the rays they stand for."""
         M = self.M
         kernel = any(M.res_sl[0] <= i < M.res_sl[1] for i in idx)
         gp = self.g.clone().requires_grad_(True)
@@ -3065,10 +3205,11 @@ class FitB:
             band = band.detach().requires_grad_(True)
             d_band = torch.zeros(band.shape, device=band.device, dtype=torch.float64)
         grad = torch.zeros_like(self.g); dev = 0.0
-        for sl in self.chunks():
+        for sl, count in ([(c, None) for c in self.chunks()] if rays is None else rays):
             cache = (M.spectra(gp).to(M.dt), band, M.kappa(gp).to(M.dt))
             m = self.mean(sl, g=gp, cache=cache)[0]
-            dv = self.deviance_terms(sl, m, self.T_chunk(sl)).sum(dtype=torch.float64)
+            dv = self.deviance_terms(sl, m, self.T_chunk(sl))
+            dv = (dv if count is None else dv * count[:, None].double()).sum(dtype=torch.float64)
             if kernel:
                 dg, db = torch.autograd.grad(dv, (gp, band))
                 grad += dg; d_band += db.double()
@@ -3079,7 +3220,8 @@ class FitB:
         if kernel:
             all_sum(d_band)
             grad[M.res_sl[0]:M.res_sl[1]] += self.band_grad(d_band)
-        self.remember_data_loss(all_sum_float(float(dev), self.device))
+        if rays is None:
+            self.remember_data_loss(all_sum_float(float(dev), self.device))
         pen = self.spline_penalty(gp)
         if torch.is_tensor(pen):
             grad += torch.autograd.grad(pen, gp)[0]
@@ -3103,11 +3245,15 @@ class FitB:
             # the band depends on the kernel slots only: differentiate those (memory ~ K x bw x 8, not x n_global)
             r0, r1 = M.res_sl
 
-            def band_of(res):
-                return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
-            jb = torch.func.jacfwd(band_of)(g0[r0:r1])                                # (K, bw, 8)
-            for q in range(r1 - r0):
-                dRb[q] = M.band_matrix(jb[..., q])
+            kept = self._band_jacobian(g0) if getattr(self, "global_cache", False) else None
+            if kept is not None:
+                dRb = dict(kept[1])
+            else:
+                def band_of(res):
+                    return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
+                jb = torch.func.jacfwd(band_of)(g0[r0:r1])                                # (K, bw, 8)
+                for q in range(r1 - r0):
+                    dRb[q] = M.band_matrix(jb[..., q])
         grad = torch.zeros(len(idx), device=M.dev, dtype=torch.float64)
         F = torch.zeros(len(idx), len(idx), device=M.dev, dtype=torch.float64)
         dtex = None
@@ -3124,8 +3270,11 @@ class FitB:
         for sl in [slice(i, min(i + gch, P)) for i in range(0, P, gch)]:
             Jg, m = self.global_jacobian(sl, cache, idx, dmu, dRb, dtex)
             mm = m.clamp_min(MODEL_FLOOR); T = self.T_chunk(sl)
-            grad += torch.einsum('pk,npk->n', self.residual(sl, T, mm), Jg).double()
-            F += torch.einsum('pk,apk,bpk->ab', self.weight(sl, mm), Jg, Jg).double()
+            if getattr(self, "global_batched", False):
+                grad += self._fisher_sums(Jg, self.residual(sl, T, mm), self.weight(sl, mm), F)
+            else:
+                grad += torch.einsum('pk,npk->n', self.residual(sl, T, mm), Jg).double()
+                F += torch.einsum('pk,apk,bpk->ab', self.weight(sl, mm), Jg, Jg).double()
             dev += self._chunk_total(self.deviance_terms(sl, m, T).sum(dtype=torch.float64))
             del Jg
         all_sum(grad); all_sum(F)
@@ -3140,7 +3289,11 @@ class FitB:
         return grad, F
 
     def global_chunk(self):
-        """Returns the number of rays per chunk of the global step's Fisher passes (global_system, subset_fisher)."""
+        """Returns the number of rays per chunk of the global step's Fisher passes (global_system, subset_fisher):
+        global_chunk_rays when it is set, else chunk / GLOBAL_CHUNK_SHARE and at least GLOBAL_CHUNK_MIN."""
+        rays = getattr(self, "global_chunk_rays", None)
+        if rays is not None:
+            return int(rays)
         return max(GLOBAL_CHUNK_MIN, self.chunk // GLOBAL_CHUNK_SHARE)
 
     def band_grad(self, d_band):
@@ -3150,11 +3303,31 @@ class FitB:
         with respect to the slots are forward-mode, as in global_system."""
         M = self.M; r0, r1 = M.res_sl
         g0 = self.g.detach().clone()
+        if getattr(self, "global_cache", False):
+            return torch.einsum('kj,kjq->q', d_band.gather(1, M.band_idx), self._band_jacobian(g0)[0])
 
         def band_of(res):
             return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
         jb = torch.func.jacfwd(band_of)(g0[r0:r1])                                    # (K, bw, slots)
         return torch.einsum('kj,kjq->q', d_band.gather(1, M.band_idx), jb)
+
+    def _band_jacobian(self, g0):
+        """Returns (jb, dRb) for global_cache: the band's derivatives jb (K, bw, slots) with respect to the resolution
+        kernel's slots at g0, and each slot's derivative as a dense band matrix, dRb {slot: (K, Kf)}. They are kept while
+        the slots' values and the model's dtype stay the same."""
+        M = self.M; r0, r1 = M.res_sl
+        key = (M, M.dt, tuple(g0[r0:r1].detach().tolist()))
+        kept = getattr(self, "_band_jac", None)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+
+        def band_of(res):
+            return M.band(torch.cat([g0[:r0], res, g0[r1:]]))
+        with torch.no_grad():
+            jb = torch.func.jacfwd(band_of)(g0[r0:r1].detach())
+        value = (jb, {q: M.band_matrix(jb[..., q]) for q in range(r1 - r0)})
+        self._band_jac = (key, value)
+        return value
 
     def _sampled_system(self, idx, lag, due):
         """This is _lagged_system with fisher_rays on. Every call takes the gradient from all rays, the resolution
@@ -3163,18 +3336,31 @@ class FitB:
         parameters. A due call also computes the full Fisher information, and takes the step with it, when the subset
         informs or freezes a parameter in a way that no earlier check confirmed. That call switches to all rays for
         good when the subset misjudges a parameter (_subset_misjudged)."""
+        sub = getattr(self, "global_subset_grad", False)
         if not due:
-            grad = self.global_grad(idx)
+            grad = self._subset_grad(idx, lag[1]) if sub else None
+            self.subset_grad_used = grad is not None
+            if grad is None:
+                grad = self.global_grad(idx)
             self._fisher = (lag[0], lag[1], lag[2] + 1)
             return idx, grad, lag[1]
-        F = self.subset_fisher(idx)
+        if sub:
+            grad_s, F = self.subset_fisher(idx, with_grad=True)
+        else:
+            F = self.subset_fisher(idx)
         key = self._fisher_sel[0]
         d = torch.diagonal(F)
         informed = (d > INFO_FLOOR * d.max()).tolist()
         status = set(zip(idx, informed))
         checked = self.__dict__.setdefault("_fisher_checked", {}).setdefault(key, set())
         if status <= checked:
-            grad = self.global_grad(idx)
+            grad = None
+            if sub:
+                grad = (self._subset_grad(idx, F) if grad_s is None
+                        else grad_s if self._subset_grad_ok(idx, grad_s, F) else None)
+            self.subset_grad_used = grad is not None
+            if grad is None:
+                grad = self.global_grad(idx)
             self._fisher = (list(idx), F, 1)
             return idx, grad, F
         grad, Ff = self.global_system(idx)           # It runs last, so last_fisher_data holds the full data's part.
@@ -3280,11 +3466,38 @@ class FitB:
         self._fisher_sel = (key, _Keys([self.ray_weight]), chunks)
         return chunks
 
-    def subset_fisher(self, idx):
+    def _fisher_sums(self, Jg, res, w, F, count=None, rows=False):
+        """Adds one chunk's Fisher information to F (n, n) and returns its gradient (n,), both float64, as matrix
+        products (global_batched). Jg (n, Pc, K) is the chunk's Jacobian, res and w (Pc, K) the likelihood's residual and
+        weight, and count (Pc,) the rays each ray stands for, or None. A Jacobian in a lower precision (fisher_dtype)
+        enters with its columns scaled to unit length, so that the products cannot overflow. rows=True also returns each
+        ray's share of the gradient (Pc, n), in float64."""
+        n = Jg.shape[0]
+        if count is not None:
+            w = w * count[:, None]; res = res * count[:, None]
+        Jf = Jg.reshape(n, -1)
+        if Jf.dtype in (torch.float16, torch.bfloat16):
+            Jw = Jf.float() * w.reshape(1, -1).sqrt()
+            scale = Jw.norm(dim=1).clamp_min(torch.finfo(torch.float32).tiny)
+            Js = (Jw / scale[:, None]).to(Jf.dtype)
+            F += (Js @ Js.T).double() * (scale[:, None] * scale[None, :]).double()
+            Jr = Jf.float()
+        else:
+            F += (Jf @ (Jf * w.reshape(1, -1)).T).double()
+            Jr = Jf
+        if rows:
+            per = torch.bmm(Jr.reshape(n, *res.shape).transpose(0, 1), res.to(Jr.dtype)[:, :, None])[:, :, 0].double()
+            return per.sum(0), per
+        return (Jr @ res.reshape(-1).to(Jr.dtype)).double()
+
+    def subset_fisher(self, idx, with_grad=False):
         """Returns the Fisher information of the loss for the global parameters idx from the ray subset of fisher_rays
         (fisher_subset), plus the penalties' exact Hessian. Each sampled ray counts for the rays it stands for. Like
         global_system, it keeps the data's part in last_fisher_data for the step measure. Use global_system for the full
-        Fisher information, for example for standard errors."""
+        Fisher information, for example for standard errors. with_grad=True (global_subset_grad) returns (grad, F), with
+        grad the subset's estimate of the gradient, penalties included, and keeps its sampling covariance for
+        _subset_grad_ok. That grad is None with fisher_dtype set: the gradient then keeps the model's dtype
+        (_subset_grad)."""
         M = self.M
         cache, dmu, dRb = self.global_derivatives(idx)
         g0 = self.g.clone()
@@ -3299,12 +3512,32 @@ class FitB:
                 J = torch.func.jacfwd(fac)(g0[x0:x1])                                   # (views, edges, Kf, x params)
                 dtex.append([J[..., k].to(M.dt) for k in range(x1 - x0)])
         F = torch.zeros(len(idx), len(idx), device=M.dev, dtype=torch.float64)
+        low = self._fisher_low()
+        fast = getattr(self, "global_batched", False) or low is not None
+        rows = with_grad
+        grad = torch.zeros(len(idx), device=M.dev, dtype=torch.float64) if rows else None
+        cov = torch.zeros_like(F) if rows else None
+        prev = None                      # the last ray's share of the gradient, for the sampling covariance
         for sl, count in self.fisher_subset(len(idx)):
-            Jg, m = self.global_jacobian(sl, cache, idx, dmu, dRb, dtex)
-            w = self.weight(sl, m.clamp_min(MODEL_FLOOR))
-            F += torch.einsum('pk,apk,bpk->ab', w if count is None else w * count[:, None], Jg, Jg).double()
+            Jg, m = self.global_jacobian(sl, cache, idx, dmu, dRb, dtex, low=low)
+            mm = m.clamp_min(MODEL_FLOOR)
+            w = self.weight(sl, mm)
+            if rows:
+                g_, per = self._fisher_sums(Jg, self.residual(sl, self.T_chunk(sl), mm), w, F, count, rows=True)
+                grad += g_
+                # Neighbouring strata estimate each stratum's spread: half the squared difference of their shares.
+                chain = per if prev is None else torch.cat([prev, per], 0)
+                diff = chain[1:] - chain[:-1]
+                cov += 0.5 * diff.T @ diff
+                prev = per[-1:]
+            elif fast:
+                self._fisher_sums(Jg, torch.zeros_like(w), w, F, count)
+            else:
+                F += torch.einsum('pk,apk,bpk->ab', w if count is None else w * count[:, None], Jg, Jg).double()
             del Jg
         all_sum(F)
+        if rows:
+            all_sum(grad); all_sum(cov)
         gp = g0.clone().requires_grad_(True)
         pen = self.spline_penalty(gp)
         if torch.is_tensor(pen):
@@ -3312,7 +3545,44 @@ class FitB:
             Hpen = torch.stack([torch.autograd.grad(gpen[i], gp, retain_graph=True)[0] for i in idx])[:, idx]
             self.last_fisher_data = (list(idx), F.clone())          # without the penalties, for the step measure
             F += Hpen.detach()
-        return F
+            if rows:
+                grad += gpen.detach()[idx]
+        if not with_grad:
+            return F
+        self._subset_noise = (list(idx), cov)
+        return (None if low is not None else grad), F
+
+    def _fisher_low(self):
+        """Returns fisher_dtype, checked: None, torch.bfloat16 or torch.float16."""
+        low = getattr(self, "fisher_dtype", None)
+        if low not in (None, torch.float16, torch.bfloat16):
+            raise ValueError(f"fisher_dtype must be None, torch.bfloat16 or torch.float16, not {low!r}")
+        return low
+
+    def _subset_grad_ok(self, idx, grad, F):
+        """Returns True when the subset's gradient grad may stand for the gradient of all rays (global_subset_grad):
+        its expected sampling error in the step, from the covariance that subset_fisher kept, is below
+        GLOBAL_SUBSET_GRAD_TOL times the step, both in standard errors of the Fisher information F."""
+        noise = getattr(self, "_subset_noise", None)
+        if grad is None or noise is None or noise[0] != list(idx):
+            return False
+        d = torch.diagonal(F)
+        live = d > INFO_FLOOR * d.max()
+        if not bool(live.any()):
+            return False
+        Fl, gl, Cl = F[live][:, live], grad[live], noise[1][live][:, live]
+        try:
+            step2 = float(gl @ torch.linalg.solve(Fl, gl))
+            err2 = float(torch.trace(torch.linalg.solve(Fl, Cl)))
+        except RuntimeError:                      # a singular Fisher information: the gradient of all rays
+            return False
+        return 0.0 <= err2 < GLOBAL_SUBSET_GRAD_TOL ** 2 * step2
+
+    def _subset_grad(self, idx, F):
+        """Returns the gradient for the global parameters idx from the fisher_rays subset by automatic differentiation
+        (global_grad on the subset), when _subset_grad_ok accepts it with the Fisher information F, else None."""
+        grad = self.global_grad(idx, rays=self.fisher_subset(len(idx)))
+        return grad if self._subset_grad_ok(idx, grad, F) else None
 
     def lattice_search(self, r, half_width=LATTICE_HALF_WIDTH, step=LATTICE_COARSE_STEP, rel_tol=LATTICE_TOL):
         """Material r's lattice parameter: the loss on a grid of relative spacing `step` over a0 * (1 +- half_width),

@@ -1336,6 +1336,135 @@ def test_fisher_rays_small_problem_default_path():
     assert torch.equal(a.g, b.g)
 
 
+# The global step's speed options (FitB.global_settle, global_batched, global_subset_grad, global_cache, fisher_dtype,
+# global_chunk_rays) are checked on _fisher_fit with these settings.
+OPTION_TEST_RAYS = 400           # rays of the options' fit
+OPTION_SUBSET_RAYS = 100         # rays of its fisher_rays subset
+OPTION_TEST_STEPS = 10           # global steps per run
+OPTION_FISHER_EVERY = 2          # the runs recompute the Fisher information on every this many steps.
+OPTION_FAR = 3.0                 # The runs start with the edge heights and the smooth part's constant this many times too large.
+ROUNDING_SE = 1e-6               # An option that changes only the rounding agrees with the default to this many standard errors.
+LOW_PRECISION_SE = 0.2           # fisher_dtype agrees with the default to this many standard errors. Its steps differ, and
+                                 # OPTION_TEST_STEPS steps do not reach the optimum, so this tolerance holds the path difference.
+
+
+def _option_run(**options):
+    """Runs OPTION_TEST_STEPS global steps on _fisher_fit with fisher_rays and the given FitB options. Returns the fit,
+    the losses before and after each step, and the number of steps that took the subset's gradient."""
+    fit = _fisher_fit(OPTION_TEST_RAYS)
+    M = fit.M; sl = M.slices[0]
+    g = fit.g.clone(); g[sl['h'][0]:sl['h'][1]] *= OPTION_FAR; g[sl['c'][0]] *= OPTION_FAR
+    fit.g = g
+    fit.fisher_rays = OPTION_SUBSET_RAYS; fit.fisher_every = OPTION_FISHER_EVERY
+    for k, v in options.items():
+        setattr(fit, k, v)
+    losses, used = [fit.loss()], 0
+    for _ in range(OPTION_TEST_STEPS):
+        losses.append(float(fit.global_step()[0]))
+        used += fit.subset_grad_used
+    return fit, losses, used
+
+
+def _fisher_distance(a, b):
+    """Returns the distance between two fits' global parameters in standard errors, root mean square in the full
+    Fisher information of a."""
+    idx = _free_globals(a)
+    _, F = a.global_system(idx)
+    d = (a.g - b.g)[idx]
+    return math.sqrt(max(float(d @ F @ d), 0.0) / len(idx))
+
+
+@pytest.fixture(scope='module')
+def option_default():
+    """The default run of _option_run."""
+    return _option_run()
+
+
+def _decreasing(losses):
+    return all(b <= a + STEP_LOSS_RTOL * abs(a) for a, b in zip(losses, losses[1:]))
+
+
+def test_global_options_off_by_default(option_default):
+    """The global step's speed options are off on a new FitB, and setting them to off gives the default steps exactly."""
+    fit = _fisher_fit(OPTION_TEST_RAYS)
+    assert (fit.global_settle, fit.global_batched, fit.global_subset_grad, fit.global_cache, fit.fisher_dtype,
+            fit.global_chunk_rays) == (False, False, False, False, None, None)
+    off, losses, _ = _option_run(global_settle=False, global_batched=False, global_subset_grad=False,
+                                 global_cache=False, fisher_dtype=None, global_chunk_rays=None)
+    assert torch.equal(off.g, option_default[0].g) and losses == option_default[1]
+
+
+@pytest.mark.parametrize('option,tol', [('global_batched', ROUNDING_SE), ('global_cache', 0.0),
+                                        ('global_chunk_rays', ROUNDING_SE)])
+def test_global_rounding_options(option_default, option, tol):
+    """global_batched, global_cache and global_chunk_rays change at most the rounding: the loss never rises, and the
+    global parameters agree with the default's to tol standard errors (global_cache exactly)."""
+    fit, losses, _ = _option_run(**{option: OPTION_SUBSET_RAYS if option == 'global_chunk_rays' else True})
+    assert _decreasing(losses)
+    if tol == 0.0:
+        assert torch.equal(fit.g, option_default[0].g)
+    else:
+        assert _fisher_distance(option_default[0], fit) < tol
+
+
+def test_global_settle(option_default):
+    """global_settle never raises the loss, skips some calls once the steps have settled, and ends within
+    GLOBAL_SETTLED_SE standard errors of the default."""
+    from mbirtorch.hsnt.strain.model import GLOBAL_SETTLED_SE
+    fit, losses, _ = _option_run(global_settle=True)
+    skipped = []
+    for _ in range(OPTION_TEST_STEPS):                       # more steps on the same maps: the settled fit skips
+        losses.append(float(fit.global_step()[0])); skipped.append(fit.global_skipped)
+    assert _decreasing(losses)
+    assert any(skipped) and not all(skipped)                 # GLOBAL_SETTLE_EVERY still takes a step
+    assert _fisher_distance(option_default[0], fit) < GLOBAL_SETTLED_SE
+
+
+def test_global_settle_steps_when_rays_change():
+    """A settled global_settle fit takes a step again when the rays' projected densities change by more than
+    GLOBAL_SETTLE_W_CHANGE."""
+    from mbirtorch.hsnt.strain.model import GLOBAL_SETTLE_W_CHANGE, GLOBAL_SETTLE_PATIENCE
+    fit, _, _ = _option_run(global_settle=True)
+    for _ in range(GLOBAL_SETTLE_PATIENCE):
+        fit.global_step()
+    fit.global_step()
+    assert fit.global_skipped
+    fit.W = fit.W * (1 + 2 * GLOBAL_SETTLE_W_CHANGE)
+    fit.global_step()
+    assert not fit.global_skipped
+
+
+def test_global_subset_grad(option_default):
+    """global_subset_grad takes the subset's gradient on some steps far from the optimum, never raises the loss, and
+    ends within GLOBAL_SETTLED_SE standard errors of the default, because the steps near the optimum take the
+    gradient of all rays."""
+    from mbirtorch.hsnt.strain.model import GLOBAL_SETTLED_SE
+    fit, losses, used = _option_run(global_subset_grad=True)
+    assert _decreasing(losses)
+    assert 0 < used < OPTION_TEST_STEPS
+    assert not fit.subset_grad_used
+    assert _fisher_distance(option_default[0], fit) < GLOBAL_SETTLED_SE
+
+
+def test_global_subset_grad_warns_without_subset():
+    """global_subset_grad with fisher_rays 0 warns once that the gradient comes from all rays, and the steps are the
+    default's."""
+    a, b = _small_fit(), _small_fit()
+    a.global_subset_grad = True
+    with pytest.warns(FallbackWarning, match='global_subset_grad'):
+        a.global_step()
+    b.global_step()
+    assert torch.equal(a.g, b.g)
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
+def test_fisher_dtype(option_default, dtype):
+    """fisher_dtype never raises the loss and ends within LOW_PRECISION_SE standard errors of the default."""
+    fit, losses, _ = _option_run(fisher_dtype=dtype)
+    assert _decreasing(losses)
+    assert _fisher_distance(option_default[0], fit) < LOW_PRECISION_SE
+
+
 def test_contamination_newton_kkt():
     """The contamination Newton step's inner solution meets the optimality conditions of its model: zero gradient where
     a coefficient is positive, gradient >= 0 where it is held at 0."""
