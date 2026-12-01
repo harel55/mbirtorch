@@ -31,11 +31,14 @@ from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_mater
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
 from .bragg import warm_start, BraggSpectrum
 from ._dist import all_sum, all_sum_float, broadcast_objects, rank
+from .incompat import INC_NORM_WEIGHTS, incompatibility, incompatibility_rows
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
 DIFFERENCE_STENCILS = {1: (-1.0, 1.0), 2: (1.0, -2.0, 1.0), 3: (-1.0, 3.0, -3.0, 1.0),   # the smoothness prior's differences
                        4: (1.0, -4.0, 6.0, -4.0, 1.0)}   # along an axis, by order (3 and 4: near the voxel scale only)
+INC_SD = 3.8e-4                 # the incompatibility prior's standard deviation per row of inc E (strain per voxel^2, at
+                                # voxel_scale 1; MONSTR-MACE's s_E = 1 / INC_SD^2)
 STRAIN_SMOOTH2_SD = 3.8e-4      # standard deviation of the strain's second difference (smooth_order=2), at voxel_scale 1: the
                                 # Ni-Cu-Al spheres' strength with the first-order prior's noise and less bias (2026-10-25)
 JOINT_CG_ITERS = 60             # conjugate-gradient iterations of the joint (volumes + global) step
@@ -763,7 +766,7 @@ class TomoFit:
     def __init__(self, fit, proj, V, E, weights=None, smooth_sd=STRAIN_SMOOTH_SD, density_smooth=False, elastic=None,
                  eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, support=False, precond='fft', density_prior='qggmrf',
                  voxel_scale=1.0, traction=False, mask_method='median', mask_freeze=True, fraction=False,
-                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=1):
+                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=1, inc_sd=None):
         """traction=True adds traction-free faces to the equilibrium prior: on the voxels at the sample's
         free faces, the traction sigma . n / Young's modulus (n the outward normal) has the equilibrium prior's standard
         deviation; a face against another material is bonded and carries no condition. It is off by default: on curved,
@@ -834,9 +837,22 @@ class TomoFit:
         self.smooth_E = 0.0 if smooth_sd is None else self._smooth_vs() / smooth_sd ** 2
         # strain_prior: 'quadratic' (a Gaussian prior on neighbour differences) or 'qggmrf' (edge-preserving: the same for
         # differences well below smooth_sd, much weaker for larger jumps, so the strain may jump at material boundaries
-        # and inclusion edges; as density_prior='qggmrf' for the volume fractions; the default)
-        assert strain_prior in ('quadratic', 'qggmrf'), strain_prior
+        # and inclusion edges; as density_prior='qggmrf' for the volume fractions; the default) or 'inc' (the
+        # incompatibility prior in place of the smoothness prior; see inc_sd)
+        assert strain_prior in ('quadratic', 'qggmrf', 'inc'), strain_prior
         self.strain_prior = strain_prior
+        # inc_sd: the incompatibility prior (incompat.incompatibility). It is the sum, over the rows of inc E whose
+        # stencil lies inside the material, of (inc E / inc_sd)^2 / 2, and each shear row counts twice. With free faces
+        # and no load, a strain in equilibrium is zero exactly when its incompatibility is zero. So the prior penalizes
+        # the source of the residual stress, and it leaves the elastic response free. strain_prior='inc' uses it in
+        # place of the smoothness prior, with inc_sd INC_SD by default. With another strain_prior, a given inc_sd adds
+        # it to the smoothness prior. Its weight scales with voxel_scale^-1, as the second-order smoothness prior's.
+        if strain_prior == 'inc':
+            self.smooth_E = 0.0
+            inc_sd = INC_SD if inc_sd is None else inc_sd
+        self.inc_sd = inc_sd
+        self.inc_w = 0.0 if inc_sd is None else self.voxel_scale ** -1 / float(inc_sd) ** 2
+        self._inc_cache = None
         # the strain q-GGMRF's exponent q and threshold T (in units of smooth_sd); a smaller q or T lets the strain jump
         # more easily. Set them after construction to change them.
         self.strain_q, self.strain_T = QGGMRF_Q, QGGMRF_T
@@ -1583,7 +1599,7 @@ class TomoFit:
         quadratic prior: rho'(d) / d (the surrogate, whose weighted Laplacian at E is the prior's gradient), or with
         curvature=True the penalty's second derivative rho''(d), floored at 0, for the volume step's curvature model (the
         surrogate misstates the curvature where differences are near the threshold, and the steps then zig-zag; 2026-10-25)."""
-        if getattr(self, 'strain_prior', 'quadratic') == 'quadratic' or self.smooth_sd is None:
+        if getattr(self, 'strain_prior', 'quadratic') in ('quadratic', 'inc') or self.smooth_sd is None:
             return None
         sx = float(self.smooth_sd)
         q, T = getattr(self, 'strain_q', QGGMRF_Q), getattr(self, 'strain_T', QGGMRF_T)
@@ -1604,15 +1620,74 @@ class TomoFit:
         return out
 
     def strain_lap(self, x, wts):
-        """The strain smoothness prior's curvature (or, at x = E, its gradient) applied to x."""
+        """The strain smoothness prior's curvature (or, at x = E, its gradient) applied to x, with the incompatibility
+        prior's when it is on."""
+        if getattr(self, 'inc_w', 0.0):
+            out = self._inc_apply(x)
+            if self.smooth_E or wts is not None:
+                out = out + (self.smooth_E * self._smooth_apply(x) if wts is None else self._smooth_apply(x, wts))
+            return out * self._scale_E()
         if wts is None:
             return self.smooth_E * self._smooth_apply(x) * self._scale_E()
         return self._smooth_apply(x, wts) * self._scale_E()
+
+    def _inc_rows(self):
+        """(n, n, n, R, 6): the weight of each row of inc E in the incompatibility prior.  It is INC_NORM_WEIGHTS on
+        the rows whose stencil lies inside the material (material_voxels), and 0 elsewhere.  It is kept until the
+        material mask changes."""
+        inside = self.material_voxels()
+        if self._inc_cache is None or self._inc_cache[0] is not inside:
+            w = torch.tensor(INC_NORM_WEIGHTS, device=inside.device, dtype=self.E.dtype)
+            self._inc_cache = (inside, incompatibility_rows(inside).to(self.E.dtype) * w)
+        return self._inc_cache[1]
+
+    def _inc_apply(self, x, rows=None):
+        """The incompatibility prior's curvature (or, at x = E, its gradient) applied to x, before the prior scaling.
+        It is inc_w inc^T (W inc x), with W the row weights (_inc_rows, or rows when given)."""
+        W = self._inc_rows() if rows is None else rows
+        with torch.enable_grad():
+            return self.inc_w * torch.func.vjp(incompatibility, x)[1](W * incompatibility(x))[0]
+
+    def _inc_value(self, E):
+        """The incompatibility prior's value at E, with the prior scaling."""
+        z = (self._inc_rows() * incompatibility(E).pow(2)).double()
+        s = getattr(self, 'prior_scale', None)
+        tot = (z.sum((0, 1, 2, 4)) * s.double()).sum() if s is not None else z.sum()
+        return 0.5 * self.inc_w * float(tot)
+
+    def _inc_diag(self):
+        """Per strain component (C,): the incompatibility prior's curvature diagonal in the interior.  It is the
+        response to a unit impulse at the volume's centre with every row on, and it is computed once."""
+        if getattr(self, '_inc_diag_cache', None) is None:
+            n, C = self.E.shape[0], self.C
+            c = (n // 2,) * 3
+            rows = torch.tensor(INC_NORM_WEIGHTS, device=self.E.device, dtype=self.E.dtype).expand_as(self.E)
+            d = torch.zeros(C, device=self.E.device, dtype=self.E.dtype)
+            for k in range(C):
+                X = torch.zeros_like(self.E); X[c + (0, k)] = 1.0
+                d[k] = self._inc_apply(X, rows)[c + (0, k)]
+            self._inc_diag_cache = d
+        return self._inc_diag_cache
+
+    def _smooth_impulse(self, X):
+        """The strain smoothness and incompatibility priors' curvature applied to X, with every row on and no prior
+        scaling.  The priors' Fourier symbol (_prior_symbol) uses it."""
+        out = self.smooth_E * self._smooth_apply(X)
+        if getattr(self, 'inc_w', 0.0):
+            rows = torch.tensor(INC_NORM_WEIGHTS, device=X.device, dtype=X.dtype).expand_as(X)
+            out = out + self._inc_apply(X, rows)
+        return out
 
     def strain_diag(self, wts):
         """The diagonal of strain_lap: per unknown, the sum over its differences of the weight times its stencil
         coefficient squared (for the quadratic prior, the interior value)."""
         st = DIFFERENCE_STENCILS[getattr(self, 'smooth_order', 1)]
+        if getattr(self, 'inc_w', 0.0):
+            return self._inc_diag() * self._scale_E() + self._strain_diag_smooth(wts, st)
+        return self._strain_diag_smooth(wts, st)
+
+    def _strain_diag_smooth(self, wts, st):
+        """The smoothness prior's part of strain_diag (st: its difference stencil)."""
         if wts is None:
             return 3 * sum(c * c for c in st) * self.smooth_E * self._scale_E()
         out = torch.zeros_like(self.E)
@@ -1623,6 +1698,14 @@ class TomoFit:
         return out * self._scale_E()
 
     def _strain_prior_value(self, E):
+        """The strain smoothness prior's value at E, with the incompatibility prior's when it is on."""
+        if not getattr(self, 'inc_w', 0.0):
+            return self._smooth_prior_value(E)
+        if self.strain_prior == 'inc':
+            return self._inc_value(E)
+        return self._inc_value(E) + self._smooth_prior_value(E)
+
+    def _smooth_prior_value(self, E):
         """The strain smoothness prior's value at E."""
         s = getattr(self, 'prior_scale', None)
         per = lambda t: (t.sum((0, 1, 2, 4)) * s.double()).sum() if s is not None else t.sum()   # per material, scaled
@@ -2373,7 +2456,7 @@ class TomoFit:
             for k in range(C):
                 X = torch.zeros(n, n, n, R, C, device=V.device, dtype=V.dtype); X[c + (r, k)] = 1.0
                 s_r = 1.0 if getattr(self, 'prior_scale', None) is None else float(self.prior_scale[r])
-                resp = s_r * (2 * self.lam_E * X + self.smooth_E * self._smooth_apply(X))
+                resp = s_r * (2 * self.lam_E * X + self._smooth_impulse(X))
                 if self.elastic is not None:
                     resp = resp + self.eq_w * torch.func.vjp(div, X)[1](div(X))[0]
                 resp = torch.roll(resp[..., r, :], shifts=tuple(-v for v in c), dims=(0, 1, 2)).double()
@@ -2456,7 +2539,7 @@ class TomoFit:
                 for k in range(C):
                     X = torch.zeros(n, n, n, R, C, device=V.device, dtype=V.dtype); X[c + (r, k)] = 1.0
                     s_r = 1.0 if getattr(self, 'prior_scale', None) is None else float(self.prior_scale[r])
-                    resp = s_r * (2 * self.lam_E * X + self.smooth_E * self._smooth_apply(X))
+                    resp = s_r * (2 * self.lam_E * X + self._smooth_impulse(X))
                     if self.elastic is not None:
                         resp = resp + self.eq_w * torch.func.vjp(div, X)[1](div(X))[0]
                     resp = torch.roll(resp[..., r, :], shifts=tuple(-v for v in c), dims=(0, 1, 2)).double()
@@ -4078,7 +4161,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, kappa_prior=None, support=False, ray_mask=None, precond='fft',
            density_prior='qggmrf', voxel_scale=1.0, kernel_values=None, traction=False,
            smooth_sd=STRAIN_SMOOTH_SD, mask_method='median', mask_freeze=True, fraction=False, normalize=True, free_lattice=True,
-           strain_prior='qggmrf', smooth_order=1,
+           strain_prior='qggmrf', smooth_order=1, inc_sd=None,
            eq_stencil='corner',
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
@@ -4094,7 +4177,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     spectrum is pinned at one wavelength to its warm-up value, which removes the density-spectrum scale trade-off.
     normalize=True (the default) removes it instead by the volume fractions: each material's full level (full_level) is
     set to 1 at the start and after every volume step (normalize_fractions), without fraction's bound at 1; use it
-    without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit); smooth_order: its differences, first (1) or second (2) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
+    without anchor_scale. strain_prior: 'qggmrf' (the default), 'quadratic' or 'inc' (TomoFit), and inc_sd the incompatibility prior's standard deviation (TomoFit); smooth_order: its differences, first (1) or second (2) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
     (TomoFit.free_lattice), as the default zero_mean_step='full' needs.
     inflation is the variance inflation of the counts (count correlation; it scales the contamination thresholds);
     density_smooth adds the density smoothness prior. weights (views, C) select the strain model (None: a scalar
@@ -4337,7 +4420,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
                  cg_iters=cg_iters, support=support, precond=precond, density_prior=density_prior,
                  voxel_scale=voxel_scale, traction=traction, smooth_sd=smooth_sd, mask_method=mask_method,
                  mask_freeze=mask_freeze, fraction=fraction, eq_stencil=eq_stencil, normalize=normalize,
-                 strain_prior=strain_prior, smooth_order=smooth_order)
+                 strain_prior=strain_prior, smooth_order=smooth_order, inc_sd=inc_sd)
     if texture_knots > 1:
         tf.set_texture_basis(texture_knots)
     if texture_voxels is not None:                       # (smooth_sd, ridge_sd) of the per-voxel texture's prior
