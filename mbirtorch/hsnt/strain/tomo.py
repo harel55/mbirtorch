@@ -102,6 +102,7 @@ EIGEN_MIN_PIECE = 64            # eigenstrain_step: separate pieces of the stiff
                                 # cube: 536 islands with 768 voxels in all), and a sphere of radius 4 voxels (about 270)
                                 # is kept. A fraction of the largest piece would drop small spheres next to a big part.
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
+EIGEN_MAP_DTYPE = 'float64'     # eigenstrain_step: the elastic solves' precision (TomoFit.eigen_map_dtype; 'float32' is faster)
 STRESSFN_TRACTION_SD = 1e-3     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus); 1e-5 stalls the inner solve
 STRESSFN_MULTIPLIER = True     # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
 STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only the diagonal of Phi) instead of all six entries
@@ -3086,7 +3087,7 @@ class TomoFit:
     def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS):
         """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by `iters`
         conjugate-gradient iterations on the normal equations from zero. Zero when T is zero."""
-        A = lambda c: emap.apply(basis.apply(c)); At = lambda g: basis.adjoint(emap.adjoint(g))
+        A = lambda c: emap.apply(basis.apply(c)).double(); At = lambda g: basis.adjoint(emap.adjoint(g).double())
         c = torch.zeros(basis.shape(), device=T.device, dtype=torch.float64)
         r = At(T); d = r.clone(); rr = float((r * r).sum())
         for _ in range(iters):
@@ -3694,14 +3695,15 @@ class TomoFit:
             self._warn_touching([w > 0 for w in ws])
             basis = CoarseBasis(V.shape[0], spacing, device=V.device)
             options = getattr(self, 'eigen_map_options', None) or {}
-            maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL, **options)
+            mdt = getattr(torch, getattr(self, 'eigen_map_dtype', None) or EIGEN_MAP_DTYPE)
+            maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL, **dict(dict(dtype=mdt), **options))
                     if bool((w > 0).any()) else None for r, w in enumerate(ws)]
             shape = (R,) + tuple(basis.shape())
             zero_strain = lambda: torch.zeros(V.shape[:3] + (6,), device=V.device, dtype=torch.float64)
             zero_coef = lambda: torch.zeros(basis.shape(), device=V.device, dtype=torch.float64)
-            A = lambda c: _stack_blocks([zero_strain() if emap is None else emap.apply(basis.apply(c[r]))
+            A = lambda c: _stack_blocks([zero_strain() if emap is None else emap.apply(basis.apply(c[r])).double()
                                        for r, emap in enumerate(maps)], -2)
-            At = lambda g: _stack_blocks([zero_coef() if emap is None else basis.adjoint(emap.adjoint(g[..., r, :].double()))
+            At = lambda g: _stack_blocks([zero_coef() if emap is None else basis.adjoint(emap.adjoint(g[..., r, :].double()).double())
                                         for r, emap in enumerate(maps)])
             if state is not None and tuple(state['c'].shape) == shape:
                 c = state['c']
