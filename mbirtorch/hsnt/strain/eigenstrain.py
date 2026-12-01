@@ -19,6 +19,7 @@ import math
 import time
 import warnings
 
+import numpy as np
 import torch
 
 CG_ITERS = 2000            # conjugate-gradient iterations of each elastic solve, at most
@@ -273,15 +274,70 @@ class EigenstrainMap:
         self.fine = _Level(self.w, self.lam, self.mu)                        # the operator, in dtype
         self.mg_dtype = mg_dtype
         self.levels = [_Level(self.w.to(mg_dtype), self.lam, self.mu)]       # the multigrid hierarchy, in mg_dtype
-        while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
-            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, mg_dtype, self.device, fused))
-        if coarse_direct and len(self.levels) > 1:
-            self._coarse_inverse(self.levels[-1])
+        self._hierarchy(coarse_direct)
         self.graph, self._graph = graph, None
         self._warm = {}
         self._span = []                                    # warm start 'span': past solutions u and their K u
         self.last_iters = {}
         self.stats = dict(solves=0, iters=0, seconds=0.0)   # all solves of this map: count, CG iterations, seconds
+
+    def _coarsen(self, levels, coarse_direct):
+        """Appends the coarse grids to the multigrid hierarchy levels (a list that holds its finest grid)."""
+        while levels[-1].n % 2 == 0 and levels[-1].n > MG_COARSEST:
+            levels.append(_StencilLevel(levels[-1].K, levels[-1].n // 2, self.mg_dtype, self.device, self.fused))
+        if coarse_direct and len(levels) > 1:
+            self._coarse_inverse(levels[-1])
+
+    def _level_on(self, box, keep):
+        """The finest multigrid grid of one piece: the stiffness of the elements in box (three slices) times keep
+        (the piece's elements, as 0 or 1), in mg_dtype."""
+        L = self.levels[0]
+        return _Level(L.w[box] * keep, L.lam, L.mu)
+
+    def _hierarchy(self, coarse_direct):
+        """Builds the multigrid: coarse grids below self.levels for a body (w > 0) in one piece, or, for a body in
+        several separate pieces, one hierarchy for each piece on a cube around it (self._pieces). Pieces are separate
+        when they share no node. The coarse grids of one hierarchy over all pieces would span the gaps between them,
+        and the solves would then need several times more iterations (four times, for three blocks one voxel apart)."""
+        from scipy import ndimage
+        self._pieces = None
+        n, step = self.n, 1                                       # the side of a piece's cube is a multiple of step
+        while n % 2 == 0 and n > MG_COARSEST:
+            n, step = n // 2, 2 * step
+        lab, k = ndimage.label((self.w > 0).cpu().numpy(), structure=np.ones((3, 3, 3)))
+        if k <= 1 or step == 1:
+            self._coarsen(self.levels, coarse_direct)
+            return
+        self._pieces = []
+        for p, box in enumerate(ndimage.find_objects(lab)):
+            extent = max(max(s.stop - s.start for s in box), 2 * MG_COARSEST)   # so that the cube can be coarsened
+            side = min(step * -(-extent // step), self.n)
+            start = [min(max(s.start - (side - (s.stop - s.start)) // 2, 0), self.n - side) for s in box]
+            box = tuple(slice(a, a + side) for a in start)
+            keep = torch.as_tensor(lab[box] == p + 1, device=self.device, dtype=self.mg_dtype)
+            levels = [self._level_on(box, keep)]
+            self._coarsen(levels, coarse_direct)
+            nodes = torch.zeros(side + 1, side + 1, side + 1, device=self.device, dtype=self.mg_dtype)
+            for (a, b, c) in _CORNERS:                            # the piece's nodes
+                nodes[a:a + side, b:b + side, c:c + side] = torch.maximum(nodes[a:a + side, b:b + side, c:c + side],
+                                                                         keep)
+            self._pieces.append(dict(box=tuple(slice(a, a + side + 1) for a in start), nodes=nodes[..., None],
+                                     levels=levels))
+
+    def _multigrid(self):
+        """True when the solves are preconditioned by multigrid V-cycles (not by Jacobi)."""
+        return len(self.levels) > 1 or self._pieces is not None
+
+    def _vcycle_all(self, r):
+        """One V-cycle for K x = r (r in mg_dtype): on the one hierarchy, or on each piece's own hierarchy, with
+        Jacobi on the nodes of no piece."""
+        if self._pieces is None:
+            return _vcycle(self.levels, 0, r, self.fused)
+        z = r / self.levels[0].diag
+        for p in self._pieces:
+            box, m = p['box'], p['nodes']
+            z[box] = z[box] * (1 - m) + _vcycle(p['levels'], 0, r[box] * m, self.fused) * m
+        return z
 
     def _coarse_inverse(self, L):
         """Sets L.inv, the pseudo-inverse of the coarsest grid's operator L (float64), which then replaces the coarsest
@@ -345,7 +401,7 @@ class EigenstrainMap:
 
     def _precondition(self, r):
         """A multigrid V-cycle when the grid can be coarsened, Jacobi otherwise."""
-        if len(self.levels) == 1:
+        if not self._multigrid():
             return r / self.diag
         if self.graph and r.is_cuda:
             if self._graph is None:
@@ -354,16 +410,17 @@ class EigenstrainMap:
                 self._graph_in.copy_(r)
                 self._graph.replay()
                 return self._graph_out.clone()
-        return _vcycle(self.levels, 0, r.to(self.mg_dtype), self.fused).to(r.dtype)
+        return self._vcycle_all(r.to(self.mg_dtype)).to(r.dtype)
 
     def _capture(self, r):
         """Records the V-cycle as a CUDA graph (self._graph), which replays it without launching each kernel from
         Python. It needs a V-cycle without host synchronizations, so coarse_direct must be on. Sets self._graph to
         False, with a warning, when the recording fails."""
         def cycle(x):
-            return _vcycle(self.levels, 0, x.to(self.mg_dtype), self.fused).to(x.dtype)
+            return self._vcycle_all(x.to(self.mg_dtype)).to(x.dtype)
         why = None
-        if getattr(self.levels[-1], 'inv', None) is None:
+        hierarchies = [p['levels'] for p in self._pieces] if self._pieces else [self.levels]
+        if any(getattr(levels[-1], 'inv', None) is None for levels in hierarchies):
             why = 'the coarsest grid is not solved directly (coarse_direct is off or the grid is too large)'
         else:
             try:
@@ -398,13 +455,13 @@ class EigenstrainMap:
             if rr <= self.tol ** 2 * f2:
                 break
             if not rz > 0:
-                if len(self.levels) == 1:
+                if not self._multigrid():
                     break
                 warnings.warn('EigenstrainMap: the multigrid preconditioner broke down (it is not positive definite '
                               'for this body), so the elastic solves of this map continue with Jacobi preconditioning. '
                               'The strains are the same to the solver tolerance, but these solves take several times '
                               'longer. Lower MG_OMEGA in mbirtorch.hsnt.strain.eigenstrain if this warning repeats.')
-                self.levels = self.levels[:1]
+                self.levels, self._pieces = self.levels[:1], None
                 z = self._precondition(r); d = z.clone(); rz = float((r * z).sum())
                 continue
             q = self._K(d); a = rz / float((d * q).sum())
@@ -515,7 +572,7 @@ class _FieldLevel:
     the typical stiffness lambda + 2 mu that sets the ridge."""
 
     def __init__(self, lamw, muw, ref):
-        self.lamw, self.muw = lamw, muw
+        self.lamw, self.muw, self.ref = lamw, muw, ref
         n = lamw.shape[0]; self.n = n
         around = torch.zeros(n + 1, n + 1, n + 1, device=lamw.device, dtype=lamw.dtype)
         for (a, b, c) in _corners(around):
@@ -554,15 +611,16 @@ class BondedEigenstrainMap(EigenstrainMap):
         self.diag = self.fine.diag
         self.mg_dtype = mg_dtype
         self.levels = [_FieldLevel(lamw.to(mg_dtype), muw.to(mg_dtype), ref)]
-        while self.levels[-1].n % 2 == 0 and self.levels[-1].n > MG_COARSEST:
-            self.levels.append(_StencilLevel(self.levels[-1].K, self.levels[-1].n // 2, mg_dtype, self.device, fused))
-        if coarse_direct and len(self.levels) > 1:
-            self._coarse_inverse(self.levels[-1])
+        self._hierarchy(coarse_direct)
         self.graph, self._graph = graph, None
         self._warm = {}
         self._span = []
         self.last_iters = {}
         self.stats = dict(solves=0, iters=0, seconds=0.0)
+
+    def _level_on(self, box, keep):
+        L = self.levels[0]
+        return _FieldLevel(L.lamw[box] * keep, L.muw[box] * keep, L.ref)
 
     def _K(self, u):
         return self.fine.K(u)

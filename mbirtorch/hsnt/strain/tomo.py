@@ -97,6 +97,10 @@ EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried befor
 EIGEN_LINE_MAX = 2.0            # eigenstrain_step: the longest step the parabola's minimizer may give
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
+EIGEN_MIN_PIECE = 64            # eigenstrain_step: separate pieces of the stiff voxels with fewer voxels carry no stiffness
+                                # and no strain. Pieces of a few voxels are noise in the volume fractions (the measured Fe
+                                # cube: 536 islands with 768 voxels in all), and a sphere of radius 4 voxels (about 270)
+                                # is kept. A fraction of the largest piece would drop small spheres next to a big part.
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
 STRESSFN_TRACTION_SD = 1e-3     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus); 1e-5 stalls the inner solve
 STRESSFN_MULTIPLIER = True     # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
@@ -3189,7 +3193,8 @@ class TomoFit:
         """One Gauss-Newton step of the strain parametrized by a stress function on cubic B-splines `spacing` voxels
         apart over the whole grid (stressfn.StressFunctionMap): the stress is in equilibrium inside the sample by
         construction (with the attribute stressfn_match, on the eigenstrain's body: voxels filled at least
-        EIGEN_MIN_FILL of the median, the largest connected piece, stiffness weighted by the fill), and a penalty
+        EIGEN_MIN_FILL of the median, connected pieces of at least EIGEN_MIN_PIECE voxels, stiffness weighted by the
+        fill), and a penalty
         (STRESSFN_TRACTION_SD) on the traction at the surface (plane-fit normals) makes the
         surface free of traction. The sample's shape and holes need no special treatment. Use it like
         eigenstrain_step (the same ridge and line search, no elastic solves). Returns the Newton decrement per
@@ -3520,34 +3525,41 @@ class TomoFit:
             return lambda r: _stack_blocks([smap.fft_apply(inv, r[k]) for k, (smap, inv) in enumerate(zip(maps, invs))])
         return make
 
-    def _largest_piece(self, w, material=0):
-        """The stiffness weights w (n, n, n) kept only on their largest face-connected piece. A piece that touches no
-        other stiff voxel floats free: its rigid motions make the elastic problem singular and the solves fail
-        (2026-11-30, the measured Fe cube). Warns once with the number of voxels that lose their stiffness."""
+    def _sizeable_pieces(self, w, material=0):
+        """The stiffness weights w (n, n, n) kept only on their face-connected pieces of at least EIGEN_MIN_PIECE voxels
+        (or the attribute eigen_min_piece). Each kept piece is a free body of its own. Smaller pieces are dropped,
+        because islands of a few voxels in the fitted volume fractions made the elastic solves fail (2026-11-30, the
+        measured Fe cube). Warns once with the number of voxels and pieces dropped."""
         from scipy import ndimage
         m = (w > 0).cpu().numpy()
         lab, n_lab = ndimage.label(m)
         if n_lab <= 1:
             return w
-        sizes = np.bincount(lab.ravel())[1:]
-        keep = torch.as_tensor(lab == (1 + int(np.argmax(sizes))), device=w.device)
-        dropped = int(m.sum() - keep.sum())
+        min_piece = getattr(self, 'eigen_min_piece', None)
+        min_piece = EIGEN_MIN_PIECE if min_piece is None else int(min_piece)
+        sizes = np.bincount(lab.ravel())
+        small = sizes < min_piece
+        small[0] = True                                           # the voxels of no piece
+        if not small[1:].any():
+            return w
+        keep = torch.as_tensor(~small[lab], device=w.device)
+        dropped, n_dropped = int(sizes[1:][small[1:]].sum()), int(small[1:].sum())
         warned = getattr(self, '_warned_pieces', None) or set()  # the materials already warned about
         if material not in warned:
             self._warned_pieces = warned | {material}
             who = ('the union of the materials: ' if material == 'union' else f'material {material}: ') if self.R > 1 else ''
-            print(f'WARNING: {who}the eigenstrain\'s stiffness is kept only on the sample\'s largest connected piece: {dropped} '
-                  f'voxels in {n_lab - 1} separate pieces get no stiffness and no strain from the eigenstrain (their '
-                  f'strain is zero), because a free-floating piece makes the elastic solves fail. The fit is otherwise '
-                  f'unchanged. If such pieces are real sample parts, raise EIGEN_MIN_FILL or check the volume fractions.',
-                  flush=True)
+            print(f'WARNING: {who}{dropped} voxels in {n_dropped} separate pieces of fewer than {min_piece} voxels get no '
+                  f'stiffness and no strain from the eigenstrain (their strain is zero), because such small islands '
+                  f'make the elastic solves fail. The {n_lab - n_dropped} larger pieces are kept, each as a free body, '
+                  f'and the fit is otherwise unchanged. If the small pieces are real sample parts, lower eigen_min_piece '
+                  f'(EIGEN_MIN_PIECE) or check the volume fractions.', flush=True)
         return w * keep
 
-    def _stiffness_weights(self, own_all, largest=True):
+    def _stiffness_weights(self, own_all, drop_small=True):
         """Each material's stiffness weights for the eigenstrain map (and for stressfn_match), a list of (n, n, n), from
         the material's own voxels own_all (n, n, n, R): its volume fraction over its median on those voxels, clipped to
-        [0, 1], zero below EIGEN_MIN_FILL, and kept only on its largest connected piece (with largest=False, on all of
-        its pieces)."""
+        [0, 1], zero below EIGEN_MIN_FILL, and kept only on its connected pieces of at least EIGEN_MIN_PIECE voxels
+        (with drop_small=False, on all of its pieces)."""
         ws = []
         for r in range(own_all.shape[-1]):
             own = own_all[..., r]
@@ -3555,14 +3567,14 @@ class TomoFit:
             typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
             fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
             w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
-            ws.append(self._largest_piece(w, r) if largest else w)   # islands would make the elastic problem singular
+            ws.append(self._sizeable_pieces(w, r) if drop_small else w)   # tiny islands make the elastic solves fail
         return ws
 
     def _bonded_fills(self, own_all):
         """The materials' fills (R, n, n, n) for the bonded maps: each material's stiffness weights (_stiffness_weights,
-        on all its pieces), kept only on the largest connected piece of their union."""
-        ws = torch.stack(self._stiffness_weights(own_all, largest=False))
-        keep = self._largest_piece(ws.sum(0), 'union') > 0
+        on all its pieces), kept only on the connected pieces of their union with at least EIGEN_MIN_PIECE voxels."""
+        ws = torch.stack(self._stiffness_weights(own_all, drop_small=False))
+        keep = self._sizeable_pieces(ws.sum(0), 'union') > 0
         return ws * keep
 
     def _bonded(self):
