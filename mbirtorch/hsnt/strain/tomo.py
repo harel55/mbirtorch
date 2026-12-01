@@ -4170,6 +4170,8 @@ class TomoFit:
 
 
 IC_START_A0 = 1e-5              # warmup: the Ikeda-Carpenter kernel's starting slowing-down time constant (Angstrom)
+IC_START_A1 = None              # warmup: its starting slowing-down time per Angstrom of wavelength; None takes the warm-up's
+                                # resolution[1]. A start of a0 = a1 = 0 sits on their bounds (2026-12-01: the kernel trap)
 IC_START_LAM_R = 0.1            # warmup: its starting storage-share wavelength (Angstrom)
 IC_START_TS = 0.02              # warmup: its starting storage decay length (Angstrom)
 UNTYPED_LATTICES = ('fcc', 'bcc')  # warmup: the lattice types searched for a material with no given type (user 2026-11-22:
@@ -4349,7 +4351,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
                 texture_basis=TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
                 else texture_knots ** 3)
     g = torch.zeros(M.n_global, device=device, dtype=torch.float64)
-    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, resolution[0], IC_START_A0, resolution[1], IC_START_LAM_R, IC_START_TS, 0.0, 0.0],
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, resolution[0], IC_START_A0, resolution[1] if IC_START_A1 is None else IC_START_A1,
+                                               IC_START_LAM_R, IC_START_TS, 0.0, 0.0],
                                               dtype=torch.float64)
     if kernel_values is not None:                       # a calibrated kernel, held fixed
         kv = torch.as_tensor(np.asarray(kernel_values, dtype=np.float64), device=device)
