@@ -302,6 +302,32 @@ def test_project_equilibrium():
     torch.testing.assert_close(tf._project_equilibrium(P, mask), P, rtol=0, atol=1e-12)
 
 
+def test_eq_operator_matches_per_call():
+    """The volume step's equilibrium operator (TomoFit._eq_operator), with its surface geometry computed once, gives
+    the same values as the equilibrium prior's gradient computed from scratch at each call, and the compiled operator
+    (eq_compile) agrees to rounding."""
+    import torch
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+
+    n = 10
+    tf = object.__new__(TomoFit)
+    tf.R, tf.C, tf.elastic, tf.eq_stencil, tf.D = 1, 6, [(1.0, 0.3)], 'corner', None
+    tf.traction, tf.traction_model, tf.traction_sd, tf.eq_sd = True, 'planefit', 1e-4, 1e-5
+    tf.eq_w = 2.0
+    ins = torch.zeros(n, n, n, dtype=torch.bool); ins[2:8, 2:8, 3:7] = True
+    tf.V = ins.to(torch.float64)[..., None]
+    tf.E = torch.zeros(n, n, n, 1, 6, dtype=torch.float64)
+    tf.mask_freeze, tf._mask = True, ins[..., None]
+    mask = tf._eq_mask()
+    g = torch.Generator().manual_seed(4)
+    X = 1e-3 * torch.randn(n, n, n, 1, 6, generator=g, dtype=torch.float64)
+    ref = tf.eq_w * torch.func.vjp(lambda Y: tf._eq_residual(Y, mask), X)[1](tf._eq_residual(X, mask))[0]
+    tf.eq_compile = False
+    assert torch.equal(tf._eq_operator(mask)(X), ref)
+    tf.eq_compile = True
+    torch.testing.assert_close(tf._eq_operator(mask)(X), ref, rtol=1e-10, atol=1e-10 * float(ref.abs().max()))
+
+
 def test_eq_stencil_both_sees_oblique_patterns():
     """eq_stencil='both' adds the central stencil's residual to the corner stencil's: an oblique strain pattern near
     the voxel scale, which the corner stencil barely sees, gets a much larger equilibrium residual."""
@@ -2968,6 +2994,27 @@ def test_lean_syncs_matches_default(case, dtype, monkeypatch):
     fit.data_loss()
     del M.band
     assert built == [1]
+
+
+@pytest.mark.parametrize('case', ['powder', 'views', 'field', 'anisotropic', 'floor'])
+@pytest.mark.parametrize('dtype', [torch.float64, torch.float32])
+def test_shared_window_matches_lean_syncs(case, dtype, monkeypatch):
+    """FitB.shared_window (one window per material for every chunk of a pass, with its fixed parts kept across chunks)
+    gives lean_syncs' spectra, losses, ray systems, global systems, global gradient and lattice search, to rounding,
+    and the deviance_compile option agrees with them as well when a GPU is present."""
+    from mbirtorch.hsnt.strain import model
+    monkeypatch.setattr(model, 'WINDOW_PLAN_MAX_RATIO', math.inf)
+    fit = _lean_fit(case, dtype)
+    fit.lean_syncs = True
+    ref = _lean_outputs(fit)
+    fit.shared_window = True
+    fit.deviance_compile = True
+    got = _lean_outputs(fit)
+    assert getattr(fit, '_window_starts', None) is not None
+    tol = 1e-10 if dtype == torch.float64 else 1e-5
+    for k in ref:
+        a, b = ref[k].double(), got[k].double()
+        assert torch.allclose(a, b, rtol=tol, atol=tol * float(a.abs().max())), k
 
 
 # test_lean_syncs_volume_step runs in float32, the model's default dtype. The variants' models agree to float32 rounding,

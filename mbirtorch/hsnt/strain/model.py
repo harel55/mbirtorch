@@ -1475,8 +1475,8 @@ class Hybrid2:
         the same window."""
         key = (r, id(g), g._version, id(plan.start), plan.width, self.dt, A is None, A6 is None)
         memo = getattr(self, "_shared_memo", None)
-        if memo is None or memo[0] != (id(g), g._version, self.dt):
-            memo = self._shared_memo = ((id(g), g._version, self.dt), {})
+        if memo is None or memo[0][0] is not g or memo[0][1:] != (g._version, self.dt):      # g is held: its id stays unique
+            memo = self._shared_memo = ((g, g._version, self.dt), {})
         kept = memo[1].get(key)
         if kept is not None:
             return kept
@@ -1491,7 +1491,7 @@ class Hybrid2:
         below = (torch.arange(Kf, device=k0.device)[None, :] < k0[:, None]).double()           # (n_e, Kf)
         lw = lam[idx]
         parts = dict(base=(((1 - t) * h) @ below).to(dt), Bq=((t * h)[:, None] * lam[None, :] * below),
-                     idx=idx, valid=valid, below=below, lw=lw, h=h, t=t,
+                     idx=idx, valid=valid, below=below, lw=lw, h=h, t=t, start=k0,  # start: held, so that its id stays unique
                      off0=(e[:, None] - lw + 0.5 * self.hf).to(dt)[None], e=e)
         parts["Bqd"] = parts["Bq"].to(dt)
         if A is not None:

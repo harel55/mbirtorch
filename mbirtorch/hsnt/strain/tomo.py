@@ -127,6 +127,8 @@ BOUND_CG_ITERS = 300            # ... conjugate-gradient iterations of each solv
 BOUND_CG_TOL = 1e-6             # ... the solves stop at this relative residual
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
+CG_DEVICE_SCALARS = False       # volume_step: keep the conjugate gradients' step lengths on the GPU (TomoFit.cg_device_scalars)
+CG_CURVATURE_FLOOR = 1e-30      # volume_step's conjugate gradients: the smallest curvature d . H d a step length divides by
 EQ_COMPILE = False              # volume_step: compile the equilibrium prior's operator by torch.compile (TomoFit.eq_compile)
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
                                 # of the stress RMS on the material's surface voxels (the plane-fit traction of the weld
@@ -1500,6 +1502,26 @@ class TomoFit:
         self.last_cg_residual = math.sqrt(max(rz, 0.0) / rz0)
         return xV, xE
 
+    def _cg_on_device(self, H, prec, lam_, dV_, dE_, xV, xE, rV, rE, zV, zE, dV, dE):
+        """Runs the volume step's conjugate-gradient iterations (cg_iters) with their step lengths kept on the device,
+        so that the host never waits for the GPU inside the loop (cg_device_scalars, CG_DEVICE_SCALARS). It updates
+        xV, xE, rV and rE in place, as the loop in volume_step does, and returns the last r . z as a Python float.
+        An iteration whose r . z is not positive (converged exactly, or NaN) leaves every vector as it is. The results
+        differ from volume_step's loop at the level of rounding."""
+        rz = (rV * zV).sum() + (rE * zE).sum()
+        for _ in range(self.cg_iters):
+            hV, hE = H(dV, dE)
+            hV = hV + lam_ * dV_ * dV; hE = hE + lam_ * dE_ * dE
+            live = rz > 0
+            a = torch.where(live, rz / ((dV * hV).sum() + (dE * hE).sum()).clamp_min(CG_CURVATURE_FLOOR), 0.0)
+            xV += a * dV; xE += a * dE; rV -= a * hV; rE -= a * hE
+            zV, zE = prec(rV, rE)
+            rz_new = (rV * zV).sum() + (rE * zE).sum()
+            b = torch.where(live, rz_new / torch.where(live, rz, 1.0), 0.0)
+            dV, dE = zV + b * dV, zE + b * dE
+            rz = torch.where(live, rz_new, rz)
+        return float(rz)
+
     def _run_probes(self, H, prec, proj_E, fE, wts, evidence, H_data=None):
         """Random sign probes z of the strain block of the volume step's curvature H, each solved H y = z. With evidence,
         each material's trace of L H^-1 (L: the smoothness prior's curvature at unit scale) for evidence_update; with an
@@ -2236,8 +2258,11 @@ class TomoFit:
                     xV, xE, rV, rE = x0V.clone(), x0E.clone(), bV - hV, bE - hE
                     zV, zE = prec(rV, rE)
             dV, dE = zV.clone(), zE.clone()
-            rz = float((rV * zV).sum() + (rE * zE).sum())
-            for _ in range(self.cg_iters):
+            if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS):
+                rz = self._cg_on_device(H, prec, lam_, dV_, dE_, xV, xE, rV, rE, zV, zE, dV, dE)
+            else:
+                rz = float((rV * zV).sum() + (rE * zE).sum())
+            for _ in range(0 if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS) else self.cg_iters):
                 if not rz > 0:                   # converged exactly (or NaN): the next update would divide by zero (q1377)
                     break
                 hV, hE = H(dV, dE)
