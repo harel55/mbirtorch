@@ -29,7 +29,10 @@ STIFFNESS_RIDGE = 1e-9     # a ridge on every displacement, relative to the typi
 GAUSS = 0.5 / math.sqrt(3.0)   # the 2-point Gauss rule's offsets from the element centre, in voxel units
 MG_COARSEST = 4            # multigrid: the grid is halved while it has an even side of more than this many voxels
 MG_SMOOTH = 2              # multigrid: damped-Jacobi sweeps before and after each coarse-grid correction
-MG_OMEGA = 0.6             # multigrid: the Jacobi damping
+MG_OMEGA = 0.6             # multigrid: the Jacobi damping, at most (each grid lowers it as MG_SMOOTH_MAX requires)
+MG_SMOOTH_MAX = 1.5        # multigrid: each grid's damping times the largest eigenvalue of D^-1 K stays below this; above
+#                            2 the sweeps amplify some error and the preconditioner is not positive definite
+MG_POWER_ITERS = 30        # multigrid: power iterations for each grid's largest eigenvalue of D^-1 K
 PROBE_COLORS = 3           # CoarseBasis.column_norms: coefficients this many grid points apart are probed together
 MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on the coarsest grid
 STENCIL_OFFSETS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]  # a coarse node's neighbours
@@ -241,13 +244,28 @@ def _vcycle(levels, i, r, fused=None):
             q = L.K(d); a = rz / float((d * q).sum()); x = x + a * d; res = res - a * q
             z = res / L.diag; rz_new = float((res * z).sum()); d = z + (rz_new / rz) * d; rz = rz_new
         return x
-    x = MG_OMEGA * r / L.diag
+    omega = getattr(L, 'omega', MG_OMEGA)
+    x = omega * r / L.diag
     for _ in range(MG_SMOOTH - 1):
-        x = x + MG_OMEGA * (r - L.K(x)) / L.diag
+        x = x + omega * (r - L.K(x)) / L.diag
     x = x + _prolong(_vcycle(levels, i + 1, _restrict(r - L.K(x), fused), fused), fused)
     for _ in range(MG_SMOOTH):
-        x = x + MG_OMEGA * (r - L.K(x)) / L.diag
+        x = x + omega * (r - L.K(x)) / L.diag
     return x
+
+
+def _damping(L):
+    """The Jacobi damping of grid L: MG_OMEGA, lowered so that it times the largest eigenvalue of D^-1 K (by
+    MG_POWER_ITERS power iterations) stays below MG_SMOOTH_MAX. Rough bodies, such as fits of measured samples, need
+    the lower damping."""
+    gen = torch.Generator(device=L.diag.device).manual_seed(0)
+    x = torch.randn(L.diag.shape[:3] + (3,), device=L.diag.device, dtype=L.diag.dtype, generator=gen)
+    lam = 0.0
+    for _ in range(MG_POWER_ITERS):
+        y = L.K(x) / L.diag
+        lam = max(lam, float((x * L.diag * y).sum() / (x * L.diag * x).sum()))
+        x = y / y.norm()
+    return min(MG_OMEGA, MG_SMOOTH_MAX / lam) if lam > 0 else MG_OMEGA
 
 
 class EigenstrainMap:
@@ -285,6 +303,8 @@ class EigenstrainMap:
         """Appends the coarse grids to the multigrid hierarchy levels (a list that holds its finest grid)."""
         while levels[-1].n % 2 == 0 and levels[-1].n > MG_COARSEST:
             levels.append(_StencilLevel(levels[-1].K, levels[-1].n // 2, self.mg_dtype, self.device, self.fused))
+        for L in levels[:-1]:                                     # the grids that smooth
+            L.omega = _damping(L)
         if coarse_direct and len(levels) > 1:
             self._coarse_inverse(levels[-1])
 
@@ -460,7 +480,7 @@ class EigenstrainMap:
                 warnings.warn('EigenstrainMap: the multigrid preconditioner broke down (it is not positive definite '
                               'for this body), so the elastic solves of this map continue with Jacobi preconditioning. '
                               'The strains are the same to the solver tolerance, but these solves take several times '
-                              'longer. Lower MG_OMEGA in mbirtorch.hsnt.strain.eigenstrain if this warning repeats.')
+                              'longer. Lower MG_SMOOTH_MAX in mbirtorch.hsnt.strain.eigenstrain if this warning repeats.')
                 self.levels, self._pieces = self.levels[:1], None
                 z = self._precondition(r); d = z.clone(); rz = float((r * z).sum())
                 continue
