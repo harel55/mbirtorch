@@ -3644,11 +3644,23 @@ class TomoFit:
                   f'(EIGEN_MIN_PIECE) or check the volume fractions.', flush=True)
         return w * keep
 
+    @staticmethod
+    def _support(fill, sd):
+        """The support of a solid material as stiffness weights (n, n, n) of 0 or 1: the voxels whose volume fraction
+        over its median (fill), smoothed by a Gaussian of SD sd voxels, exceeds EIGEN_MIN_FILL, with the enclosed holes
+        filled. Use it (the attribute eigen_support = sd) when the sample is solid and the fitted volume fractions are
+        noisy: the noise then makes a porous elastic body, whose solves converge slowly."""
+        from scipy import ndimage
+        smooth = ndimage.gaussian_filter(fill.detach().cpu().numpy(), sd)
+        solid = ndimage.binary_fill_holes(smooth > EIGEN_MIN_FILL)
+        return torch.as_tensor(solid, device=fill.device, dtype=fill.dtype)
+
     def _stiffness_weights(self, own_all, drop_small=True):
         """Each material's stiffness weights for the eigenstrain map (and for stressfn_match), a list of (n, n, n), from
         the material's own voxels own_all (n, n, n, R): its volume fraction over its median on those voxels, clipped to
         [0, 1], zero below EIGEN_MIN_FILL, and kept only on its connected pieces of at least EIGEN_MIN_PIECE voxels
-        (with drop_small=False, on all of its pieces)."""
+        (with drop_small=False, on all of its pieces). With the attribute eigen_support (a smoothing SD in voxels), the
+        weights are the material's support instead (_support)."""
         ws = []
         for r in range(own_all.shape[-1]):
             own = own_all[..., r]
@@ -3656,6 +3668,9 @@ class TomoFit:
             typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
             fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
             w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
+            sd = getattr(self, 'eigen_support', None)
+            if sd:                                                # a solid body: its support, at full stiffness
+                w = self._support(fill, float(sd))
             ws.append(self._sizeable_pieces(w, r) if drop_small else w)   # tiny islands make the elastic solves fail
         return ws
 
