@@ -55,6 +55,9 @@ DENSITY_SMOOTH_REL = 0.2        # the density smoothness prior's standard deviat
 CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
+INNER_STEPS = 1                 # Gauss-Newton steps on the rays' quadratic model per full evaluation (TomoFit.inner_steps)
+INNER_ACCEPT_RATIO = 0.5        # inner_steps > 1: a full step is kept after one evaluation when the objective falls by at
+#                                 least this fraction of the quadratic model's predicted decrease; else the line search
 RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
@@ -824,6 +827,12 @@ class TomoFit:
         # test how much of a strain error comes from errors in the volume fractions
         self.hold_volume = False
         self.cg_iters = cg_iters
+        # inner_steps K: each volume step and coefficient step forms the rays' gradients and Fisher blocks once, then
+        # takes K Gauss-Newton steps on the quadratic model they define, and then evaluates the objective. The inner
+        # steps need projections and priors only, and they do not evaluate the spectra. K = 1 is the plain
+        # Gauss-Newton step. inner_accept_ratio: with K > 1, a full step is kept after that one evaluation when the
+        # objective falls by at least this fraction of the model's prediction. None always runs the full line search.
+        self.inner_steps, self.inner_accept_ratio = INNER_STEPS, INNER_ACCEPT_RATIO
         self.damp = 1e-3
         self.last_step_se = float('inf')     # the last volume step's RMS in standard errors (_step_se), for a stopping rule
         self.last_line = None                # the last volume step's line search: step length and curvature ratio
@@ -1944,16 +1953,19 @@ class TomoFit:
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
         self.last_diagonal = (dV_, dE_)                                            # for AndersonMixing's scale
 
-        def H_data(xV, xE):                                                        # the data's curvature alone
-            z = self._fwd(xV, E * xV[..., None] + V[..., None] * xE, trace=self.anisotropic)
+        def H_data(xV, xE, at=None):                                               # the data's curvature alone
+            Vc, Ec = (V, E) if at is None else at          # the volumes where the product V E is linearized
+            z = self._fwd(xV, Ec * xV[..., None] + Vc[..., None] * xE, trace=self.anisotropic)
             y = torch.einsum('pab,pb->pa', Ffull, torch.cat(z, 1))
             bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)
-            return bW + (E * bU).sum(-1), V[..., None] * bU
+            return bW + (Ec * bU).sum(-1), Vc[..., None] * bU
 
-        def H_full(xV, xE):
-            hV, hE = H_data(xV, xE)
-            return ((hV + self.dens_lap(xV, wts)) * free,
-                    (hE + 2 * self.lam_E * xE * self._scale_E() + self.strain_lap(xE, cwts) + eq(xE)) * fE)
+        def H_full(xV, xE, at=None, weights=None):
+            # at: the volumes (V, E) of an inner step; weights: the prior weights and free densities there
+            wts_, cwts_, free_ = (wts, cwts, free) if weights is None else weights
+            hV, hE = H_data(xV, xE, at)
+            return ((hV + self.dens_lap(xV, wts_)) * free_,
+                    (hE + 2 * self.lam_E * xE * self._scale_E() + self.strain_lap(xE, cwts_) + eq(xE)) * fE)
 
         evidence_due = (getattr(self, 'prior_scaling', 'fixed') == 'evidence'
                         and getattr(self, '_volume_steps', 0) - getattr(self, '_last_evidence_step', 0) >= getattr(self, 'evidence_every', EVIDENCE_EVERY)
@@ -1989,39 +2001,48 @@ class TomoFit:
                 else:
                     self._run_probes(H, prec, proj_E, fE, cwts, evidence_due, Hd)
                 probes_due = False
-            bV, bE = -gV * free, proj_E(-gE * fE)
-            xV, xE = torch.zeros_like(V), torch.zeros_like(E)
-            rV, rE = bV.clone(), bE.clone()
-            zV, zE = prec(rV, rE)
-            rz0 = float((rV * zV).sum() + (rE * zE).sum())
-            warm = self._prev_step if (self.cg_warm and self._prev_step is not None and self._prev_step[0].shape == V.shape) else None
-            if warm is not None:
-                x0V, x0E = warm[0] * free, proj_E(warm[1] * fE)
-                hV, hE = H(x0V, x0E)
-                hV = hV + lam_ * dV_ * x0V; hE = hE + lam_ * dE_ * x0E
-                if float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())) < 0:
-                    xV, xE, rV, rE = x0V.clone(), x0E.clone(), bV - hV, bE - hE
-                    zV, zE = prec(rV, rE)
-            dV, dE = zV.clone(), zE.clone()
-            rz = float((rV * zV).sum() + (rE * zE).sum())
-            for _ in range(self.cg_iters):
-                if not rz > 0:                   # converged exactly (or NaN): the next update would divide by zero (q1377)
-                    break
-                hV, hE = H(dV, dE)
-                hV = hV + lam_ * dV_ * dV; hE = hE + lam_ * dE_ * dE
-                a = rz / max(float((dV * hV).sum() + (dE * hE).sum()), 1e-30)
-                xV += a * dV; xE += a * dE; rV -= a * hV; rE -= a * hE
+            def cg(bV, bE, H, free, warm):
+                # Preconditioned conjugate gradients on H x = b (with the damping); returns x, the residual and r^T z
+                xV, xE = torch.zeros_like(V), torch.zeros_like(E)
+                rV, rE = bV.clone(), bE.clone()
                 zV, zE = prec(rV, rE)
-                rz_new = float((rV * zV).sum() + (rE * zE).sum())
-                dV, dE = zV + (rz_new / rz) * dV, zE + (rz_new / rz) * dE; rz = rz_new
+                rz0 = float((rV * zV).sum() + (rE * zE).sum())
+                if warm is not None:
+                    x0V, x0E = warm[0] * free, proj_E(warm[1] * fE)
+                    hV, hE = H(x0V, x0E)
+                    hV = hV + lam_ * dV_ * x0V; hE = hE + lam_ * dE_ * x0E
+                    if float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())) < 0:
+                        xV, xE, rV, rE = x0V.clone(), x0E.clone(), bV - hV, bE - hE
+                        zV, zE = prec(rV, rE)
+                dV, dE = zV.clone(), zE.clone()
+                rz = float((rV * zV).sum() + (rE * zE).sum())
+                for _ in range(self.cg_iters):
+                    if not rz > 0:               # converged exactly (or NaN): the next update would divide by zero (q1377)
+                        break
+                    hV, hE = H(dV, dE)
+                    hV = hV + lam_ * dV_ * dV; hE = hE + lam_ * dE_ * dE
+                    a = rz / max(float((dV * hV).sum() + (dE * hE).sum()), 1e-30)
+                    xV += a * dV; xE += a * dE; rV -= a * hV; rE -= a * hE
+                    zV, zE = prec(rV, rE)
+                    rz_new = float((rV * zV).sum() + (rE * zE).sum())
+                    dV, dE = zV + (rz_new / rz) * dV, zE + (rz_new / rz) * dE; rz = rz_new
+                return xV, xE, rV, rE, rz, rz0
+
+            bV, bE = -gV * free, proj_E(-gE * fE)
+            warm = self._prev_step if (self.cg_warm and self._prev_step is not None and self._prev_step[0].shape == V.shape) else None
+            xV, xE, rV, rE, rz, rz0 = cg(bV, bE, H, free, warm)
             dec = float(-(gV * free * xV).sum() - (gE * fE * xE).sum())            # Newton decrement^2 (deviance)
             l0 = self.loss(mask=mask)
             lean = self.lean_passes
 
-            if getattr(self, 'hard_equilibrium', False) and self.elastic is not None:
+            hard_eq = getattr(self, 'hard_equilibrium', False) and self.elastic is not None
+            if hard_eq:
                 if self._eq_residual_rms(E, mask) > HARD_EQ_TOL:          # the current strain, once (then it stays)
                     E = self._project_equilibrium(E, mask); self.E = E
                 xE = self._project_equilibrium(xE, mask)                    # the update, so every trial stays in it
+            pred = None                          # the quadratic model's predicted decrease over the inner steps
+            if int(getattr(self, 'inner_steps', 1) or 1) > 1:
+                xV, xE, pred = self._inner_steps(V, E, xV, xE, G, Ffull, mask, fE, proj_E, eq, H_full, cg, hard_eq)
 
             def at(alpha, beta=0.0):
                 Vn, En = V + alpha * xV, E + alpha * xE
@@ -2046,13 +2067,23 @@ class TomoFit:
             # The Gauss-Newton model predicts the parabola l0 - alpha dec + alpha^2 dec / 2; where the true curvature
             # along the step is larger (strain enters through the edges, not log-linearly), the full step overshoots
             # and the iterates zig-zag (2026-10-23: successive strain steps had cosine -0.94)
-            tried = keep_best({1.0: at(1.0), 0.5: at(0.5)})
-            l1, lh = tried[1.0][0], tried[0.5][0]
-            c = 2.0 * (l1 - 2.0 * lh + l0); b = (l1 - l0) - c
-            self.last_line = dict(curvature_ratio=(2.0 * c / dec) if dec > 0 else None,
-                                  cg_residual=math.sqrt(max(rz, 0.0) / rz0) if rz0 > 0 else None,
-                                  cg_plain_residual=math.sqrt(float((rV ** 2).sum() + (rE ** 2).sum())
-                                                              / max(float((bV ** 2).sum() + (bE ** 2).sum()), 1e-300)))
+            first = at(1.0)
+            line = dict(cg_residual=math.sqrt(max(rz, 0.0) / rz0) if rz0 > 0 else None,
+                        cg_plain_residual=math.sqrt(float((rV ** 2).sum() + (rE ** 2).sum())
+                                                    / max(float((bV ** 2).sum() + (bE ** 2).sum()), 1e-300)))
+            ratio = getattr(self, 'inner_accept_ratio', None)
+            if pred is not None:
+                line['inner_predicted'] = pred; line['inner_actual'] = l0 - first[0]
+            if pred is not None and ratio is not None and pred > 0 and l0 - first[0] >= ratio * pred:
+                # the inner steps' full step does what the model predicted: kept after this one evaluation
+                self.last_line = dict(line, curvature_ratio=None, inner_accepted=True)
+                tried = {1.0: first}
+                c = 0.0
+            else:
+                tried = keep_best({1.0: first, 0.5: at(0.5)})
+                l1, lh = tried[1.0][0], tried[0.5][0]
+                c = 2.0 * (l1 - 2.0 * lh + l0); b = (l1 - l0) - c
+                self.last_line = dict(line, curvature_ratio=(2.0 * c / dec) if dec > 0 else None)
             if c > 0:
                 a_star = min(max(-b / (2.0 * c), LINE_ALPHA_RANGE[0]), LINE_ALPHA_RANGE[1])
                 if all(abs(a_star - k) > 1e-3 for k in tried):
@@ -2111,6 +2142,60 @@ class TomoFit:
             self.damp *= 10
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _quadratic_model(self, V, E, G, F, mask):
+        """Returns the change of the rays' quadratic model (gradient G and Fisher blocks F, formed at the volumes V, E)
+        from V, E to a function of the volumes. That function returns the model's data change plus the priors, and
+        the rays' change of (W, U) and the projected trace."""
+        def model(Vk, Ek):
+            z = torch.cat(self._fwd(Vk - V, Vk[..., None] * Ek - V[..., None] * E, trace=self.anisotropic), 1)
+            data = float((G * z).sum(dtype=torch.float64)) + 0.5 * float(torch.einsum('pa,pab,pb->', z, F, z))
+            return data + self.prior(Vk, Ek, mask), z
+        return model
+
+    def _inner_steps(self, V, E, xV, xE, G, F, mask, fE, proj_E, eq, H_full, cg, hard_eq):
+        """The volume step's Gauss-Newton steps 2..inner_steps on the rays' quadratic model, from the first step x.
+        Each inner step takes the model's gradient at its start, solves for its step with the volume step's
+        conjugate gradients, and picks a step length on the model. The rays' F and G stay as formed at V, E, and
+        the product V E is linearized afresh at each inner step. Returns the total step and the model's predicted
+        decrease. When the first step does not lower the model, it returns x unchanged and None."""
+        R = self.R
+        model = self._quadratic_model(V, E, G, F, mask)
+        s0 = self.prior(V, E, mask)                                  # the model at V, E: the data change is zero
+
+        def search(Vk, Ek, sk, dV, dE):
+            # the model at step lengths 1 and 1/2 and the parabola's minimizer; returns the best, or None
+            trial = lambda al: (lambda Vn, En: (model(Vn, En), Vn, En))((Vk + al * dV).clamp(0, self.v_max), Ek + al * dE)
+            tried = {1.0: trial(1.0), 0.5: trial(0.5)}
+            m1, mh = tried[1.0][0][0], tried[0.5][0][0]
+            c = 2.0 * (m1 - 2.0 * mh + sk); b = (m1 - sk) - c
+            if c > 0:
+                a_star = min(max(-b / (2.0 * c), LINE_ALPHA_RANGE[0]), LINE_ALPHA_RANGE[1])
+                if all(abs(a_star - k) > 1e-3 for k in tried):
+                    tried[a_star] = trial(a_star)
+            (s, z), Vn, En = min(tried.values(), key=lambda t: t[0][0])
+            return (Vn, En, s, z) if s < sk else None
+
+        found = search(V, E, s0, xV, xE)
+        if found is None:
+            return xV, xE, None
+        Vk, Ek, sk, z = found
+        for _ in range(int(self.inner_steps) - 1):
+            g = G + torch.einsum('pab,pb->pa', F, z)                 # the model's ray gradient at Vk, Ek
+            bW, bU = self._back(g[:, :R], g[:, R:2 * R], g[:, 2 * R:] if self.anisotropic else None)
+            wts, swts, cwts = self._dens_wts(Vk), self._strain_wts(Ek), self._strain_wts(Ek, curvature=True)
+            gV = bW + (Ek * bU).sum(-1) + self.dens_lap(Vk, wts)
+            gE = Vk[..., None] * bU + 2 * self.lam_E * Ek * self._scale_E() + self.strain_lap(Ek, swts) + eq(self._elastic(Ek))
+            free = self._free_density(Vk, gV) & (not getattr(self, 'hold_volume', False))
+            H = lambda a_, b_, at=(Vk, Ek), w_=(wts, cwts, free): (lambda h: (h[0], proj_E(h[1])))(H_full(a_, b_, at, w_))
+            dV, dE = cg(-gV * free, proj_E(-gE * fE), H, free, None)[:2]
+            if hard_eq:
+                dE = self._project_equilibrium(dE, mask)
+            found = search(Vk, Ek, sk, dV, dE)
+            if found is None:
+                break
+            Vk, Ek, sk, z = found
+        return Vk - V, Ek - E, s0 - sk
 
     def free_lattice(self, rel=FREE_LATTICE_RANGE):
         """Let the global step fit each material's lattice parameter, within rel of its current value either way. Use
@@ -2738,34 +2823,51 @@ class TomoFit:
         r = -g_c; z = r if Minv is None else Minv(r); dd = z.clone()
         rz = float((r * z).sum()); rr0 = float((r * r).sum()); rr = rr0
         trace = [] if getattr(self, 'coef_cg_trace', False) else None
-        for _ in range(cg_iters):
-            if not rz > 0 or rr <= 1e-12 * rr0:
-                break
-            q, Jd, Pd = H(dd); a = rz / float((dd * q).sum())
-            x = x + a * dd; Jx = Jx + a * Jd
-            if P is not None:
-                Px = Px + a * Pd
-            r = r - a * q; z = r if Minv is None else Minv(r)
-            rz_new = float((r * z).sum()); beta = rz_new / rz
-            dd = z + beta * dd; rz = rz_new; rr = float((r * r).sum())
-            if trace is not None:
-                trace.append((math.sqrt(rr / max(rr0, 1e-300)), float(-(g_c * x).sum()), a, beta))
+        K = int(getattr(self, 'inner_steps', 1) or 1)
+        for k in range(K):
+            # Inner step k: the strain is linear in the coefficients, so the model is exactly quadratic and its
+            # gradient at c + x is -r. Each inner step restarts the conjugate gradients from that gradient.
+            if k > 0:
+                z = r if Minv is None else Minv(r); dd = z.clone(); rz = float((r * z).sum())
+            for _ in range(cg_iters):
+                if not rz > 0 or rr <= 1e-12 * rr0:
+                    break
+                q, Jd, Pd = H(dd); a = rz / float((dd * q).sum())
+                x = x + a * dd; Jx = Jx + a * Jd
+                if P is not None:
+                    Px = Px + a * Pd
+                r = r - a * q; z = r if Minv is None else Minv(r)
+                rz_new = float((r * z).sum()); beta = rz_new / rz
+                dd = z + beta * dd; rz = rz_new; rr = float((r * r).sum())
+                if trace is not None:
+                    trace.append((math.sqrt(rr / max(rr0, 1e-300)), float(-(g_c * x).sum()), a, beta))
         dec = float(-(g_c * x).sum())
         s0 = 0.0 if shift is None else shift
         pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
         Qx = Q(x) if Q is not None else None
         pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         obj = lambda al: float(self.data_loss(V, Jc + al * Jx)) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
-        l0 = obj(0.0)                                             # at the current coefficients (the first step leaves the warm-up's strain)
-        tried = {al: obj(al) for al in EIGEN_LINE_ALPHAS}
-        l1, lh = tried[1.0], tried[0.5]
-        cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
-        if cc_ > 0:
-            a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
-            if all(abs(a_star - k) > 1e-3 for k in tried):
-                tried[a_star] = obj(a_star)
+        ratio = getattr(self, 'inner_accept_ratio', None) if K > 1 else None
+        if ratio is not None and self._is_synced() and torch.equal(self.E, Jc):
+            # the data loss at the current state, which _data_system's pass summed (no extra pass)
+            l0 = float(self.data_loss()) + ridge * float((c ** 2).sum()) + pen(0.0)
+        else:
+            l0 = obj(0.0)                                         # at the current coefficients (the first step leaves the warm-up's strain)
+        pred = 0.5 * float((-g_c * x).sum() + (r * x).sum())      # the quadratic model's decrease at x
+        first = obj(EIGEN_LINE_ALPHAS[0])
+        if ratio is not None and pred > 0 and l0 - first >= ratio * pred:
+            tried = {EIGEN_LINE_ALPHAS[0]: first}                 # the model's prediction holds: no line search
+        else:
+            tried = {al: (first if al == EIGEN_LINE_ALPHAS[0] else obj(al)) for al in EIGEN_LINE_ALPHAS}
+            l1, lh = tried[1.0], tried[0.5]
+            cc_ = 2.0 * (l1 - 2.0 * lh + l0); b_ = (l1 - l0) - cc_
+            if cc_ > 0:
+                a_star = min(max(-b_ / (2 * cc_), 0.05), 2.0)
+                if all(abs(a_star - k) > 1e-3 for k in tried):
+                    tried[a_star] = obj(a_star)
         alpha, l_best = min(tried.items(), key=lambda kv: kv[1])
-        self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)))
+        self.last_eigen = dict(alpha=alpha, decrement=dec, cg_residual=math.sqrt(max(rr, 0) / max(rr0, 1e-300)),
+                               predicted=pred)
         if trace is not None:
             self.last_eigen['cg_trace'] = trace
         if l_best < l0:
