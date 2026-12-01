@@ -90,8 +90,8 @@ EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried befor
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
-STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus)
-STRESSFN_MULTIPLIER = False    # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
+STRESSFN_TRACTION_SD = 1e-3     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus); 1e-5 stalls the inner solve
+STRESSFN_MULTIPLIER = True     # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
 STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only the diagonal of Phi) instead of all six entries
 STRESSFN_PRECOND = 'diag'       # stressfn_step: the conjugate gradients' preconditioner: 'none', 'diag' (the curvature's
                                 # approximate diagonal) or 'fft' (the inverse of the stress function's normal operator)

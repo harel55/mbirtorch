@@ -161,6 +161,7 @@ def test_two_material_step_descends_and_gradient(kind):
         step = lambda: tf.eigenstrain_step(SPACING_EIGEN, cg_iters=CG_ITERS)
     else:
         tf.stressfn_smooth_sd = SMOOTH_SD
+        tf.stressfn_multiplier = False    # the objective below is the plain penalty (no multiplier shift)
         st = _stressfn_ops(tf)
         step = lambda: tf.stressfn_step(SPACING_STRESSFN, cg_iters=CG_ITERS)
     with torch.no_grad():                         # the fit's strain at the coefficients, so the step's gradient is there
