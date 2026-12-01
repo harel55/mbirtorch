@@ -985,9 +985,13 @@ class TomoFit:
         differences between the voxels on either side, averaged over the four pairs around the corner: it sees
         patterns that alternate along one axis; patterns alternating along two or three axes stay invisible, as the
         hourglass modes of one-point finite elements) or 'both' (the two stencils' residuals together: the corner
-        stencil barely sees oblique patterns near the voxel scale, which the central one sees; 2026-11-28)."""
+        stencil barely sees oblique patterns near the voxel scale, which the central one sees; 2026-11-28) or
+        'backward' (at the voxels, backward differences: the transpose of the incompatibility prior's forward
+        differences, so that a strain with no incompatibility that is in equilibrium inside and free of traction is
+        zero. Use it with strain_prior='inc'. The other stencils leave compatible strains that alternate along two
+        or three axes invisible to both priors, and noise then fills them; 2026-12-01)."""
         self.fit = fit
-        assert eq_stencil in ('central', 'corner', 'both'), eq_stencil
+        assert eq_stencil in ('central', 'corner', 'both', 'backward'), eq_stencil
         self.eq_stencil = eq_stencil
         self.v_max = VOLUME_FRACTION_MAX if fraction else float('inf')
         # normalize=True (implied by fraction=True): each volume step ends with normalize_fractions, which fixes the
@@ -2229,13 +2233,19 @@ class TomoFit:
     @staticmethod
     def _stencil_mask(inside, stencil):
         """(n, n, n, R): where the equilibrium prior applies with stencil 'central' (voxels whose six neighbours hold
-        the material) or 'corner' (corners whose eight surrounding voxels hold it)."""
+        the material), 'corner' (corners whose eight surrounding voxels hold it) or 'backward' (voxels whose three
+        low-side neighbours hold it)."""
         m = inside.clone()
         if stencil == 'corner':
             for shift in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)):
                 m &= torch.roll(inside, tuple(-v for v in shift), (0, 1, 2))
             for d in range(3):
                 m.narrow(d, m.shape[d] - 1, 1).zero_()
+            return m
+        if stencil == 'backward':
+            for d in range(3):
+                m &= torch.roll(inside, 1, d)
+                m.narrow(d, 0, 1).zero_()
             return m
         for d in range(3):
             m &= torch.roll(inside, 1, d) & torch.roll(inside, -1, d)
@@ -2583,14 +2593,17 @@ class TomoFit:
         return torch.stack(out, -2)
 
     def _divergence(self, E, mask, stencil=None):
-        """div(sigma) / Young's modulus on the mask, (n, n, n, R, 3), by stencil ('central' or 'corner'; eq_stencil by
+        """div(sigma) / Young's modulus on the mask, (n, n, n, R, 3), by stencil ('central', 'corner' or 'backward'; eq_stencil by
         default); volume axes (y, x, z), E in COMPONENTS order."""
         out = []
-        if (stencil or getattr(self, 'eq_stencil', 'central')) == 'corner':
+        stencil = stencil or getattr(self, 'eq_stencil', 'central')
+        if stencil == 'corner':
             def D(a, ax):                       # at the corner on the high side of each voxel (see __init__)
                 f = torch.roll(a, -1, ax) - a
                 o1, o2 = (d for d in range(3) if d != ax)
                 return 0.25 * (f + torch.roll(f, -1, o1) + torch.roll(f, -1, o2) + torch.roll(f, (-1, -1), (o1, o2)))
+        elif stencil == 'backward':             # minus the transpose of the incompatibility prior's forward differences
+            D = lambda a, ax: a - torch.roll(a, 1, ax)
         else:
             D = lambda a, ax: 0.5 * (torch.roll(a, -1, ax) - torch.roll(a, 1, ax))
         for r, (Em, nu) in enumerate(self.elastic):

@@ -5414,3 +5414,37 @@ def test_incompatibility_transpose():
     y = torch.randn(9, 10, 11, 2, 6, generator=g, dtype=torch.float64)
     a, b = float((incompatibility(x) * y).sum()), float((x * incompatibility_T(y)).sum())
     assert abs(a - b) < 1e-12 * abs(a)
+
+
+def test_backward_equilibrium_sees_compatible_alternating_strains():
+    """Compatible strains that alternate from voxel to voxel (the symmetric gradient of a checkerboard displacement)
+    have no incompatibility. The corner equilibrium stencil misses those alternating along two or three axes, and the
+    backward stencil sees every one of them."""
+    import itertools
+    from mbirtorch.hsnt.strain.incompat import incompatibility, symmetric_gradient
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    n = 12
+    tf = object.__new__(TomoFit)
+    tf.elastic = [(211e9, 0.29)]
+    inside = torch.zeros(n, n, n, 1, dtype=torch.bool); inside[2:9, 2:9, 2:9] = True
+    i = torch.arange(n)
+    missed = {'corner': 0, 'backward': 0}
+    for pat in itertools.product((0, 1), repeat=3):
+        if pat == (0, 0, 0):
+            continue
+        s = ((-1.0) ** (pat[0] * i[:, None, None] + pat[1] * i[None, :, None] + pat[2] * i[None, None, :])).double()
+        for a in range(3):
+            u = torch.zeros(n, n, n, 3, dtype=torch.float64); u[..., a] = s
+            E = symmetric_gradient(u)[:, :, :, None, :]
+            assert float(incompatibility(E).abs().max()) < 1e-12
+            for st in missed:
+                missed[st] += float(tf._divergence(E, TomoFit._stencil_mask(inside, st), st).abs().max()) == 0.0
+    assert missed['corner'] > 0 and missed['backward'] == 0, missed
+
+
+def test_volume_step_with_inc_prior_backward_equilibrium():
+    """A volume step with the incompatibility prior and the backward equilibrium stencil lowers the objective."""
+    a = _volume_step_fit(strain_prior='inc', eq_stencil='backward')
+    l0 = a.loss()
+    u, d = a.volume_step()
+    assert math.isfinite(u) and d > 0 and a.loss() < l0, (u, d, l0, a.loss())
