@@ -89,6 +89,9 @@ EIGEN_RIDGE_SD = 1e-2           # eigenstrain_step: the eigenstrain coefficients
 EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried before the parabola's minimizer
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
                                 # and no strain (as in the strain priors' masks); nearly empty voxels slow the elastic solves
+EIGEN_STIFFNESS = 'fill'        # eigenstrain_step: the stiffness of a voxel above the minimum fill: 'fill' (its fill,
+                                # clipped to [0, 1]) or 'ramp' (rises from 0 at the minimum fill to 1 at a full voxel)
+EIGEN_BASIS = 'linear'          # eigenstrain_step: the interpolation of the eigenstrain grid, 'linear' or 'cubic'
 EIGEN_SOLVE_TOL = 1e-5          # eigenstrain_step: the elastic solves' relative tolerance
 STRESSFN_TRACTION_SD = 1e-5     # stressfn_step: the traction allowed on the sample's surface (units of Young's modulus)
 STRESSFN_MULTIPLIER = False    # stressfn_step: impose the free surface by the method of multipliers instead of the penalty alone
@@ -3148,18 +3151,37 @@ class TomoFit:
                   flush=True)
         return w * keep
 
+    def _stiffness_rule(self):
+        """The eigenstrain map's stiffness rule near the surface: the minimum fill (the attribute eigen_min_fill, or
+        EIGEN_MIN_FILL when it is None) and the stiffness (the attribute eigen_stiffness, or EIGEN_STIFFNESS)."""
+        min_fill = getattr(self, 'eigen_min_fill', None)
+        kind = getattr(self, 'eigen_stiffness', None) or EIGEN_STIFFNESS
+        if kind not in ('fill', 'ramp'):
+            raise ValueError(f"eigen_stiffness must be 'fill' or 'ramp', not {kind!r}")
+        return (EIGEN_MIN_FILL if min_fill is None else float(min_fill)), kind
+
     def _stiffness_weights(self, own_all, largest=True):
         """Each material's stiffness weights for the eigenstrain map (and for stressfn_match), a list of (n, n, n), from
-        the material's own voxels own_all (n, n, n, R): its volume fraction over its median on those voxels, clipped to
-        [0, 1], zero below EIGEN_MIN_FILL, and kept only on its largest connected piece (with largest=False, on all of
-        its pieces)."""
+        the material's own voxels own_all (n, n, n, R). A voxel's fill is its volume fraction over the median on the
+        material's own voxels. The voxels filled more than the minimum fill (_stiffness_rule) carry stiffness: their
+        fill clipped to [0, 1] ('fill'), or a ramp from 0 at the minimum fill to 1 at a full voxel ('ramp'). With the
+        default rule only the material's own voxels qualify. When the attribute eigen_min_fill is set, every voxel above
+        it qualifies, so the stiffness can reach below the material mask. The weights are kept only on the largest
+        connected piece (with largest=False, on all of its pieces)."""
+        min_fill, kind = self._stiffness_rule()
         ws = []
         for r in range(own_all.shape[-1]):
             own = own_all[..., r]
             v = self.V.detach()[..., r]
             typ = v[own].median() if bool(own.any()) else torch.ones((), device=v.device, dtype=v.dtype)
             fill = v / typ.clamp_min(torch.finfo(v.dtype).tiny)
-            w = fill.clamp(0, 1) * (own & (fill > EIGEN_MIN_FILL))
+            stiff = fill > min_fill
+            if getattr(self, 'eigen_min_fill', None) is None:   # the default: only the material's own voxels
+                stiff = stiff & own
+            if kind == 'fill':
+                w = fill.clamp(0, 1) * stiff
+            else:
+                w = ((fill - min_fill) / max(1.0 - min_fill, torch.finfo(v.dtype).eps)).clamp(0, 1) * stiff
             ws.append(self._largest_piece(w, r) if largest else w)   # islands would make the elastic problem singular
         return ws
 
@@ -3179,6 +3201,10 @@ class TomoFit:
         """The materials' stiffness ratios (Young's modulus over the first material's) and Poisson's ratios, as lists."""
         return [float(Em) / float(self.elastic[0][0]) for Em, _ in self.elastic], [float(nu) for _, nu in self.elastic]
 
+    def _eigen_basis_kind(self):
+        """The interpolation of the eigenstrain grid (CoarseBasis kind): the attribute eigen_basis, or EIGEN_BASIS."""
+        return getattr(self, 'eigen_basis', None) or EIGEN_BASIS
+
     def _eigen_state(self, spacing):
         """The eigenstrain maps (one per material, None for a material with no stiff voxels), their shared basis and the
         coefficients (R, m, m, m, 6) (self._eigen), built when the masks, the spacing or (with eigen_refresh) the
@@ -3190,14 +3216,14 @@ class TomoFit:
         V, R = self.V, self.R
         own_all = self.material_voxels()
         ws = self._stiffness_weights(own_all)
-        key = (hash(own_all.cpu().numpy().tobytes()), int(spacing))
+        key = (hash(own_all.cpu().numpy().tobytes()), int(spacing), self._eigen_basis_kind(), self._stiffness_rule())
         if getattr(self, 'eigen_refresh', False):                 # the maps also follow the stiffness weights
             key = key + tuple(hash(w.cpu().numpy().tobytes()) for w in ws)
         state = getattr(self, '_eigen', None)
         if state is None or state['key'] != key:                  # new maps when the masks, the spacing or (with
             #                                                       eigen_refresh) the weights change
             self._warn_touching([w > 0 for w in ws])
-            basis = CoarseBasis(V.shape[0], spacing, device=V.device)
+            basis = CoarseBasis(V.shape[0], spacing, device=V.device, kind=self._eigen_basis_kind())
             options = getattr(self, 'eigen_map_options', None) or {}
             maps = [EigenstrainMap(w.double(), float(self.elastic[r][1]), tol=EIGEN_SOLVE_TOL, **options)
                     if bool((w > 0).any()) else None for r, w in enumerate(ws)]
@@ -3228,12 +3254,13 @@ class TomoFit:
         own_all = self.material_voxels()
         fills = self._bonded_fills(own_all)
         ratios, nus = self._stiffness()
-        key = ('bonded', hash(own_all.cpu().numpy().tobytes()), int(spacing), tuple(ratios), tuple(nus))
+        key = ('bonded', hash(own_all.cpu().numpy().tobytes()), int(spacing), tuple(ratios), tuple(nus),
+               self._eigen_basis_kind(), self._stiffness_rule())
         if getattr(self, 'eigen_refresh', False):
             key = key + (hash(fills.cpu().numpy().tobytes()),)
         state = getattr(self, '_eigen', None)
         if state is None or state['key'] != key:
-            basis = CoarseBasis(V.shape[0], spacing, device=V.device)
+            basis = CoarseBasis(V.shape[0], spacing, device=V.device, kind=self._eigen_basis_kind())
             bmap = BondedEigenstrainMap(fills.double(), ratios, nus, tol=EIGEN_SOLVE_TOL,
                                         **(getattr(self, 'eigen_map_options', None) or {}))
             shape = (R,) + tuple(basis.shape())
@@ -3269,7 +3296,9 @@ class TomoFit:
         default). With the attribute eigen_precond True, the conjugate gradients are
         preconditioned by the curvature's approximate diagonal (CoarseBasis.column_norms). The map is built once, from the volume fractions of the first step,
         unless the attribute eigen_refresh is True: then it is rebuilt whenever the volume fractions change. The attribute
-        eigen_map_options (a dict) passes speed options to EigenstrainMap. last_eigen reports the step's elastic solves,
+        eigen_map_options (a dict) passes speed options to EigenstrainMap. The attributes eigen_min_fill and
+        eigen_stiffness set the stiffness rule near the surface (_stiffness_weights), and the attribute eigen_basis sets
+        the grid's interpolation (EIGEN_BASIS). last_eigen reports the step's elastic solves,
         their conjugate-gradient iterations and seconds, and the step's seconds. Returns the
         Newton decrement per coefficient (deviance units) and the objective's decrease.
 

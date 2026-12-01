@@ -30,6 +30,7 @@ MG_COARSEST = 4            # multigrid: the grid is halved while it has an even 
 MG_SMOOTH = 2              # multigrid: damped-Jacobi sweeps before and after each coarse-grid correction
 MG_OMEGA = 0.6             # multigrid: the Jacobi damping
 PROBE_COLORS = 3           # CoarseBasis.column_norms: coefficients this many grid points apart are probed together
+CUBIC_PROBE_COLORS = 4     # ... with the cubic basis, whose coefficients reach two grid points either way
 MG_COARSE_ITERS = 10       # multigrid: Jacobi-preconditioned CG iterations on the coarsest grid
 STENCIL_OFFSETS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]  # a coarse node's neighbours
 MG_DTYPE = torch.float32   # multigrid: the preconditioner's precision (the outer conjugate gradients stay in float64)
@@ -436,19 +437,38 @@ class EigenstrainMap:
         return self._force_T(v) - g
 
 
-class CoarseBasis:
-    """An eigenstrain on a grid `spacing` voxels apart, interpolated trilinearly to every voxel: coefficients
-    (m, m, m, 6) with m = ceil((n - 1) / spacing) + 1. spacing 1 is the identity."""
+def _cubic_bspline(t):
+    """The uniform cubic B-spline at offsets t (in grid points) from its centre."""
+    a = t.abs()
+    return torch.where(a < 1, 2 / 3 - a ** 2 + a ** 3 / 2, torch.where(a < 2, (2 - a) ** 3 / 6, torch.zeros_like(a)))
 
-    def __init__(self, n, spacing, device='cpu', dtype=torch.float64):
-        self.n, self.s = n, int(spacing)
-        self.m = n if self.s == 1 else int(math.ceil((n - 1) / self.s)) + 1
+
+class CoarseBasis:
+    """An eigenstrain on a grid `spacing` voxels apart, interpolated to every voxel: coefficients (m, m, m, 6).
+    kind 'linear' interpolates trilinearly between grid points, with m = ceil((n - 1) / spacing) + 1, and spacing 1 is
+    the identity. kind 'cubic' sums tricubic B-splines centred on the grid points, with one more grid point beyond
+    each end (m two larger), so the eigenstrain and its first two derivatives are continuous. Use 'cubic' when the
+    eigenstrain varies smoothly on the scale of the grid."""
+
+    def __init__(self, n, spacing, device='cpu', dtype=torch.float64, kind='linear'):
+        if kind not in ('linear', 'cubic'):
+            raise ValueError(f"kind must be 'linear' or 'cubic', not {kind!r}")
+        self.n, self.s, self.kind = n, int(spacing), kind
+        self.m = n if self.s == 1 and kind == 'linear' else int(math.ceil((n - 1) / self.s)) + 1
+        self.offset = 0                                   # the grid position of coefficient k is k - offset
         self.device, self.dtype = device, dtype
+        if kind == 'cubic':
+            self.offset = 1; self.m += 2
+            t = torch.arange(n, device=device, dtype=dtype) / self.s + self.offset
+            self.weights = _cubic_bspline(t[:, None] - torch.arange(self.m, device=device, dtype=dtype)[None])  # (n, m)
 
     def shape(self):
         return (self.m, self.m, self.m, 6)
 
     def apply(self, c):
+        if self.kind == 'cubic':
+            W = self.weights.to(c.dtype)
+            return torch.einsum('ia,jb,kc,abcq->ijkq', W, W, W, c)
         if self.s == 1:
             return c
         span = (self.m - 1) * self.s                                # the coarse grid covers voxels 0 .. span
@@ -461,9 +481,10 @@ class CoarseBasis:
         coefficients to a field (n, n, n, ...). Coefficients PROBE_COLORS grid points apart are probed together, and
         each voxel's share goes to the nearest probed coefficient. A map that reaches past a coefficient's own support
         (such as an elastic solve) gets approximate norms, which serve a preconditioner."""
-        K = PROBE_COLORS
+        K = CUBIC_PROBE_COLORS if self.kind == 'cubic' else PROBE_COLORS
         out = torch.zeros(self.shape(), device=self.device, dtype=self.dtype)
-        t = torch.arange(self.n, device=self.device, dtype=self.dtype) / self.s       # voxel positions, in grid points
+        t = torch.arange(self.n, device=self.device, dtype=self.dtype) / self.s + self.offset   # voxel positions, in
+        #                                                                                        coefficient indices
         own = []                                          # for each colour a: the probed coefficient nearest each voxel
         for a in range(K):
             j = a + K * torch.round((t - a) / K).long()
@@ -484,6 +505,9 @@ class CoarseBasis:
         return out
 
     def adjoint(self, g):
+        if self.kind == 'cubic':
+            W = self.weights.to(g.dtype)
+            return torch.einsum('ia,jb,kc,ijkq->abcq', W, W, W, g)
         if self.s == 1:
             return g
         x0 = torch.zeros(self.shape(), device=g.device, dtype=g.dtype)
