@@ -201,3 +201,21 @@ def test_cuda_graph_v_cycle():
     a, b = plain.apply(es), graph.apply(es)
     assert graph._graph
     assert float((a - b).norm()) <= 1e-10 * float(a.norm())
+
+
+def test_compiled_stiffness_keeps_the_strains(monkeypatch):
+    """On a GPU, the compiled fine-grid stiffness products (MG_COMPILE_K) give the plain products' strains to the solver
+    tolerance, with the V-cycle as a CUDA graph as well."""
+    import pytest
+    import torch
+    import mbirtorch.hsnt.strain.eigenstrain as eig
+    if not torch.cuda.is_available():
+        pytest.skip('needs a GPU')
+    w = _box().cuda()
+    g = torch.Generator(device='cuda').manual_seed(6)
+    es = torch.randn(12, 12, 12, 6, generator=g, device='cuda', dtype=torch.float64) * (w > 0)[..., None]
+    kw = dict(tol=1e-8, coarse_direct=True, fused=True, warm='none', graph=True)
+    a = eig.EigenstrainMap(w, 0.3, **kw).apply(es)
+    monkeypatch.setattr(eig, 'MG_COMPILE_K', True)
+    b = eig.EigenstrainMap(w, 0.3, **kw).apply(es)
+    assert float((a - b).norm()) <= 1e-6 * float(a.norm())

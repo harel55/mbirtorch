@@ -48,6 +48,7 @@ MG_DIRECT_MAX = 4000       # ... only when the coarsest grid has at most this ma
 MG_DIRECT_RCOND = 1e-6     # ... the pseudo-inverse drops eigenvalues below this fraction of the largest (the rigid motions)
 MG_FUSED = False           # multigrid: apply each coarse stencil as one product over its 27 neighbours (not 27
                            # products), and move between grids by slices (not by interpolation and its gradient)
+MG_COMPILE_K = False       # on a GPU, compile the finest grids' stiffness products (EigenstrainMap._compile_fine; rounding-level)
 MG_CUDA_GRAPH = False      # multigrid: on a GPU, replay the V-cycle as a recorded CUDA graph (needs MG_COARSE_DIRECT)
 MG_GRAPH_WARMUP = 3        # ... V-cycles run on a side stream before the recording, as CUDA graphs require
 
@@ -293,11 +294,21 @@ class EigenstrainMap:
         self.mg_dtype = mg_dtype
         self.levels = [_Level(self.w.to(mg_dtype), self.lam, self.mu)]       # the multigrid hierarchy, in mg_dtype
         self._hierarchy(coarse_direct)
+        if MG_COMPILE_K and self.device.type == 'cuda':
+            self._compile_fine()
         self.graph, self._graph = graph, None
         self._warm = {}
         self._span = []                                    # warm start 'span': past solutions u and their K u
         self.last_iters = {}
         self.stats = dict(solves=0, iters=0, seconds=0.0)   # all solves of this map: count, CG iterations, seconds
+
+    def _compile_fine(self):
+        """Replaces the stiffness products of the finest grids (the solves' own and each hierarchy's first) by versions
+        compiled with torch.compile, which fuse the element strains, the stresses and their transpose (MG_COMPILE_K).
+        Call it after the hierarchy is built: the coarse grids are found from the plain products."""
+        firsts = [p['levels'][0] for p in self._pieces] if self._pieces else [self.levels[0]]
+        for L in [self.fine] + firsts:
+            L.K = torch.compile(L.K, dynamic=False)
 
     def _coarsen(self, levels, coarse_direct):
         """Appends the coarse grids to the multigrid hierarchy levels (a list that holds its finest grid)."""
