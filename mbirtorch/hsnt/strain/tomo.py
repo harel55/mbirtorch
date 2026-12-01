@@ -32,7 +32,7 @@ from .model import pinned_empty
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
-from .incompat import INC_NORM_WEIGHTS, incompatibility, incompatibility_rows
+from .incompat import INC_NORM_WEIGHTS, incompatibility, incompatibility_T, incompatibility_rows
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
@@ -2041,8 +2041,7 @@ class TomoFit:
         weight when given)."""
         W = self._inc_rows() if rows is None else rows
         w = self.inc_w if weight is None else weight
-        with torch.enable_grad():
-            return w * torch.func.vjp(incompatibility, x)[1](W * incompatibility(x))[0]
+        return w * incompatibility_T(W * incompatibility(x))
 
     def _inc_value(self, E, weight=None):
         """The incompatibility prior's value at E.  With weight given, it uses that weight in place of inc_w and no
