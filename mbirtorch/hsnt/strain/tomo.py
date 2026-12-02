@@ -4759,7 +4759,7 @@ class PriorPath:
         Returns the next stage's SD, or None when the path has ended. With rule 'paired' it may copy the pair's
         starting state into state (path.restored is then True)."""
         self.restored = False
-        rec = dict(stage=len(self.stages), smooth_sd=self.sd, branch=self.branch, heldout_deviance=float(deviance),
+        rec = dict(stage=len(self.stages), sd=self.sd, branch=self.branch, heldout_deviance=float(deviance),
                    it=int(it), iters=int(it - self.stage_start), **extra)
         self.stages.append(rec)
         if self.rule == 'sequential':
@@ -4801,7 +4801,7 @@ class PriorPath:
     @property
     def chosen_sd(self):
         """The SD of the chosen stage (None before the first stage ends)."""
-        return None if self.best is None else self.stages[self.best]['smooth_sd']
+        return None if self.best is None else self.stages[self.best]['sd']
 
     def restore(self, state):
         """End the path, and copy the chosen stage's state into state (the same tensors, in the same order as
