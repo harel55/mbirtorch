@@ -2148,7 +2148,12 @@ class TomoFit:
         with torch.no_grad():
             for sl in self.fit.chunks():
                 tot += self.fit._chunk_total(self.fit.ray_loss(sl, W[sl], eps[sl], cache, eps_all=eps).sum())
-        return all_sum_float(float(tot), V.device), W, eps
+        tot = all_sum_float(float(tot), V.device)
+        if not math.isfinite(tot):
+            _warn_once(self, 'nonfinite_loss', 'A trial state of the volumes gave a non-finite data loss (a NaN or '
+                       'infinite volume fraction or strain), so the line search rejects that trial. The fit goes on '
+                       'with a shorter step. If it recurs, look for the step that produced the non-finite values.')
+        return tot, W, eps
 
     def loss(self, V=None, E=None, mask=None):
         return self.data_loss(V, E) + self.prior(self.V if V is None else V, self.E if E is None else E, mask)
@@ -2273,6 +2278,14 @@ class TomoFit:
                 zV, zE = prec(rV, rE)
                 rz_new = float((rV * zV).sum() + (rE * zE).sum())
                 dV, dE = zV + (rz_new / rz) * dV, zE + (rz_new / rz) * dE; rz = rz_new
+            bad_V, bad_E = int((~torch.isfinite(xV)).sum()), int((~torch.isfinite(xE)).sum())
+            if bad_V or bad_E:
+                _warn_once(self, 'nonfinite_step', f'The volume step\'s solution has {bad_V} non-finite volume entries '
+                           f'and {bad_E} non-finite strain entries (preconditioned residual {rz:.3g}). They are set to '
+                           f'zero, so those voxels do not move in this step. The rest of the step is kept.')
+                xV = torch.nan_to_num(xV, nan=0.0, posinf=0.0, neginf=0.0)
+                xE = torch.nan_to_num(xE, nan=0.0, posinf=0.0, neginf=0.0)
+                self.nonfinite_step = dict(volume=bad_V, strain=bad_E, rz=float(rz))
             dec = float(-(gV * free * xV).sum() - (gE * fE * xE).sum())            # Newton decrement^2 (deviance)
             l0 = self.loss(mask=mask)
             lean = self.lean_passes
@@ -2985,7 +2998,7 @@ class TomoFit:
         r per + per - 1 (per is L for the levels and L - 1 for the intervals between them)."""
         lo, step, L = self._level_grid
         s = (E * self._view_weights()[v].to(E.dtype)).sum(-1).double()                        # (n, n, n, R)
-        t = (s - lo) / step
+        t = torch.nan_to_num((s - lo) / step, nan=0.0, posinf=float(L - 2), neginf=0.0)   # a NaN strain stays in range
         i0 = t.floor().clamp(0, L - 2)
         base = torch.arange(self.R, device=t.device) * per
         return i0.long() + base, (t - i0).to(self.V.dtype), step.to(self.V.dtype)

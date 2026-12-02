@@ -1297,8 +1297,12 @@ class Hybrid2:
         """Returns each edge's window from its extent (_edge_extent) as two long tensors k0 and k1 (n_e,). k0 is the
         window's first fine bin, and k1 is the bin just past its last. f0 is the fine grid's first wavelength."""
         Kf = self.Kf
-        lo = lo_e - 0.5 * self.hf - EDGE_SPREAD_REACH * wd
-        hi = hi_e + 0.5 * self.hf + EDGE_SPREAD_REACH * wd
+        # A non-finite extent (a trial state with a NaN or infinite strain) would make the window's index out of range,
+        # which stops the run on a GPU. It is mapped into the grid here, and the trial's loss, which is not finite,
+        # makes the line search reject it (TomoFit._loss_and_rays warns).
+        f_end = f0 + Kf * self.hf
+        lo = torch.nan_to_num(lo_e - 0.5 * self.hf - EDGE_SPREAD_REACH * wd, nan=f0, posinf=f_end, neginf=f0)
+        hi = torch.nan_to_num(hi_e + 0.5 * self.hf + EDGE_SPREAD_REACH * wd, nan=f_end, posinf=f_end, neginf=f0)
         k0 = (torch.floor((lo - f0) / self.hf) - 1).clamp(0, Kf).long()
         k1 = (torch.ceil((hi - f0) / self.hf) + 2).clamp(0, Kf).long()
         return k0, torch.maximum(k1, k0)

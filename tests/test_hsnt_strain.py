@@ -4643,3 +4643,21 @@ def test_cubic46_texture_voxels_gradient():
         fit.tex_Q = tf.texture_rays(tf.V, Tx0, fit.W)
         change = tf.texture_step()
     assert change < 0
+
+
+def test_window_bins_nonfinite_extent():
+    """A non-finite edge extent (a trial state with a NaN or infinite strain) gives window bins inside the fine grid, so
+    the window's gather cannot index out of range (q1591, q1614: a device-side assert on the GPU)."""
+    from mbirtorch.hsnt.strain.model import Hybrid2
+    lam = np.linspace(1.9, 4.41, 400)
+    M = Hybrid2(lam, np.ones_like(lam), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device='cpu')
+    f0 = float(M.lamf[0])
+    nan, inf = float('nan'), float('inf')
+    lo = torch.tensor([nan, 2.5, -inf, inf, 3.0], dtype=torch.float64)
+    hi = torch.tensor([3.0, nan, 2.6, inf, inf], dtype=torch.float64)
+    wd = torch.tensor([0.0, 0.0, 0.0, 0.0, nan], dtype=torch.float64)
+    k0, k1 = M._window_bins(lo, hi, wd, f0)
+    assert bool(((k0 >= 0) & (k0 <= M.Kf) & (k1 >= k0) & (k1 <= M.Kf)).all()), (k0, k1)
+    k0f, k1f = M._window_bins(lo[[0]].nan_to_num(2.5), hi[[0]], wd[[0]], f0)          # finite extents keep their window
+    assert 0 < int(k0f) < int(k1f) <= M.Kf
