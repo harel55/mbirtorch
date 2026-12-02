@@ -42,10 +42,14 @@ JOINT_CG_ITERS = 60             # conjugate-gradient iterations of the joint (vo
 MASK_FLOOR_REL = 0.1            # the material mask ('median'): the typical density is the median over the voxels whose
                                 # density exceeds this fraction of the maximum
 MASK_MEDIAN_REL = 0.5           # ... and the mask is the voxels whose density exceeds this fraction of it
-MASK_FILTER_SIZE = 3            # the material mask is thresholded from the volume after a median filter over cubes of
-                                # this many voxels per side (1: no filter). With 3, it removes isolated voxels and
-                                # one-voxel holes. It keeps flat gaps and walls two voxels thick or more, and channels
-                                # three voxels wide or more. It rounds edges and corners by one voxel.
+MASK_FILTERS = ('cube3', 'face7', 'off')   # TomoFit.mask_filter: the median filter of the material mask's volume.
+                                # 'cube3' (the default) takes the median over the 3 x 3 x 3 cube around each voxel. It
+                                # removes isolated voxels and one-voxel holes. It keeps flat gaps and walls two voxels
+                                # thick or more, and channels three voxels wide or more. It rounds edges and corners
+                                # by one voxel. 'face7' takes the median over the voxel and its six face neighbours. It
+                                # removes isolated voxels and one-voxel holes. It keeps two-voxel channels, one-voxel
+                                # walls and gaps, edges and corners. 'off' uses no filter.
+MASK_FILTER_SIZE = 3            # the side of the 'cube3' filter's cube, in voxels
 MASK_FILTER_SLAB = 16           # the median filter works on this many planes at a time (this bounds its temporary memory)
 OTSU_BINS = 256                 # histogram bins of the 'otsu' material mask
 EDGE_SKEW_MAX = 1.0             # edge_skew: a ray's third cumulant of strain is clamped to this many times its spread cubed
@@ -828,10 +832,13 @@ class TomoFit:
         # memory (145 of the 256^3 cube fit's bytes per voxel, q1637) and only preconditions, so the step's solution
         # differs by the conjugate gradients' path alone. Off by default.
         self.fft_single = False
-        # mask_filter_size: the material mask (material_voxels) is thresholded from the volume after a median filter
-        # over cubes of this many voxels per side (1: no filter). Without it, a speckled volume punches holes in the
-        # mask, and every hole removes the equilibrium prior from the voxels around it.
-        self.mask_filter_size = MASK_FILTER_SIZE
+        # mask_filter: the material mask (material_voxels) is thresholded from the volume after this median filter
+        # (MASK_FILTERS). Without it, a speckled volume punches holes in the mask, and every hole removes the
+        # equilibrium prior from the voxels around it.
+        self.mask_filter = 'cube3'
+        # mask_refresh: with mask_freeze, volume_step replaces a frozen mask that no longer matches the volume
+        # (refresh_mask). False keeps the first mask for the whole fit.
+        self.mask_refresh = True
         # volume_block: the volume fractions are fitted on a grid this many times coarser than the strain's (constant
         # on blocks of volume_block^3 voxels; 1: on the strain's grid). Use it with a fine grid (FineProjector), so
         # that the volume fractions keep the detector's resolution while the strain gets the finer grid. The grid
@@ -1757,7 +1764,7 @@ class TomoFit:
         if freeze and getattr(self, '_mask', None) is not None:
             return self._mask
         V = self.V if V is None else V
-        V = median_filter3(V, getattr(self, 'mask_filter_size', 1))
+        V = mask_median(V, getattr(self, 'mask_filter', 'off'))
         if method == 'max':
             m = V > 0.5 * V.amax((0, 1, 2), keepdim=True)
         else:
@@ -2435,7 +2442,8 @@ class TomoFit:
                 if getattr(self, 'normalize', False):
                     self.normalize_fractions()
                 self._volume_steps = getattr(self, '_volume_steps', 0) + 1
-                if getattr(self, 'mask_freeze', False) and self._volume_steps % MASK_CHECK_EVERY == 0:
+                if (getattr(self, 'mask_freeze', False) and getattr(self, 'mask_refresh', True)
+                        and self._volume_steps % MASK_CHECK_EVERY == 0):
                     self.last_line['remask'] = self.refresh_mask()
                 return math.sqrt(max(dec, 0.0) / (V.numel() + E.numel())), l0 - l_best
             self.damp *= 10
@@ -4685,6 +4693,28 @@ def median_filter3(V, size):
         b = min(a + MASK_FILTER_SLAB, shape[0])
         nb = [Xp[:, a + i:b + i, j:j + shape[1], k:k + shape[2]]
               for i in range(size) for j in range(size) for k in range(size)]
+        out[:, a:b] = torch.stack(nb, 0).median(0).values
+    return out.permute(1, 2, 3, 0).reshape(shape)
+
+
+def mask_median(V, kind):
+    """Return V (n0, n1, n2, ...) after the median filter kind (MASK_FILTERS) on its first three axes. Voxels beyond
+    the volume's faces repeat the face. TomoFit.material_voxels uses it before its threshold."""
+    if kind == 'off':
+        return V
+    if kind == 'cube3':
+        return median_filter3(V, MASK_FILTER_SIZE)
+    if kind != 'face7':
+        raise ValueError(f'mask_median: kind must be one of {MASK_FILTERS}, not {kind!r}')
+    shape = V.shape
+    X = V.reshape(*shape[:3], -1).permute(3, 0, 1, 2)                              # (channels, n0, n1, n2)
+    Xp = torch.nn.functional.pad(X[None], (1, 1, 1, 1, 1, 1), mode='replicate')[0]
+    out = torch.empty_like(X)
+    n1, n2 = shape[1], shape[2]
+    for a in range(0, shape[0], MASK_FILTER_SLAB):
+        b = min(a + MASK_FILTER_SLAB, shape[0])
+        nb = [Xp[:, a + 1 + i:b + 1 + i, 1 + j:1 + j + n1, 1 + k:1 + k + n2]
+              for i, j, k in ((0, 0, 0), (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1))]
         out[:, a:b] = torch.stack(nb, 0).median(0).values
     return out.permute(1, 2, 3, 0).reshape(shape)
 

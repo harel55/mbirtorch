@@ -4751,19 +4751,21 @@ def test_fft_single_preconditioner(storage, monkeypatch):
     assert rel < FFT_SINGLE_TOL, (rel, tf.fft_compact_storage)
 
 
-def test_mask_filter_keeps_real_holes():
-    """The material mask's median filter (MASK_FILTER_SIZE) removes isolated voxels and one-voxel holes, and keeps a
+@pytest.mark.parametrize('kind', ['cube3', 'face7'])
+def test_mask_filter_keeps_real_holes(kind):
+    """The material mask's median filter (TomoFit.mask_filter) removes isolated voxels and one-voxel holes, and keeps a
     ring's hole, a sealed cavity and a gap two voxels wide. A speckled volume then does not make refresh_mask replace a
-    frozen mask. The filter rounds a hole's edges and corners: a 3 x 3 channel keeps its middle cross, and a 4^3 cavity
-    keeps at least its faces' middles."""
-    from mbirtorch.hsnt.strain.tomo import TomoFit, MASK_FILTER_SIZE
+    frozen mask. 'cube3' rounds a hole's edges and corners: a 3 x 3 channel keeps its middle cross, and a 4^3 cavity
+    keeps at least its faces' middles. 'face7' keeps a 2 x 2 channel and the cavity's corners."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit
     n = 20
     tf = object.__new__(TomoFit)
-    tf.mask_method, tf.mask_freeze, tf._mask, tf.mask_filter_size = 'median', True, None, MASK_FILTER_SIZE
+    tf.mask_method, tf.mask_freeze, tf._mask, tf.mask_filter = 'median', True, None, kind
     V = torch.zeros(n, n, n, 1)
     V[2:10, 2:10, 2:10] = 1.0; V[4:8, 4:8, 4:8] = 0.0                       # a hollow box: a sealed 4^3 cavity
     V[12:18, 2:18, 2:5] = 1.0; V[14:16, 2:18, 2:5] = 0.0                      # two walls with a gap 2 voxels wide
     V[2:10, 11:18, 11:18] = 1.0; V[2:10, 13:16, 13:16] = 0.0                  # a ring (a tube) with a 3 x 3 hole
+    V[12:18, 11:18, 11:18] = 1.0; V[12:18, 13:15, 13:15] = 0.0                # a tube with a 2 x 2 hole
     truth = V[..., 0] > 0.5
     g = torch.Generator().manual_seed(0)
     speck = torch.rand(n, n, n, generator=g) < 0.03
@@ -4773,13 +4775,15 @@ def test_mask_filter_keeps_real_holes():
     assert not bool(m[5:7, 5:7, 5:7].any()) and int((~m[4:8, 4:8, 4:8]).sum()) >= 32              # the cavity
     assert not bool(m[14:16, 3:17, 2:5].any())                                                     # the gap
     assert not bool(m[2:10, 14, 13:16].any()) and not bool(m[2:10, 13:16, 14].any())               # the ring's hole
+    if kind == 'face7':
+        assert not bool(m[4:8, 4:8, 4:8].any()) and int(m[13:17, 13:15, 13:15].sum()) <= 2         # corners, 2 x 2
     tf._mask, tf.V = None, V
     clean = tf.material_voxels()[..., 0]                                     # frozen from the clean volume
     off = float((m ^ clean).float().mean())
-    tf.mask_filter_size, tf._mask, tf.V = 1, None, Vs                        # without the filter, the speckle stays
+    tf.mask_filter, tf._mask, tf.V = 'off', None, Vs                         # without the filter, the speckle stays
     raw = float((tf.material_voxels()[..., 0] ^ truth).float().mean())
     assert off < 0.003 and raw > 0.02, (off, raw)
-    tf.mask_filter_size, tf._mask, tf.V = MASK_FILTER_SIZE, clean[..., None].clone(), Vs
+    tf.mask_filter, tf._mask, tf.V = kind, clean[..., None].clone(), Vs
     assert tf.refresh_mask() == []
 
 
