@@ -932,7 +932,13 @@ def _speedups_off(obj):
     if fit is not obj:
         obj.fft_compact = False
         obj.spread_grouped = False
+        obj.eq_compile = False
+        obj.cg_device_scalars = False
+        obj.eigen_map_dtype = 'float64'
     fit.lean_syncs = False
+    fit.shared_window = False
+    fit.deviance_compile = False
+    fit.global_settle = False
     fit.closed_form_strain = False
     fit.lean_passes = False
     fit.fisher_rays = 0
@@ -1439,7 +1445,8 @@ def _fisher_distance(a, b):
 
 @pytest.fixture(scope='module')
 def option_default():
-    """The default run of _option_run, with the hard tau floor (see _option_tests_hard_tau_floor)."""
+    """The run of _option_run with every option off (the plain global step, _speedups_off), with the hard tau floor
+    (see _option_tests_hard_tau_floor). The other tests compare each option's run with it."""
     from mbirtorch.hsnt.strain import model
     soft = model.IC_TAU_SOFT_FLOOR
     model.IC_TAU_SOFT_FLOOR = False
@@ -1466,7 +1473,10 @@ def _decreasing(losses):
 
 def test_global_options_off_by_default(option_default):
     """The global step's speed options are off on a new FitB, and setting them to off gives the default steps exactly."""
-    fit = _fisher_fit(OPTION_TEST_RAYS)
+    from mbirtorch.hsnt.strain.model import FitB
+    M = _fisher_fit(OPTION_TEST_RAYS).M
+    fit = FitB(M, torch.ones(1, M.K, dtype=torch.float64), torch.zeros(M.n_global, dtype=torch.float64),
+               torch.ones(1, 1, dtype=torch.float64), torch.zeros(1, M.K, dtype=torch.float64))
     assert (fit.global_settle, fit.global_batched, fit.global_subset_grad, fit.global_cache, fit.fisher_dtype,
             fit.global_chunk_rays) == (False, False, False, False, None, None)
     off, losses, _ = _option_run(global_settle=False, global_batched=False, global_subset_grad=False,
@@ -3060,6 +3070,8 @@ def test_shared_window_matches_lean_syncs(case, dtype, monkeypatch):
     monkeypatch.setattr(model, 'WINDOW_PLAN_MAX_RATIO', math.inf)
     fit = _lean_fit(case, dtype)
     fit.lean_syncs = True
+    fit.shared_window = False
+    fit.deviance_compile = False
     ref = _lean_outputs(fit)
     fit.shared_window = True
     fit.deviance_compile = True
