@@ -3195,6 +3195,7 @@ class TomoFit:
         ridge = self._coef_ridge()
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
+            agree_(state['Jc'])                                   # with the rays split, process 0's (an elastic solve's rounding)
         if P is not None and state.get('Pc') is None:
             state['Pc'] = P(state['c'])
         # With edge_levels, the data term is the strain-level model at the coefficients' strain Jc, on a level grid set
@@ -3213,6 +3214,11 @@ class TomoFit:
             gE = V[..., None] * bU
         c = state['c']
         g_c = Jt(gE) + 2 * ridge * c
+        # With the rays split, each process applies J and its transpose (elastic solves) to its own copy, and the GPU's
+        # rounding differs between processes. Every vector that enters a sum over the processes' rays, and every number
+        # that a decision compares, is process 0's, so that the sums are the curvature times one vector and every
+        # process takes the same branches.
+        agree_(g_c)
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
         Qc = Q(c) if Q is not None else None
@@ -3220,7 +3226,9 @@ class TomoFit:
             g_c = g_c + 2 * rho_q * Qt(Qc)
 
         def H(d):                                                 # the curvature times d, the strain J d, and P d
+            agree_(d)
             Jd = J(d)
+            agree_(Jd)
             if levels:
                 y = torch.einsum('pab,pb->pa', F, self._level_jvp(Jd, V, Ec).float())
                 Hd = Jt(self._level_back(y, V, Ec)) + 2 * ridge * d
@@ -3234,6 +3242,7 @@ class TomoFit:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
             if Q is not None:
                 Hd = Hd + 2 * rho_q * Qt(Q(d))
+            agree_(Hd, Pd)
             return Hd, Jd, Pd
 
         Jc, Pc = state['Jc'], state.get('Pc')
@@ -3243,32 +3252,33 @@ class TomoFit:
             v = torch.randn(c.shape, generator=gen, device=c.device, dtype=c.dtype)
             Hv, _, Pv = H(v)
             data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv)) - (0 if Q is None else 2 * rho_q * Qt(Q(v)))
-            delta = max(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), 0.0)
+            delta = max(agree_float(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), c.device), 0.0)
             diag = delta * col_J + 2 * ridge + (0 if col_P is None else 2 * rho * col_P)
             Minv = (lambda r_, d_=diag: r_ / d_) if make_precond is None else make_precond(delta, diag)
         x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); Px = None if P is None else torch.zeros_like(Pc)
         r = -g_c; z = r if Minv is None else Minv(r); dd = z.clone()
-        rz = float((r * z).sum()); rr0 = float((r * r).sum()); rr = rr0
+        rz = agree_float(float((r * z).sum()), c.device); rr0 = agree_float(float((r * r).sum()), c.device); rr = rr0
         trace = [] if getattr(self, 'coef_cg_trace', False) else None
         for _ in range(cg_iters):
             if not rz > 0 or rr <= 1e-12 * rr0:
                 break
-            q, Jd, Pd = H(dd); a = rz / float((dd * q).sum())
+            q, Jd, Pd = H(dd); a = rz / agree_float(float((dd * q).sum()), c.device)
             x = x + a * dd; Jx = Jx + a * Jd
             if P is not None:
                 Px = Px + a * Pd
             r = r - a * q; z = r if Minv is None else Minv(r)
-            rz_new = float((r * z).sum()); beta = rz_new / rz
-            dd = z + beta * dd; rz = rz_new; rr = float((r * r).sum())
+            rz_new = agree_float(float((r * z).sum()), c.device); beta = rz_new / rz
+            dd = z + beta * dd; rz = rz_new; rr = agree_float(float((r * r).sum()), c.device)
             if trace is not None:
                 trace.append((math.sqrt(rr / max(rr0, 1e-300)), float(-(g_c * x).sum()), a, beta))
-        dec = float(-(g_c * x).sum())
+        agree_(x, Jx, Px)
+        dec = agree_float(float(-(g_c * x).sum()), c.device)
         s0 = 0.0 if shift is None else shift
         pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
         Qx = Q(x) if Q is not None else None
         pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         data = (lambda E_: self._level_pass(V, E_)[0]) if levels else (lambda E_: float(self.data_loss(V, E_)))
-        obj = lambda al: data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        obj = lambda al: agree_float(data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al), c.device)
         if levels:
             # The line search's strains run from Jc to Jc + EIGEN_LINE_MAX Jx. The levels are set again to span them, so
             # that no trial strain leaves the grid, and every value of the search, l0 included, is on that one grid.
@@ -3837,6 +3847,7 @@ class TomoFit:
         J = lambda c: A(c).to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
+            agree_(state['Jc'])                                   # with the rays split, process 0's (an elastic solve's rounding)
         Jt = state['At']
         col_J = None
         if getattr(self, 'eigen_precond', False):                 # the curvature's approximate diagonal, once per map
@@ -4130,6 +4141,7 @@ class TomoFit:
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
 
         def H(xV, xE, xg):
+            agree_(xV, xE, xg)                      # a sum over the processes' rays needs one vector (as volume_step)
             xgf = xg.float() * fgf
             zW, zU = self._fwd(xV * fV, E * (xV * fV)[..., None] + V[..., None] * (xE * fE))
             z = torch.cat([zW, zU], 1)
@@ -4150,7 +4162,7 @@ class TomoFit:
         def total(Vn, En, gn):
             g_keep = fit.g; fit.g = gn
             try:
-                return self.loss(Vn, En, mask=mask) + float(fit.spline_penalty(gn))
+                return agree_float(self.loss(Vn, En, mask=mask) + float(fit.spline_penalty(gn)), V.device)
             finally:
                 fit.g = g_keep
 
@@ -4171,21 +4183,22 @@ class TomoFit:
             rV, rE, rg = bV.clone(), bE.clone(), bg.clone()
             zV, zE, zg = prec(rV, rE, rg)
             dV, dE, dg = zV.clone(), zE.clone(), zg.clone()
-            rz = float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()); rz0 = rz
+            rz = agree_float(float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()), V.device); rz0 = rz
             for _ in range(JOINT_CG_ITERS):
                 hV, hE, hg = H(dV, dE, dg)
                 hV = hV + lam_ * dV_ * dV; hE = hE + lam_ * dE_ * dE; hg = hg + lam_ * torch.diagonal(Fg) * dg
-                den = float((dV * hV).sum() + (dE * hE).sum() + (dg * hg).sum())
+                den = agree_float(float((dV * hV).sum() + (dE * hE).sum() + (dg * hg).sum()), V.device)
                 if den <= 0:
                     break
                 a = rz / den
                 xV += a * dV; xE += a * dE; xg += a * dg; rV -= a * hV; rE -= a * hE; rg -= a * hg
                 zV, zE, zg = prec(rV, rE, rg)
-                rz_new = float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum())
+                rz_new = agree_float(float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()), V.device)
                 b = rz_new / max(rz, 1e-30)
                 dV, dE, dg = zV + b * dV, zE + b * dE, zg + b * dg; rz = rz_new
             self.last_cg = math.sqrt(max(rz, 0.0) / max(rz0, 1e-300))                 # the CG's final relative residual
-            dec = float(-(gV * fV * xV).sum() - (gE * fE * xE).sum() - (gg * xg).sum())
+            agree_(xV, xE, xg)
+            dec = agree_float(float(-(gV * fV * xV).sum() - (gE * fE * xE).sum() - (gg * xg).sum()), V.device)
             for alpha in (1.0, 0.5, 0.25):
                 Vn = (V + alpha * xV).clamp(0, self.v_max); En = E + alpha * xE
                 gn = fit.g.clone(); gn[idx] = gn[idx] + alpha * xg
