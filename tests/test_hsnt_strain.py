@@ -4661,3 +4661,23 @@ def test_window_bins_nonfinite_extent():
     assert bool(((k0 >= 0) & (k0 <= M.Kf) & (k1 >= k0) & (k1 <= M.Kf)).all()), (k0, k1)
     k0f, k1f = M._window_bins(lo[[0]].nan_to_num(2.5), hi[[0]], wd[[0]], f0)          # finite extents keep their window
     assert 0 < int(k0f) < int(k1f) <= M.Kf
+
+
+def test_air_rays_and_levels_from_means():
+    """air_rays_from_means and view_levels_from_means, from each ray's mean and standard error over the bins (a cache
+    builder's summaries), give the air rays and view levels that air_rays and view_levels compute from T."""
+    from mbirtorch.hsnt.strain.noise import air_rays, air_rays_from_means, view_levels, view_levels_from_means
+    rng = np.random.default_rng(5)
+    shape, K = (3, 16, 16), 40
+    level = np.array([1.0, 0.95, 1.05])[:, None, None, None]
+    T = np.ones(shape + (K,)) * level
+    T[:, 5:11, 5:11] *= 0.4                                                   # a sample in every view
+    T = (T + 0.01 * rng.standard_normal(T.shape)).reshape(-1, K)
+    Tt = torch.as_tensor(T)
+    air = air_rays(Tt, shape, tiles=(2, 2))
+    mt = T.mean(1); se = np.sqrt((np.diff(T, axis=1) ** 2).sum(1) / 2) / K
+    np.testing.assert_array_equal(air_rays_from_means(mt, se, shape, tiles=(2, 2)), air)
+    lv, fl = view_levels(Tt, air, shape, tiles=(2, 2))
+    lv2, fl2 = view_levels_from_means(mt, air, shape, tiles=(2, 2))
+    np.testing.assert_allclose(lv2, lv, rtol=1e-12)
+    assert fl2 == fl
