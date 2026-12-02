@@ -4749,3 +4749,68 @@ def test_fft_single_preconditioner(storage, monkeypatch):
     assert tf._prior_symbol_half().dtype in (torch.float32, torch.complex64)
     rel = float((z1 - z0).norm() / z0.norm())
     assert rel < FFT_SINGLE_TOL, (rel, tf.fft_compact_storage)
+
+
+def test_mask_filter_keeps_real_holes():
+    """The material mask's median filter (MASK_FILTER_SIZE) removes isolated voxels and one-voxel holes, and keeps a
+    ring's hole, a sealed cavity and a gap two voxels wide. A speckled volume then does not make refresh_mask replace a
+    frozen mask. The filter rounds a hole's edges and corners: a 3 x 3 channel keeps its middle cross, and a 4^3 cavity
+    keeps at least its faces' middles."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit, MASK_FILTER_SIZE
+    n = 20
+    tf = object.__new__(TomoFit)
+    tf.mask_method, tf.mask_freeze, tf._mask, tf.mask_filter_size = 'median', True, None, MASK_FILTER_SIZE
+    V = torch.zeros(n, n, n, 1)
+    V[2:10, 2:10, 2:10] = 1.0; V[4:8, 4:8, 4:8] = 0.0                       # a hollow box: a sealed 4^3 cavity
+    V[12:18, 2:18, 2:5] = 1.0; V[14:16, 2:18, 2:5] = 0.0                      # two walls with a gap 2 voxels wide
+    V[2:10, 11:18, 11:18] = 1.0; V[2:10, 13:16, 13:16] = 0.0                  # a ring (a tube) with a 3 x 3 hole
+    truth = V[..., 0] > 0.5
+    g = torch.Generator().manual_seed(0)
+    speck = torch.rand(n, n, n, generator=g) < 0.03
+    Vs = V.clone(); Vs[..., 0][speck] = 1.0 - Vs[..., 0][speck]           # one-voxel holes and isolated voxels
+    tf.V = Vs
+    m = tf.material_voxels()[..., 0]
+    assert not bool(m[5:7, 5:7, 5:7].any()) and int((~m[4:8, 4:8, 4:8]).sum()) >= 32              # the cavity
+    assert not bool(m[14:16, 3:17, 2:5].any())                                                     # the gap
+    assert not bool(m[2:10, 14, 13:16].any()) and not bool(m[2:10, 13:16, 14].any())               # the ring's hole
+    tf._mask, tf.V = None, V
+    clean = tf.material_voxels()[..., 0]                                     # frozen from the clean volume
+    off = float((m ^ clean).float().mean())
+    tf.mask_filter_size, tf._mask, tf.V = 1, None, Vs                        # without the filter, the speckle stays
+    raw = float((tf.material_voxels()[..., 0] ^ truth).float().mean())
+    assert off < 0.003 and raw > 0.02, (off, raw)
+    tf.mask_filter_size, tf._mask, tf.V = MASK_FILTER_SIZE, clean[..., None].clone(), Vs
+    assert tf.refresh_mask() == []
+
+
+def test_volume_block_keeps_volumes_coarse():
+    """With volume_block=2 on a FineProjector (factor 2), a volume step leaves the volume fractions constant on 2^3
+    blocks (the detector's grid), lowers the objective, and still moves the strain voxel by voxel."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit, FineProjector
+    C, nd, f = 6, N // 2, 2
+    pr = FineProjector(nd, MOUNTS[:2], 2, channel_offsets=[0.0, 0.3], ror_mask=False, factor=f)
+    n = f * nd
+    dev = pr.fwd(torch.zeros(n, n, n, 2)).device
+    lam = np.linspace(2.0, 4.4, 60)
+    M = Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev)
+    sl = M.slices[0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3; g[sl['c'][0]] = 0.2
+    P = pr.fwd(torch.zeros(n, n, n, 2)).shape[0]
+    kw = dict(device=dev)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    gen = torch.Generator().manual_seed(0)
+    V = torch.zeros(n, n, n, 1); V[3:9, 3:9, 3:9] = 0.05                      # not aligned with the 2^3 blocks
+    E = 1e-4 * torch.randn(n, n, n, 1, C, generator=gen)
+    w = 2 * torch.rand(pr.V, C, generator=gen) - 1
+    tf = TomoFit(fit, pr, V.to(dev), E.to(dev), weights=w.to(dev), elastic=[(211e9, 0.29)])
+    tf.volume_block = f
+    E0 = tf.E.clone()
+    _, dec = tf.volume_step()
+    Vb = tf.V[..., 0].reshape(nd, f, nd, f, nd, f)
+    assert dec > 0 and float((Vb - Vb.mean((1, 3, 5), keepdim=True)).abs().max()) < 1e-6
+    dE = (tf.E - E0)[..., 0, 0].reshape(nd, f, nd, f, nd, f)
+    assert float((dE - dE.mean((1, 3, 5), keepdim=True)).abs().max()) > 1e-3 * float(dE.abs().max())

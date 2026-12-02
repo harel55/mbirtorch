@@ -42,6 +42,11 @@ JOINT_CG_ITERS = 60             # conjugate-gradient iterations of the joint (vo
 MASK_FLOOR_REL = 0.1            # the material mask ('median'): the typical density is the median over the voxels whose
                                 # density exceeds this fraction of the maximum
 MASK_MEDIAN_REL = 0.5           # ... and the mask is the voxels whose density exceeds this fraction of it
+MASK_FILTER_SIZE = 3            # the material mask is thresholded from the volume after a median filter over cubes of
+                                # this many voxels per side (1: no filter). With 3, it removes isolated voxels and
+                                # one-voxel holes. It keeps flat gaps and walls two voxels thick or more, and channels
+                                # three voxels wide or more. It rounds edges and corners by one voxel.
+MASK_FILTER_SLAB = 16           # the median filter works on this many planes at a time (this bounds its temporary memory)
 OTSU_BINS = 256                 # histogram bins of the 'otsu' material mask
 EDGE_SKEW_MAX = 1.0             # edge_skew: a ray's third cumulant of strain is clamped to this many times its spread cubed
 EDGE_LEVELS = 31                # edge_levels=True: the number of strain levels of the exact edge model (the weld phantom's)
@@ -823,6 +828,15 @@ class TomoFit:
         # memory (145 of the 256^3 cube fit's bytes per voxel, q1637) and only preconditions, so the step's solution
         # differs by the conjugate gradients' path alone. Off by default.
         self.fft_single = False
+        # mask_filter_size: the material mask (material_voxels) is thresholded from the volume after a median filter
+        # over cubes of this many voxels per side (1: no filter). Without it, a speckled volume punches holes in the
+        # mask, and every hole removes the equilibrium prior from the voxels around it.
+        self.mask_filter_size = MASK_FILTER_SIZE
+        # volume_block: the volume fractions are fitted on a grid this many times coarser than the strain's (constant
+        # on blocks of volume_block^3 voxels; 1: on the strain's grid). Use it with a fine grid (FineProjector), so
+        # that the volume fractions keep the detector's resolution while the strain gets the finer grid. The grid
+        # side must be a multiple of it. Only volume_step honours it. Off (1) by default.
+        self.volume_block = 1
         # support=True: MONSTR's support prior in place of the weak strain ridge (strain held at 0 outside the sample)
         self.support = support
         self.R = fit.M.R
@@ -1743,6 +1757,7 @@ class TomoFit:
         if freeze and getattr(self, '_mask', None) is not None:
             return self._mask
         V = self.V if V is None else V
+        V = median_filter3(V, getattr(self, 'mask_filter_size', 1))
         if method == 'max':
             m = V > 0.5 * V.amax((0, 1, 2), keepdim=True)
         else:
@@ -2191,6 +2206,10 @@ class TomoFit:
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         fit, R, C = self.fit, self.R, self.C
+        vb = int(getattr(self, 'volume_block', 1))
+        bm = (lambda X: block_mean(X, vb)) if vb > 1 else (lambda X: X)
+        if vb > 1 and not getattr(self, '_volume_blocked', False):
+            self.V = bm(self.V); self._volume_blocked = True       # the start on the coarse grid (the rays follow)
         self._sync_if_needed()
         cache = fit._state(fit.g)
         P = fit.P
@@ -2213,7 +2232,7 @@ class TomoFit:
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
         swts = self._strain_wts(E); cwts = self._strain_wts(E, curvature=True)          # gradient; curvature
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
-        free = self._free_density(V, gV) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
+        free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
         fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared)
         dWW = torch.diagonal(F[:, :R, :R], dim1=1, dim2=2); dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
@@ -2260,6 +2279,8 @@ class TomoFit:
                 prec = self._fft_preconditioner(F, lam_, pV, dE_, free, fE)
             else:
                 prec = lambda rV, rE: (rV / pV, rE / pE)
+            if vb > 1:              # the volume part of the solve stays in the block-constant volumes
+                prec = lambda rV, rE, p0=prec: (lambda z: (bm(z[0]), z[1]))(p0(bm(rV), rE))
             proj_E = self._mean_projector(V, fE, full=self.zero_mean_step == 'full') if self.zero_mean_step else (lambda X: X)
             H = H_full
             if self.zero_mean_step:                                                  # CG within the constraint's subspace
@@ -4647,6 +4668,36 @@ class AndersonMixing:
         self._set(G)
         self.dF, self.dG, self.prev, self.w = [], [], None, None
         return dict(used=0, rejected=True, loss=l_x - l_G)
+
+
+def median_filter3(V, size):
+    """Return V (n0, n1, n2, ...) after a median filter over cubes of size^3 voxels on its first three axes (size odd;
+    1 returns V). Voxels beyond the volume's faces repeat the face. Use it to remove isolated voxels before a
+    threshold."""
+    if size <= 1:
+        return V
+    h = size // 2
+    shape = V.shape
+    X = V.reshape(*shape[:3], -1).permute(3, 0, 1, 2)                              # (channels, n0, n1, n2)
+    Xp = torch.nn.functional.pad(X[None], (h, h, h, h, h, h), mode='replicate')[0]
+    out = torch.empty_like(X)
+    for a in range(0, shape[0], MASK_FILTER_SLAB):
+        b = min(a + MASK_FILTER_SLAB, shape[0])
+        nb = [Xp[:, a + i:b + i, j:j + shape[1], k:k + shape[2]]
+              for i in range(size) for j in range(size) for k in range(size)]
+        out[:, a:b] = torch.stack(nb, 0).median(0).values
+    return out.permute(1, 2, 3, 0).reshape(shape)
+
+
+def block_mean(x, factor):
+    """Return x (n0, n1, n2, ...) with each block of factor^3 voxels replaced by its mean, on the same grid. The
+    sides must be multiples of factor. TomoFit.volume_step uses it to keep the volume fractions on a coarser grid
+    (volume_block)."""
+    n0, n1, n2 = x.shape[:3]
+    if n0 % factor or n1 % factor or n2 % factor:
+        raise ValueError(f'block_mean: the grid {tuple(x.shape[:3])} is not a multiple of {factor}')
+    c = x.reshape(n0 // factor, factor, n1 // factor, factor, n2 // factor, factor, *x.shape[3:]).mean((1, 3, 5))
+    return prolong(c, factor, mode='constant')
 
 
 PROLONG_MODES = ('constant', 'trilinear')    # prolong: block copies, or trilinear interpolation between voxel centres
