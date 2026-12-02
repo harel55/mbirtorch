@@ -69,3 +69,29 @@ def gather_rows(index, rows):
     idx = np.concatenate([p[0] for p in parts])
     order = np.argsort(idx, kind='stable')
     return torch.cat([p[1] for p in parts])[torch.from_numpy(order)], idx[order]
+
+
+def agree_float(x, device):
+    """Returns process 0's value of the Python number x on every process, and x itself without a process group. Use
+    it for every number that a decision compares (a loss, a prior, a CG scalar) when each process computes it from its
+    own full copy of the volumes: a GPU's rounding can differ from one process to the next, and processes that took
+    different branches would call different collectives."""
+    if not active():
+        return x
+    t = torch.tensor([float(x)], dtype=torch.float64, device=device)
+    dist.broadcast(t, 0)
+    return float(t)
+
+
+def agree_(*tensors):
+    """Gives every process process 0's values of the tensors, in place (a no-op without a process group). Use it for
+    a result that each process computes from its own full copy of the volumes, such as a solve's solution."""
+    if active():
+        for t in tensors:
+            if t is None:
+                continue
+            if t.is_contiguous():
+                dist.broadcast(t, 0)
+            else:
+                c = t.contiguous(); dist.broadcast(c, 0); t.copy_(c)
+    return tensors

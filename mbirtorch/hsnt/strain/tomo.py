@@ -30,7 +30,7 @@ from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
 from .bragg import warm_start, BraggSpectrum
-from ._dist import active, all_sum, all_sum_float, broadcast_objects, rank
+from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
@@ -1014,9 +1014,11 @@ class TomoFit:
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
         if Tx.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
-            return tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
+            tot = tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
                 + 0.5 * float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2
-        return tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+        else:
+            tot = tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+        return agree_float(tot, Tx.device)       # with the rays split, process 0's value (texture_step compares it)
 
     def _texture_prior_apply(self, X):
         """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
@@ -1106,6 +1108,7 @@ class TomoFit:
             al = rr / max(float((p_cg * q).sum()), 1e-30)
             x += al * p_cg; r_cg -= al * q; rn = float((r_cg * r_cg).sum())
             p_cg = r_cg + (rn / max(rr, 1e-30)) * p_cg; rr = rn
+        agree_(x)                          # with the rays split, process 0's solution, so the trials agree everywhere
         old_Tx, old_Q = self.Tx, fit.tex_Q
         obj0 = float(fit.data_loss()) + self.texture_prior(old_Tx)
         for step in TEXTURE_STEP_TRIES:
@@ -2131,7 +2134,7 @@ class TomoFit:
             tot += 0.5 * self.eq_w * float((self._eq_residual(self._elastic(E), mask).double() ** 2).sum())
         if getattr(self, 'D', None) is not None:
             tot += float(self._d0_prior(self.D.double()))
-        return tot
+        return agree_float(tot, V.device)        # with the rays split, process 0's value (the line searches compare it)
 
     def data_loss(self, V=None, E=None):
         """The deviance of all rays (no priors) for the volumes V, E, the current ones by default (then the fit's
@@ -2254,20 +2257,21 @@ class TomoFit:
             xV, xE = torch.zeros_like(V), torch.zeros_like(E)
             rV, rE = bV.clone(), bE.clone()
             zV, zE = prec(rV, rE)
-            rz0 = float((rV * zV).sum() + (rE * zE).sum())
+            rz0 = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)
             warm = self._prev_step if (self.cg_warm and self._prev_step is not None and self._prev_step[0].shape == V.shape) else None
             if warm is not None:
                 x0V, x0E = warm[0] * free, proj_E(warm[1] * fE)
                 hV, hE = H(x0V, x0E)
                 hV = hV + lam_ * dV_ * x0V; hE = hE + lam_ * dE_ * x0E
-                if float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())) < 0:
+                if agree_float(float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())),
+                               V.device) < 0:
                     xV, xE, rV, rE = x0V.clone(), x0E.clone(), bV - hV, bE - hE
                     zV, zE = prec(rV, rE)
             dV, dE = zV.clone(), zE.clone()
             if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS):
                 rz = self._cg_on_device(H, prec, lam_, dV_, dE_, xV, xE, rV, rE, zV, zE, dV, dE)
             else:
-                rz = float((rV * zV).sum() + (rE * zE).sum())
+                rz = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)
             for _ in range(0 if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS) else self.cg_iters):
                 if not rz > 0:                   # converged exactly (or NaN): the next update would divide by zero (q1377)
                     break
@@ -2276,7 +2280,7 @@ class TomoFit:
                 a = rz / max(float((dV * hV).sum() + (dE * hE).sum()), 1e-30)
                 xV += a * dV; xE += a * dE; rV -= a * hV; rE -= a * hE
                 zV, zE = prec(rV, rE)
-                rz_new = float((rV * zV).sum() + (rE * zE).sum())
+                rz_new = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)   # the loop's test agrees
                 dV, dE = zV + (rz_new / rz) * dV, zE + (rz_new / rz) * dE; rz = rz_new
             bad_V, bad_E = int((~torch.isfinite(xV)).sum()), int((~torch.isfinite(xE)).sum())
             if bad_V or bad_E:
@@ -2286,7 +2290,12 @@ class TomoFit:
                 xV = torch.nan_to_num(xV, nan=0.0, posinf=0.0, neginf=0.0)
                 xE = torch.nan_to_num(xE, nan=0.0, posinf=0.0, neginf=0.0)
                 self.nonfinite_step = dict(volume=bad_V, strain=bad_E, rz=float(rz))
-            dec = float(-(gV * free * xV).sum() - (gE * fE * xE).sum())            # Newton decrement^2 (deviance)
+            # With the rays split, every process takes process 0's solution and numbers, so that the line search
+            # evaluates the same trials and takes the same branches everywhere (each process solved on its own copy of
+            # the volumes, and a GPU's rounding can differ between processes).
+            agree_(xV, xE)
+            rz = agree_float(rz, V.device)
+            dec = agree_float(float(-(gV * free * xV).sum() - (gE * fE * xE).sum()), V.device)   # Newton decrement^2
             l0 = self.loss(mask=mask)
             lean = self.lean_passes
 
