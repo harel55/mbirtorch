@@ -148,10 +148,10 @@ def test_set_ray_mask_with_shared_open_beam(storage):
 
 
 def test_prior_path_rules():
-    """The path's stage, stop and return rules on given deviances: stages grow by growth, the path stops after
+    """The sequential rule's stage, stop and return rules on given deviances: stages grow by growth, the path stops after
     patience stages without a new low, the chosen SD is the lowest stage's, and restore puts back that stage's state.
     max_sd stops the path at the largest SD, and stage_tol lengthens a stage until the strain change is small."""
-    path = PriorPath(1e-4, factor=2.0, stage_iters=4, growth=1.5, patience=2)
+    path = PriorPath(1e-4, factor=2.0, stage_iters=4, growth=1.5, patience=2, rule='sequential')
     x = torch.zeros(3)
     devs, it, ends = [10.0, 8.0, 7.0, 7.5, 7.2], 0, []
     for d in devs:
@@ -166,7 +166,7 @@ def test_prior_path_rules():
     assert path.done and path.chosen_sd == pytest.approx(4e-4) and path.best == 2
     rec = path.restore([x])
     assert rec['stage'] == 2 and float(x[0]) == 7.0
-    capped = PriorPath(1e-4, stage_iters=1, max_sd=2e-4)
+    capped = PriorPath(1e-4, stage_iters=1, max_sd=2e-4, rule='sequential')
     assert capped.end_stage(1, 5.0, [x]) == pytest.approx(2e-4) and capped.end_stage(2, 4.0, [x]) is None
     slow = PriorPath(1e-4, stage_iters=2, stage_tol=1.0)
     assert not slow.stage_over(2, 3.0) and slow.stage_over(3, 0.5)
@@ -201,6 +201,8 @@ def test_prior_path_picks_truth_best_sd():
         tf.volume_step()
         if path.stage_over(it):
             sd = path.end_stage(it, tf.heldout_deviance(held), [tf.V, tf.E], error=_strain_error_ue(tf, E_true, V))
+            if path.restored:
+                tf.sync()
             if sd is not None:
                 tf.set_smooth_sd(sd)
     rec = path.restore([tf.V, tf.E])
@@ -216,3 +218,28 @@ def test_prior_path_picks_truth_best_sd():
         errors[k] = _strain_error_ue(one, E_true, V)
     assert errors[0] < errors[-1] and errors[0] < errors[1], errors
     assert it < 3 * SWEEP_ITERS
+
+
+def test_prior_path_paired_rule():
+    """The paired rule: after the first stage, each pair runs the current SD and then, from the same state, the weaker
+    SD. A weaker SD with the lower held-out deviance is accepted and starts the next pair, the first weaker SD that
+    is not accepted ends the path, and the chosen state is the current SD's branch of that last pair."""
+    path = PriorPath(1e-4, factor=2.0, stage_iters=3, first_iters=5)
+    x = torch.zeros(2)
+    # (iteration, deviance, the next SD, whether the state was put back) for: first, same, weaker (accepted), same, weaker
+    for it, d, sd_next, restored in ((5, 10.0, 1e-4, False), (8, 9.0, 2e-4, True), (11, 8.5, 2e-4, False),
+                                     (14, 8.4, 4e-4, True), (17, 8.6, None, False)):
+        assert not path.stage_over(it - 1) and path.stage_over(it)
+        x.fill_(it)
+        sd = path.end_stage(it, d, [x])
+        assert (sd == pytest.approx(sd_next) if sd_next else sd is None) and path.restored == restored, (it, sd)
+        if restored:                                 # back at the pair's start: the state after iteration 5, then 11
+            assert float(x[0]) == (5.0 if it == 8 else 11.0)
+    assert [s['branch'] for s in path.stages] == ['first', 'same', 'weaker', 'same', 'weaker']
+    assert path.chosen_sd == pytest.approx(2e-4) and path.best == 3
+    rec = path.restore([x])
+    assert rec['it'] == 14 and float(x[0]) == 14.0
+    capped = PriorPath(1e-4, stage_iters=1, max_sd=2e-4)
+    assert capped.end_stage(1, 5.0, [x]) == pytest.approx(1e-4)          # first, then same at 1e-4
+    assert capped.end_stage(2, 5.0, [x]) == pytest.approx(2e-4)          # weaker at 2e-4
+    assert capped.end_stage(3, 4.0, [x]) is None and capped.chosen_sd == pytest.approx(2e-4)

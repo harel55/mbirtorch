@@ -4654,42 +4654,54 @@ def prolong(x, factor, mode='trilinear', weight=None):
 
 
 PATH_FACTOR = 2.0               # PriorPath: each stage multiplies the smoothness SD by this factor (a weaker prior)
-PATH_STAGE_ITERS = 10           # PriorPath: the first stage's iterations
+PATH_STAGE_ITERS = 10           # PriorPath: the iterations of a stage (with rule 'paired', of each branch)
 PATH_STAGE_GROWTH = 1.0         # PriorPath: each stage's iterations over the stage's before it (rounded up)
-PATH_PATIENCE = 2               # PriorPath: it stops after this many stages in a row without a new lowest deviance
+PATH_PATIENCE = 2               # PriorPath, rule 'sequential': it stops after this many stages without a new lowest deviance
 PATH_STAGE_MAX_FACTOR = 3       # PriorPath with stage_tol: a stage ends by this many times its iterations at the latest
 PATH_SD_RTOL = 1e-9             # PriorPath: an SD within this relative rounding of max_sd counts as max_sd
+PATH_RULES = ('paired', 'sequential')   # PriorPath: the rules that compare the SDs (the first is the default)
 
 
 class PriorPath:
     """Chooses the strain smoothness prior's strength during one fit from rays left out of its likelihood (held-out
     views): a continuation path from a strong prior to weaker ones. Use it in place of a sweep of separate fits.
 
-    The fit starts at the smoothness SD start_sd and runs in stages. After each stage the caller scores the fit on the
-    held-out rays (TomoFit.heldout_deviance), and the next stage continues from the fit's state with the SD times
-    factor. The first stage has first_iters iterations (default stage_iters), which lets the rest of the fit settle
-    before the stages are compared. The second stage has stage_iters iterations, and each later stage has growth
-    times the iterations of the stage before it.
-    With stage_tol (micro-strain), a stage goes on after its iterations until the strain's RMS change in one iteration
-    is below stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations. The path stops after patience stages in
-    a row without a new lowest held-out deviance, or when the next SD would be above max_sd. It keeps a copy of the
-    fit's state at the lowest held-out deviance, and restore puts that state back.
+    The fit starts at the smoothness SD start_sd. Its first stage has first_iters iterations (default stage_iters),
+    which lets the rest of the fit settle from its start. After each stage the caller scores the fit on the held-out
+    rays (TomoFit.heldout_deviance). Two rules compare the SDs.
+    rule 'paired' (the default): from the state after the first stage, the fit runs stage_iters iterations at the
+    current SD, and then, from the same state again, stage_iters iterations at the SD times factor. The weaker SD is
+    accepted when its held-out deviance is the lower one, and its state is the start of the next pair. The path stops
+    at the first weaker SD that is not accepted, and the chosen state is the current SD's branch. Both SDs are scored
+    after the same number of iterations from the same state, so a held-out deviance that changes with the iterations
+    for other reasons (other unknowns that keep fitting the training rays) does not decide. Each pair costs two stages.
+    rule 'sequential': each stage continues from the stage before it with the SD times factor, and the path stops after
+    patience stages in a row without a new lowest held-out deviance. The chosen state is that of the lowest stage.
+    With both rules, each stage after the first has growth times the iterations of the one before it (a pair's two
+    branches have the same length), and the path stops when the next SD would be above max_sd. With stage_tol
+    (micro-strain), a stage goes on after its iterations until the strain's RMS change in one iteration is below
+    stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations.
 
     Use: path = PriorPath(start_sd); tf.set_smooth_sd(path.sd); after each iteration it (counted from 1), when
-    path.stage_over(it, step_ue), call sd = path.end_stage(it, tf.heldout_deviance(held_out), state). When sd is None,
-    the path has ended: call path.restore(state) and tf.set_smooth_sd(path.chosen_sd). Otherwise call
-    tf.set_smooth_sd(sd). state is the list of the fit's state tensors, and restore copies into them in place.
-    path.stages holds each stage's SD, held-out deviance and iterations."""
+    path.stage_over(it, step_ue), call sd = path.end_stage(it, tf.heldout_deviance(held_out), state), where state is
+    the list of the fit's state tensors. When path.restored is then True, end_stage has copied an earlier state into
+    them, and the caller syncs the fit (TomoFit.sync). When sd is None, the path has ended: call path.restore(state),
+    sync the fit and call tf.set_smooth_sd(path.chosen_sd). Otherwise call tf.set_smooth_sd(sd). path.stages holds each
+    stage's SD, branch, held-out deviance and iterations."""
 
     def __init__(self, start_sd, factor=PATH_FACTOR, stage_iters=PATH_STAGE_ITERS, growth=PATH_STAGE_GROWTH,
-                 patience=PATH_PATIENCE, max_sd=None, stage_tol=None, first_iters=None, keep_device='cpu'):
+                 patience=PATH_PATIENCE, max_sd=None, stage_tol=None, first_iters=None, rule=PATH_RULES[0],
+                 keep_device='cpu'):
         assert start_sd > 0 and factor > 1 and stage_iters >= 1 and growth >= 1 and patience >= 1, \
             (start_sd, factor, stage_iters, growth, patience)
+        assert rule in PATH_RULES, rule
         self.sd, self.factor, self.growth, self.patience = float(start_sd), float(factor), float(growth), int(patience)
-        self.max_sd, self.stage_tol, self.keep_device = max_sd, stage_tol, keep_device
+        self.max_sd, self.stage_tol, self.keep_device, self.rule = max_sd, stage_tol, keep_device, rule
         self.first_iters, self.base_len = first_iters, int(stage_iters)
         self.stage_len, self.stage_start = int(stage_iters if first_iters is None else first_iters), 0
         self.stages, self.best, self.best_state, self.since_best, self.done = [], None, None, 0, False
+        self.branch, self.restored = 'first', False
+        self._base = self._same = None              # rule 'paired': the pair's starting state and its current-SD branch
 
     def stage_over(self, it, step_ue=None):
         """Whether iteration it ends the current stage. step_ue is that iteration's RMS strain change (micro-strain),
@@ -4701,45 +4713,81 @@ class PriorPath:
             return True
         return step_ue is not None and step_ue < self.stage_tol
 
+    def _copy(self, state):
+        return [t.detach().to(self.keep_device, copy=True) for t in state]
+
+    @torch.no_grad()
+    def _put(self, state, saved):
+        for t, c in zip(state, saved):
+            t.copy_(c.to(t.device))
+
+    def _over_cap(self, sd):
+        return self.max_sd is not None and sd > self.max_sd * (1 + PATH_SD_RTOL)
+
+    def _next_len(self, rec):
+        """The next stage's length: stage_iters after the first stage, then growth times the stage before."""
+        if rec['stage'] == 0 and self.first_iters is not None:
+            return self.base_len
+        return int(math.ceil(self.stage_len * self.growth))
+
     def end_stage(self, it, deviance, state, **extra):
         """Record the stage that iteration it ends, with its held-out deviance and any extra values for its record.
-        It copies state when the deviance is the lowest so far. Returns the next stage's SD, or None when the path has
-        ended."""
-        rec = dict(stage=len(self.stages), smooth_sd=self.sd, heldout_deviance=float(deviance), it=int(it),
-                   iters=int(it - self.stage_start), **extra)
+        Returns the next stage's SD, or None when the path has ended. With rule 'paired' it may copy the pair's
+        starting state into state (path.restored is then True)."""
+        self.restored = False
+        rec = dict(stage=len(self.stages), smooth_sd=self.sd, branch=self.branch, heldout_deviance=float(deviance),
+                   it=int(it), iters=int(it - self.stage_start), **extra)
         self.stages.append(rec)
+        if self.rule == 'sequential':
+            return self._end_sequential(it, rec, state)
+        return self._end_paired(it, rec, state)
+
+    def _end_sequential(self, it, rec, state):
         if self.best is None or rec['heldout_deviance'] < self.stages[self.best]['heldout_deviance']:
             self.best, self.since_best = rec['stage'], 0
-            self.best_state = [t.detach().to(self.keep_device, copy=True) for t in state]
+            self.best_state = self._copy(state)
         else:
             self.since_best += 1
         nxt = self.sd * self.factor
-        if self.since_best >= self.patience or (self.max_sd is not None and nxt > self.max_sd * (1 + PATH_SD_RTOL)):
+        if self.since_best >= self.patience or self._over_cap(nxt):
             self.done = True
             return None
-        self.sd, self.stage_start = nxt, int(it)
-        if rec['stage'] == 0 and self.first_iters is not None:
-            self.stage_len = self.base_len
-        else:
-            self.stage_len = int(math.ceil(self.stage_len * self.growth))
+        self.sd, self.stage_start, self.stage_len, self.branch = nxt, int(it), self._next_len(rec), 'weaker'
+        return self.sd
+
+    def _end_paired(self, it, rec, state):
+        if self.branch == 'same':                    # the current SD's branch: back to the pair's start, then weaker
+            self._same = (rec['stage'], self._copy(state))
+            self._put(state, self._base); self.restored = True
+            self.sd, self.stage_start, self.branch = self.sd * self.factor, int(it), 'weaker'
+            return self.sd
+        if self.branch == 'weaker' and rec['heldout_deviance'] >= self.stages[self._same[0]]['heldout_deviance']:
+            self.best, self.best_state = self._same[0], self._same[1]       # not accepted: the current SD's branch
+            self.done = True
+            return None
+        # the first stage, or an accepted weaker SD: its state starts the next pair
+        self._base = self._copy(state)
+        self.best, self.best_state = rec['stage'], self._base
+        if self._over_cap(self.sd * self.factor):
+            self.done = True
+            return None
+        self.stage_start, self.stage_len, self.branch = int(it), self._next_len(rec), 'same'
         return self.sd
 
     @property
     def chosen_sd(self):
-        """The SD of the stage with the lowest held-out deviance (None before the first stage ends)."""
+        """The SD of the chosen stage (None before the first stage ends)."""
         return None if self.best is None else self.stages[self.best]['smooth_sd']
 
-    @torch.no_grad()
     def restore(self, state):
-        """End the path, and copy the state at the lowest held-out deviance into state (the same tensors, in the same
-        order as end_stage got them). Returns that stage's record. The caller then syncs the fit (TomoFit.sync)."""
+        """End the path, and copy the chosen stage's state into state (the same tensors, in the same order as
+        end_stage got them). Returns that stage's record. The caller then syncs the fit (TomoFit.sync)."""
         self.done = True
-        for t, c in zip(state, self.best_state):
-            t.copy_(c.to(t.device))
+        self._put(state, self.best_state)
         return self.stages[self.best]
 
     def record(self):
         """The path for a log: its settings, its stages and the chosen stage."""
-        return dict(factor=self.factor, growth=self.growth, patience=self.patience, max_sd=self.max_sd,
+        return dict(rule=self.rule, factor=self.factor, growth=self.growth, patience=self.patience, max_sd=self.max_sd,
                     stage_tol=self.stage_tol, first_iters=self.first_iters, stage_iters=self.base_len,
                     stages=self.stages, chosen_stage=self.best, chosen_sd=self.chosen_sd)
