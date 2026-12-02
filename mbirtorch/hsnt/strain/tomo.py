@@ -1104,6 +1104,7 @@ class TomoFit:
         rhs = -(grad_data + self._texture_prior_apply(self.Tx))
         x = torch.zeros_like(self.Tx); r_cg = rhs.clone(); p_cg = r_cg.clone(); rr = float((r_cg * r_cg).sum())
         for _ in range(cg_iters):
+            agree_(p_cg)                   # the summed product needs the same vector on every process (as H_data)
             q = At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg)
             al = rr / max(float((p_cg * q).sum()), 1e-30)
             x += al * p_cg; r_cg -= al * q; rn = float((r_cg * r_cg).sum())
@@ -2207,6 +2208,10 @@ class TomoFit:
         self.last_diagonal = (dV_, dE_)                                            # for AndersonMixing's scale
 
         def H_data(xV, xE):                                                        # the data's curvature alone
+            # With the rays split, each process projects the vector onto its own rays, and the back-projection sums
+            # the processes' parts. That sum is the curvature times the vector only when every process holds the
+            # same vector, so every process takes process 0's (in place; the CG's direction stays consistent).
+            agree_(xV, xE)
             z = self._fwd(xV, E * xV[..., None] + V[..., None] * xE, trace=self.anisotropic)
             y = torch.einsum('pab,pb->pa', Ffull, torch.cat(z, 1))
             bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)
