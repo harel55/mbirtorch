@@ -150,7 +150,7 @@ def test_set_ray_mask_with_shared_open_beam(storage):
 def test_prior_path_rules():
     """The sequential rule's stage, stop and return rules on given deviances: stages grow by growth, the path stops after
     patience stages without a new low, the chosen SD is the lowest stage's, and restore puts back that stage's state.
-    max_sd stops the path at the largest SD, and stage_tol lengthens a stage until the strain change is small."""
+    limit stops the path at the largest SD, and stage_tol lengthens a stage until the strain change is small."""
     path = PriorPath(1e-4, factor=2.0, stage_iters=4, growth=1.5, patience=2, rule='sequential')
     x = torch.zeros(3)
     devs, it, ends = [10.0, 8.0, 7.0, 7.5, 7.2], 0, []
@@ -166,7 +166,7 @@ def test_prior_path_rules():
     assert path.done and path.chosen_sd == pytest.approx(4e-4) and path.best == 2
     rec = path.restore([x])
     assert rec['stage'] == 2 and float(x[0]) == 7.0
-    capped = PriorPath(1e-4, stage_iters=1, max_sd=2e-4, rule='sequential')
+    capped = PriorPath(1e-4, stage_iters=1, limit=2e-4, rule='sequential')
     assert capped.end_stage(1, 5.0, [x]) == pytest.approx(2e-4) and capped.end_stage(2, 4.0, [x]) is None
     slow = PriorPath(1e-4, stage_iters=2, stage_tol=1.0)
     assert not slow.stage_over(2, 3.0) and slow.stage_over(3, 0.5)
@@ -235,11 +235,11 @@ def test_prior_path_paired_rule():
         assert (sd == pytest.approx(sd_next) if sd_next else sd is None) and path.restored == restored, (it, sd)
         if restored:                                 # back at the pair's start: the state after iteration 5, then 11
             assert float(x[0]) == (5.0 if it == 8 else 11.0)
-    assert [s['branch'] for s in path.stages] == ['first', 'same', 'weaker', 'same', 'weaker']
+    assert [s['branch'] for s in path.stages] == ['first', 'same', 'next', 'same', 'next']
     assert path.chosen_sd == pytest.approx(2e-4) and path.best == 3
     rec = path.restore([x])
     assert rec['it'] == 14 and float(x[0]) == 14.0
-    capped = PriorPath(1e-4, stage_iters=1, max_sd=2e-4)
+    capped = PriorPath(1e-4, stage_iters=1, limit=2e-4)
     assert capped.end_stage(1, 5.0, [x]) == pytest.approx(1e-4)          # first, then same at 1e-4
     assert capped.end_stage(2, 5.0, [x]) == pytest.approx(2e-4)          # weaker at 2e-4
     assert capped.end_stage(3, 4.0, [x]) is None and capped.chosen_sd == pytest.approx(2e-4)
@@ -263,3 +263,41 @@ def test_hold_open_beam():
         fit.refresh_open_beam()
         same = torch.equal(fit.shared_open_beam['b'], b0)
         assert same == hold, hold
+
+
+def _density_fit(V, T):
+    """A TomoFit of the phantom's data with the volume-fraction smoothness prior (density_smooth=True)."""
+    pr, fit = _fit_parts()
+    fit.T = T.clone()
+    tf = TomoFit(fit, pr, V.clone(), torch.zeros(N, N, N, 1, 1), smooth_order=2, density_smooth=True, voxel_scale=0.5)
+    tf.sync()
+    return tf
+
+
+def test_set_density_rel_matches_construction(monkeypatch):
+    """set_density_rel gives the volume-fraction prior of a fit built with that relative SD (DENSITY_SMOOTH_REL),
+    bitwise, with the grid scaling of voxel_scale; setting the default back gives the default prior."""
+    import mbirtorch.hsnt.strain.tomo as tomo
+    V, _, T, _ = _phantom()
+    V = V * (1 + 0.1 * torch.rand(V.shape, generator=torch.Generator().manual_seed(3)))
+    a = _density_fit(V, T)
+    w0, s0 = a.smooth_V.clone(), a.sigma_V.clone()
+    monkeypatch.setattr(tomo, 'DENSITY_SMOOTH_REL', 0.05)
+    b = _density_fit(V, T)
+    a.set_density_rel(0.05)
+    assert torch.equal(a.smooth_V, b.smooth_V) and torch.equal(a.sigma_V, b.sigma_V) and a.density_rel == 0.05
+    assert a._dens_prior_value(V) == b._dens_prior_value(V)
+    monkeypatch.undo()
+    a.set_density_rel(tomo.DENSITY_SMOOTH_REL)
+    assert torch.equal(a.smooth_V, w0) and torch.equal(a.sigma_V, s0)
+
+
+def test_prior_path_toward_stronger():
+    """With factor < 1 the path strengthens the prior step by step, and limit is then the smallest SD tried."""
+    x = torch.zeros(1)
+    path = PriorPath(0.2, factor=0.5, stage_iters=1, limit=0.05)
+    assert path.end_stage(1, 5.0, [x]) == pytest.approx(0.2)            # first, then the current SD's branch
+    assert path.end_stage(2, 5.0, [x]) == pytest.approx(0.1)            # the next (stronger) SD
+    assert path.end_stage(3, 4.0, [x]) == pytest.approx(0.1)            # accepted; the next pair
+    assert path.end_stage(4, 4.0, [x]) == pytest.approx(0.05)
+    assert path.end_stage(5, 3.0, [x]) is None and path.chosen_sd == pytest.approx(0.05)   # 0.025 is past the limit

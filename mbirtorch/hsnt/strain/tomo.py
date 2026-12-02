@@ -864,12 +864,16 @@ class TomoFit:
         # voxels above half the material's maximum
         self.smooth_V = torch.zeros(self.R, device=V.device, dtype=V.dtype)
         self.sigma_V = torch.full((self.R,), float('inf'), device=V.device, dtype=V.dtype)
+        self.density_typ, self.density_rel = None, None     # each material's median density, and the relative SD
         if density_smooth:
             own = self.material_voxels(V)
+            self.density_typ = []
             for r in range(self.R):
                 v = V[..., r]; typ = v[own[..., r]].median() if bool(own[..., r].any()) else torch.ones(())
+                self.density_typ.append(typ)
                 self.sigma_V[r] = float(DENSITY_SMOOTH_REL * typ)
                 self.smooth_V[r] = vs / float(DENSITY_SMOOTH_REL * typ) ** 2
+            self.density_rel = DENSITY_SMOOTH_REL
         self.elastic = elastic if (elastic is not None and self.C == 6) else None
         self.traction = bool(traction) and self.elastic is not None
         self.eq_w = vs / eq_sd ** 2
@@ -1666,6 +1670,18 @@ class TomoFit:
         between iterations, as PriorPath does."""
         self.smooth_sd = smooth_sd
         self.smooth_E = 0.0 if smooth_sd is None else self._smooth_vs() / smooth_sd ** 2
+
+    def set_density_rel(self, rel):
+        """Set the volume-fraction smoothness prior's standard deviation to rel times each material's median volume
+        fraction (as DENSITY_SMOOTH_REL does at construction, with the same median and the same scaling with the grid)
+        during a fit. A smaller rel is a stronger prior. The fit must have been built with density_smooth=True. Use it
+        to change the prior's strength between iterations, as PriorPath does."""
+        assert self.density_typ is not None, 'set_density_rel needs a fit built with density_smooth=True'
+        vs = self.voxel_scale
+        for r, typ in enumerate(self.density_typ):
+            self.sigma_V[r] = float(rel * typ)
+            self.smooth_V[r] = vs / float(rel * typ) ** 2
+        self.density_rel = rel
 
     def _dens_wts(self, V):
         """Per-axis neighbour weights of the q-GGMRF density prior at V (its surrogate curvature rho'(d) / d per
@@ -4653,34 +4669,38 @@ def prolong(x, factor, mode='trilinear', weight=None):
     return out
 
 
-PATH_FACTOR = 2.0               # PriorPath: each stage multiplies the smoothness SD by this factor (a weaker prior)
+PATH_FACTOR = 2.0               # PriorPath: each step multiplies the SD by this factor (> 1: a weaker prior)
 PATH_STAGE_ITERS = 10           # PriorPath: the iterations of a stage (with rule 'paired', of each branch)
 PATH_STAGE_GROWTH = 1.0         # PriorPath: each stage's iterations over the stage's before it (rounded up)
 PATH_PATIENCE = 2               # PriorPath, rule 'sequential': it stops after this many stages without a new lowest deviance
 PATH_STAGE_MAX_FACTOR = 3       # PriorPath with stage_tol: a stage ends by this many times its iterations at the latest
-PATH_SD_RTOL = 1e-9             # PriorPath: an SD within this relative rounding of max_sd counts as max_sd
+PATH_SD_RTOL = 1e-9             # PriorPath: an SD within this relative rounding of limit counts as limit
 PATH_RULES = ('paired', 'sequential')   # PriorPath: the rules that compare the SDs (the first is the default)
 
 
 class PriorPath:
-    """Chooses the strain smoothness prior's strength during one fit from rays left out of its likelihood (held-out
-    views): a continuation path from a strong prior to weaker ones. Use it in place of a sweep of separate fits.
+    """Chooses a prior's strength during one fit from rays left out of its likelihood (held-out
+    views): a continuation path from one strength to the next. Use it in place of a sweep of separate fits. The path
+    walks over a standard deviation (SD): factor > 1 weakens the prior step by step, and factor < 1 strengthens it.
+    The SD can be the strain smoothness SD (TomoFit.set_smooth_sd) or the relative SD of the volume-fraction prior
+    (TomoFit.set_density_rel); the caller applies each SD that the path returns.
 
-    The fit starts at the smoothness SD start_sd. Its first stage has first_iters iterations (default stage_iters),
+    The fit starts at the SD start_sd. Its first stage has first_iters iterations (default stage_iters),
     which lets the rest of the fit settle from its start. After each stage the caller scores the fit on the held-out
     rays (TomoFit.heldout_deviance). Two rules compare the SDs.
     rule 'paired' (the default): from the state after the first stage, the fit runs stage_iters iterations at the
-    current SD, and then, from the same state again, stage_iters iterations at the SD times factor. The weaker SD is
-    accepted when its held-out deviance is the lower one, and its state is the start of the next pair. The path stops
-    at the first weaker SD that is not accepted, and the chosen state is the current SD's branch. Both SDs are scored
-    after the same number of iterations from the same state, so a held-out deviance that changes with the iterations
-    for other reasons (other unknowns that keep fitting the training rays) does not decide. Each pair costs two stages.
+    current SD, and then, from the same state again, stage_iters iterations at the SD times factor (the next SD). The
+    next SD is accepted when its held-out deviance is the lower one, and its state is the start of the next pair. The
+    path stops at the first next SD that is not accepted, and the chosen state is the current SD's branch. Both SDs
+    are scored after the same number of iterations from the same state, so a held-out deviance that changes with the
+    iterations for other reasons (other unknowns that keep fitting the training rays) does not decide. Each pair costs
+    two stages.
     rule 'sequential': each stage continues from the stage before it with the SD times factor, and the path stops after
     patience stages in a row without a new lowest held-out deviance. The chosen state is that of the lowest stage.
     With both rules, each stage after the first has growth times the iterations of the one before it (a pair's two
-    branches have the same length), and the path stops when the next SD would be above max_sd. With stage_tol
-    (micro-strain), a stage goes on after its iterations until the strain's RMS change in one iteration is below
-    stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations.
+    branches have the same length), and the path stops when the next SD would pass limit (above it for factor > 1,
+    below it for factor < 1). With stage_tol (micro-strain), a stage goes on after its iterations until the strain's
+    RMS change in one iteration is below stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations.
 
     Use: path = PriorPath(start_sd); tf.set_smooth_sd(path.sd); after each iteration it (counted from 1), when
     path.stage_over(it, step_ue), call sd = path.end_stage(it, tf.heldout_deviance(held_out), state), where state is
@@ -4690,13 +4710,13 @@ class PriorPath:
     stage's SD, branch, held-out deviance and iterations."""
 
     def __init__(self, start_sd, factor=PATH_FACTOR, stage_iters=PATH_STAGE_ITERS, growth=PATH_STAGE_GROWTH,
-                 patience=PATH_PATIENCE, max_sd=None, stage_tol=None, first_iters=None, rule=PATH_RULES[0],
+                 patience=PATH_PATIENCE, limit=None, stage_tol=None, first_iters=None, rule=PATH_RULES[0],
                  keep_device='cpu'):
-        assert start_sd > 0 and factor > 1 and stage_iters >= 1 and growth >= 1 and patience >= 1, \
+        assert start_sd > 0 and factor > 0 and factor != 1 and stage_iters >= 1 and growth >= 1 and patience >= 1, \
             (start_sd, factor, stage_iters, growth, patience)
         assert rule in PATH_RULES, rule
         self.sd, self.factor, self.growth, self.patience = float(start_sd), float(factor), float(growth), int(patience)
-        self.max_sd, self.stage_tol, self.keep_device, self.rule = max_sd, stage_tol, keep_device, rule
+        self.limit, self.stage_tol, self.keep_device, self.rule = limit, stage_tol, keep_device, rule
         self.first_iters, self.base_len = first_iters, int(stage_iters)
         self.stage_len, self.stage_start = int(stage_iters if first_iters is None else first_iters), 0
         self.stages, self.best, self.best_state, self.since_best, self.done = [], None, None, 0, False
@@ -4722,7 +4742,11 @@ class PriorPath:
             t.copy_(c.to(t.device))
 
     def _over_cap(self, sd):
-        return self.max_sd is not None and sd > self.max_sd * (1 + PATH_SD_RTOL)
+        if self.limit is None:
+            return False
+        if self.factor > 1:
+            return sd > self.limit * (1 + PATH_SD_RTOL)
+        return sd < self.limit * (1 - PATH_SD_RTOL)
 
     def _next_len(self, rec):
         """The next stage's length: stage_iters after the first stage, then growth times the stage before."""
@@ -4752,20 +4776,20 @@ class PriorPath:
         if self.since_best >= self.patience or self._over_cap(nxt):
             self.done = True
             return None
-        self.sd, self.stage_start, self.stage_len, self.branch = nxt, int(it), self._next_len(rec), 'weaker'
+        self.sd, self.stage_start, self.stage_len, self.branch = nxt, int(it), self._next_len(rec), 'next'
         return self.sd
 
     def _end_paired(self, it, rec, state):
-        if self.branch == 'same':                    # the current SD's branch: back to the pair's start, then weaker
+        if self.branch == 'same':                    # the current SD's branch: back to the pair's start, then the next SD
             self._same = (rec['stage'], self._copy(state))
             self._put(state, self._base); self.restored = True
-            self.sd, self.stage_start, self.branch = self.sd * self.factor, int(it), 'weaker'
+            self.sd, self.stage_start, self.branch = self.sd * self.factor, int(it), 'next'
             return self.sd
-        if self.branch == 'weaker' and rec['heldout_deviance'] >= self.stages[self._same[0]]['heldout_deviance']:
+        if self.branch == 'next' and rec['heldout_deviance'] >= self.stages[self._same[0]]['heldout_deviance']:
             self.best, self.best_state = self._same[0], self._same[1]       # not accepted: the current SD's branch
             self.done = True
             return None
-        # the first stage, or an accepted weaker SD: its state starts the next pair
+        # the first stage, or an accepted next SD: its state starts the next pair
         self._base = self._copy(state)
         self.best, self.best_state = rec['stage'], self._base
         if self._over_cap(self.sd * self.factor):
@@ -4788,6 +4812,6 @@ class PriorPath:
 
     def record(self):
         """The path for a log: its settings, its stages and the chosen stage."""
-        return dict(rule=self.rule, factor=self.factor, growth=self.growth, patience=self.patience, max_sd=self.max_sd,
+        return dict(rule=self.rule, factor=self.factor, growth=self.growth, patience=self.patience, limit=self.limit,
                     stage_tol=self.stage_tol, first_iters=self.first_iters, stage_iters=self.base_len,
                     stages=self.stages, chosen_stage=self.best, chosen_sd=self.chosen_sd)
