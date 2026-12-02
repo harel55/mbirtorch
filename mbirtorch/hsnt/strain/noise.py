@@ -65,7 +65,6 @@ def air_rays(T, shape, excluded=None, tiles=(1, 1), device=None):
     tile) must be air.
     device is where the sums are computed. The default, None, uses T's device. When T is kept in host memory, the
     caller can give a GPU, and each chunk of rays is then copied to it."""
-    from scipy import ndimage as nd
     P, K = T.shape
     dev = _device(T, device)
     mt = torch.empty(P, dtype=torch.float64, device=dev); se = torch.empty_like(mt)
@@ -73,7 +72,15 @@ def air_rays(T, shape, excluded=None, tiles=(1, 1), device=None):
         x = T[s:s + CHUNK].to(dev).double()
         mt[s:s + CHUNK] = x.mean(1)
         se[s:s + CHUNK] = torch.sqrt((x.diff(dim=1) ** 2).sum(1) / 2) / K
-    mt, se = mt.cpu().numpy().reshape(shape), se.cpu().numpy().reshape(shape)
+    return air_rays_from_means(mt.cpu().numpy(), se.cpu().numpy(), shape, excluded, tiles)
+
+
+def air_rays_from_means(mt, se, shape, excluded=None, tiles=(1, 1)):
+    """air_rays from each ray's mean transmission over the bins mt (rays,) and its standard error se (rays,): the root
+    of half the sum of squared differences between adjacent bins, over the number of bins. Use it when these were
+    computed in advance (for example by a cache builder), so that T need not be read; air_rays computes them from T."""
+    from scipy import ndimage as nd
+    mt, se = np.asarray(mt, np.float64).reshape(shape), np.asarray(se, np.float64).reshape(shape)
     sample = np.zeros(shape, bool)
     for rs, cs in _tile_slices(shape, tiles):                                      # each image's and tile's open beam
         m_, e_ = mt[:, rs, cs].reshape(shape[0], -1), se[:, rs, cs].reshape(shape[0], -1)
@@ -182,6 +189,28 @@ def view_levels(T, air, shape, tiles=(1, 1), device=None):
             a = idx[rs, cs][air[i, rs, cs]]
             if len(a):
                 lv[i, t] = float(_rows(T, torch.as_tensor(i * per + a, device=T.device), dev).double().mean())
+    return normalize_levels(lv)
+
+
+def view_levels_from_means(mt, air, shape, tiles=(1, 1), raw=False):
+    """view_levels from each ray's mean transmission over the bins mt (rays,), without T: an image's (or tile's) mean
+    over its air rays is the mean of their means. Returns the levels and the flagged pairs, as view_levels. With raw,
+    it returns only the levels (images, tiles) before they are divided by their median: with the rays split over
+    processes, each process finds its own images' raw levels, and normalize_levels then treats all of them together."""
+    mt = np.asarray(mt, np.float64).reshape(shape); air = np.asarray(air, bool).reshape(shape)
+    sl = _tile_slices(shape, tiles)
+    lv = np.ones((shape[0], len(sl)))
+    for i in range(shape[0]):
+        for t, (rs, cs) in enumerate(sl):
+            m_ = mt[i, rs, cs][air[i, rs, cs]]
+            if m_.size:
+                lv[i, t] = float(m_.mean())
+    return lv if raw else normalize_levels(lv)
+
+
+def normalize_levels(lv):
+    """Returns the levels lv (images, tiles) over their median and the (image, tile) pairs more than VIEW_OUTLIER robust
+    spreads from it (view_levels)."""
     lv = lv / np.median(lv)
     spread = 1.4826 * np.median(np.abs(lv - 1.0))
     flagged = [(int(i), int(t)) for i, t in zip(*np.nonzero(np.abs(lv - 1.0) > VIEW_OUTLIER * max(spread, 1e-12)))]

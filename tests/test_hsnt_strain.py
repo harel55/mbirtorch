@@ -4643,3 +4643,84 @@ def test_cubic46_texture_voxels_gradient():
         fit.tex_Q = tf.texture_rays(tf.V, Tx0, fit.W)
         change = tf.texture_step()
     assert change < 0
+
+
+def test_window_bins_nonfinite_extent():
+    """A non-finite edge extent (a trial state with a NaN or infinite strain) gives window bins inside the fine grid, so
+    the window's gather cannot index out of range (q1591, q1614: a device-side assert on the GPU)."""
+    from mbirtorch.hsnt.strain.model import Hybrid2
+    lam = np.linspace(1.9, 4.41, 400)
+    M = Hybrid2(lam, np.ones_like(lam), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device='cpu')
+    f0 = float(M.lamf[0])
+    nan, inf = float('nan'), float('inf')
+    lo = torch.tensor([nan, 2.5, -inf, inf, 3.0], dtype=torch.float64)
+    hi = torch.tensor([3.0, nan, 2.6, inf, inf], dtype=torch.float64)
+    wd = torch.tensor([0.0, 0.0, 0.0, 0.0, nan], dtype=torch.float64)
+    k0, k1 = M._window_bins(lo, hi, wd, f0)
+    assert bool(((k0 >= 0) & (k0 <= M.Kf) & (k1 >= k0) & (k1 <= M.Kf)).all()), (k0, k1)
+    k0f, k1f = M._window_bins(lo[[0]].nan_to_num(2.5), hi[[0]], wd[[0]], f0)          # finite extents keep their window
+    assert 0 < int(k0f) < int(k1f) <= M.Kf
+
+
+def test_air_rays_and_levels_from_means():
+    """air_rays_from_means and view_levels_from_means, from each ray's mean and standard error over the bins (a cache
+    builder's summaries), give the air rays and view levels that air_rays and view_levels compute from T."""
+    from mbirtorch.hsnt.strain.noise import air_rays, air_rays_from_means, view_levels, view_levels_from_means
+    rng = np.random.default_rng(5)
+    shape, K = (3, 16, 16), 40
+    level = np.array([1.0, 0.95, 1.05])[:, None, None, None]
+    T = np.ones(shape + (K,)) * level
+    T[:, 5:11, 5:11] *= 0.4                                                   # a sample in every view
+    T = (T + 0.01 * rng.standard_normal(T.shape)).reshape(-1, K)
+    Tt = torch.as_tensor(T)
+    air = air_rays(Tt, shape, tiles=(2, 2))
+    mt = T.mean(1); se = np.sqrt((np.diff(T, axis=1) ** 2).sum(1) / 2) / K
+    np.testing.assert_array_equal(air_rays_from_means(mt, se, shape, tiles=(2, 2)), air)
+    lv, fl = view_levels(Tt, air, shape, tiles=(2, 2))
+    lv2, fl2 = view_levels_from_means(mt, air, shape, tiles=(2, 2))
+    np.testing.assert_allclose(lv2, lv, rtol=1e-12)
+    assert fl2 == fl
+
+
+def test_qggmrf_second_derivative_closed_form():
+    """TomoFit._qggmrf_rho2 equals the second derivative of _qggmrf_rho_floored by automatic differentiation, from the
+    floor through the threshold to large differences (it replaced the autograd version in _strain_wts)."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit, QGGMRF_FLOOR_REL, QGGMRF_Q, QGGMRF_T
+    sx = 3.8e-4
+    a = torch.logspace(math.log10(QGGMRF_T * sx * QGGMRF_FLOOR_REL), math.log10(100 * sx), 400, dtype=torch.float64)
+    x = a.clone().requires_grad_(True)
+    g = torch.autograd.grad(TomoFit._qggmrf_rho_floored(x, sx, QGGMRF_Q, QGGMRF_T).sum(), x, create_graph=True)[0]
+    h = torch.autograd.grad(g.sum(), x)[0]
+    torch.testing.assert_close(TomoFit._qggmrf_rho2(a, sx, QGGMRF_Q, QGGMRF_T), h, rtol=1e-10, atol=0.0)
+
+
+def test_rebinned_model_is_dose_weighted_mean():
+    """With rebin, Hybrid2 predicts each joined bin as the dose-weighted mean of the unjoined model over its measured
+    bins (the joined bin's counts are their sum), also for a short group before a gap in the wavelengths and across a
+    sharp edge, so a joined fit carries no edge bias from evaluating the model at the joined bin's mean wavelength."""
+    from mbirtorch.hsnt.strain.model import Hybrid2
+    step, gap_at, gap = 0.0016, 230, 0.13
+    lam = 3.9 + step * np.arange(400)
+    lam[gap_at:] += gap                                                  # a shutter gap
+    dose = 50.0 * (1 + 0.3 * np.sin(lam * 7))
+    K_JOIN = 4
+    starts = np.r_[np.arange(0, gap_at, K_JOIN), np.arange(gap_at, len(lam), K_JOIN)]
+    sizes = np.diff(np.r_[starts, len(lam)])
+    lam_j = np.add.reduceat(lam, starts) / sizes
+    dose_j = np.add.reduceat(dose, starts)
+    lat = [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))]
+    M0 = Hybrid2(lam, dose, lat, smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64)
+    M1 = Hybrid2(lam_j, dose_j, lat, smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64,
+                 rebin=dict(lam=lam, dose_per_bin=dose, starts=starts))
+    assert torch.allclose(M0.lamf, M1.lamf)                              # the same fine grid
+    g = torch.zeros(M0.n_global, dtype=torch.float64)
+    g[M0.res_sl[0]:M0.res_sl[0] + 6] = torch.tensor([0.0, 0.0013, 0.0, 0.0, 0.0, 0.004], dtype=torch.float64)
+    edge = 4.054                                                        # a sharp edge (the 110 edge's place)
+    E = torch.exp(-(0.5 + 0.8 * (M0.lamf < edge).double()))[None, :]       # a step in attenuation on the fine grid
+    n0 = M0.apply_band(E, M0.band(g))[0].numpy()                         # the unjoined model per measured bin
+    n1 = M1.apply_band(E, M1.band(g))[0].numpy()                         # the joined model per joined bin
+    w = np.add.reduceat(dose * n0, starts) / np.add.reduceat(dose, starts)
+    np.testing.assert_allclose(n1, w, rtol=1e-5)
+    at_mean = np.interp(lam_j, lam, n0)                                  # the model at the joined bins' mean wavelength
+    assert np.abs(at_mean - w).max() > 10 * np.abs(n1 - w).max()         # which the joined model is not

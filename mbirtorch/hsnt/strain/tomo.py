@@ -30,7 +30,7 @@ from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
 from .bragg import warm_start, BraggSpectrum
-from ._dist import active, all_sum, all_sum_float, broadcast_objects, rank
+from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
@@ -54,6 +54,7 @@ SUPPORT_REL = 0.1               # the support: voxels whose 3 x 3 x 3 mean densi
 EQUILIBRIUM_SD = 1e-5           # the equilibrium prior's standard deviation of div(stress) / Young's modulus per voxel
 QGGMRF_P, QGGMRF_Q, QGGMRF_T = 2.0, 1.2, 1.0   # the edge-preserving density prior's exponents and threshold (the
 #                                              package's q-GGMRF defaults)
+CURVATURE_SLAB = 16              # _strain_wts: the planes of the strain differences whose curvature is computed at once
 QGGMRF_FLOOR_REL = 1e-7         # The q-GGMRF priors raise each absolute difference to at least this fraction of
                                 # QGGMRF_T times the prior's scale. The floor keeps the power q - p finite at a zero
                                 # difference.
@@ -1018,9 +1019,11 @@ class TomoFit:
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
         if Tx.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
-            return tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
+            tot = tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
                 + 0.5 * float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2
-        return tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+        else:
+            tot = tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+        return agree_float(tot, Tx.device)       # with the rays split, process 0's value (texture_step compares it)
 
     def _texture_prior_apply(self, X):
         """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
@@ -1106,10 +1109,12 @@ class TomoFit:
         rhs = -(grad_data + self._texture_prior_apply(self.Tx))
         x = torch.zeros_like(self.Tx); r_cg = rhs.clone(); p_cg = r_cg.clone(); rr = float((r_cg * r_cg).sum())
         for _ in range(cg_iters):
+            agree_(p_cg)                   # the summed product needs the same vector on every process (as H_data)
             q = At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg)
             al = rr / max(float((p_cg * q).sum()), 1e-30)
             x += al * p_cg; r_cg -= al * q; rn = float((r_cg * r_cg).sum())
             p_cg = r_cg + (rn / max(rr, 1e-30)) * p_cg; rr = rn
+        agree_(x)                          # with the rays split, process 0's solution, so the trials agree everywhere
         old_Tx, old_Q = self.Tx, fit.tex_Q
         obj0 = float(fit.data_loss()) + self.texture_prior(old_Tx)
         for step in TEXTURE_STEP_TRIES:
@@ -1607,6 +1612,20 @@ class TomoFit:
         ds = (a / (T * sx)) ** (q - QGGMRF_P)
         return a ** QGGMRF_P / (QGGMRF_P * sx ** QGGMRF_P) * ds / (1 + ds)
 
+    @staticmethod
+    def _qggmrf_rho2(a, sx, q=QGGMRF_Q, T=QGGMRF_T):
+        """The second derivative of _qggmrf_rho_floored at absolute differences a (at or above the floor), in closed
+        form. With r = q - p, ds = (a / (T sx))^r and g = ds / (1 + ds), the penalty is a^p g / (p sx^p), so its second
+        derivative is ((p - 1) a^(p-2) g + 2 a^(p-1) g' + a^p g'' / p) / sx^p, with g' = r ds / (a (1 + ds)^2) and
+        g'' = r ds / (a^2 (1 + ds)^2) (r - 1 - 2 r ds / (1 + ds)). It needs no automatic differentiation, so it keeps
+        no graph of strain-sized arrays (the 256^3 cube fit's largest memory, q1636)."""
+        p, r = QGGMRF_P, q - QGGMRF_P
+        ds = (a / (T * sx)) ** r
+        g = ds / (1 + ds)
+        g1 = r * ds / (a * (1 + ds) ** 2)
+        g2 = r * ds / (a ** 2 * (1 + ds) ** 2) * (r - 1 - 2 * r * ds / (1 + ds))
+        return ((p - 1) * a ** (p - 2) * g + 2 * a ** (p - 1) * g1 + a ** p * g2 / p) / sx ** p
+
     def _strain_wts(self, E, curvature=False):
         """Per-axis neighbour weights of the q-GGMRF strain prior at E, per material and component, or None for the
         quadratic prior: rho'(d) / d (the surrogate, whose weighted Laplacian at E is the prior's gradient), or with
@@ -1622,14 +1641,15 @@ class TomoFit:
                     for d in range(3)]
         out = []
         for d in range(3):
-            with torch.enable_grad():
-                # rho is even, so rho''(d) = rho''(|d|); the floor keeps zero differences at the quadratic curvature
-                x = self._sdiff(E, d).detach().double().abs().clamp_min(T * sx * QGGMRF_FLOOR_REL).requires_grad_(True)
-                # x is already floored. A second clamp at the same floor would make the derivatives at the floor
-                # depend on torch's choice of gradient at the clamp's boundary.
-                g = torch.autograd.grad(self._qggmrf_rho_floored(x, sx, q, T).sum(), x, create_graph=True)[0]
-                h = torch.autograd.grad(g.sum(), x)[0]
-            out.append(self._smooth_vs() * h.clamp_min(0).to(E.dtype))
+            # rho is even, so rho''(d) = rho''(|d|); the floor keeps zero differences at the quadratic curvature. The
+            # closed form is computed in float64 a slab of planes at a time, so only a slab's temporaries exist at once.
+            diff = self._sdiff(E, d).detach()
+            h = torch.empty_like(diff)
+            for s0 in range(0, diff.shape[0], CURVATURE_SLAB):
+                x = diff[s0:s0 + CURVATURE_SLAB].double().abs().clamp_min(T * sx * QGGMRF_FLOOR_REL)
+                h[s0:s0 + CURVATURE_SLAB] = self._qggmrf_rho2(x, sx, q, T).clamp_min(0).to(h.dtype)
+            del diff
+            out.append(self._smooth_vs() * h)
         return out
 
     def strain_lap(self, x, wts):
@@ -2154,7 +2174,7 @@ class TomoFit:
             tot += 0.5 * self.eq_w * float((self._eq_residual(self._elastic(E), mask).double() ** 2).sum())
         if getattr(self, 'D', None) is not None:
             tot += float(self._d0_prior(self.D.double()))
-        return tot
+        return agree_float(tot, V.device)        # with the rays split, process 0's value (the line searches compare it)
 
     def data_loss(self, V=None, E=None):
         """The deviance of all rays (no priors) for the volumes V, E, the current ones by default (then the fit's
@@ -2184,7 +2204,12 @@ class TomoFit:
         with torch.no_grad():
             for sl in self.fit.chunks():
                 tot += self.fit._chunk_total(self.fit.ray_loss(sl, W[sl], eps[sl], cache, eps_all=eps).sum())
-        return all_sum_float(float(tot), V.device), W, eps
+        tot = all_sum_float(float(tot), V.device)
+        if not math.isfinite(tot):
+            _warn_once(self, 'nonfinite_loss', 'A trial state of the volumes gave a non-finite data loss (a NaN or '
+                       'infinite volume fraction or strain), so the line search rejects that trial. The fit goes on '
+                       'with a shorter step. If it recurs, look for the step that produced the non-finite values.')
+        return tot, W, eps
 
     def loss(self, V=None, E=None, mask=None):
         return self.data_loss(V, E) + self.prior(self.V if V is None else V, self.E if E is None else E, mask)
@@ -2235,6 +2260,10 @@ class TomoFit:
         self.last_diagonal = (dV_, dE_)                                            # for AndersonMixing's scale
 
         def H_data(xV, xE):                                                        # the data's curvature alone
+            # With the rays split, each process projects the vector onto its own rays, and the back-projection sums
+            # the processes' parts. That sum is the curvature times the vector only when every process holds the
+            # same vector, so every process takes process 0's (in place; the CG's direction stays consistent).
+            agree_(xV, xE)
             z = self._fwd(xV, E * xV[..., None] + V[..., None] * xE, trace=self.anisotropic)
             y = torch.einsum('pab,pb->pa', Ffull, torch.cat(z, 1))
             bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)
@@ -2285,20 +2314,21 @@ class TomoFit:
             xV, xE = torch.zeros_like(V), torch.zeros_like(E)
             rV, rE = bV.clone(), bE.clone()
             zV, zE = prec(rV, rE)
-            rz0 = float((rV * zV).sum() + (rE * zE).sum())
+            rz0 = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)
             warm = self._prev_step if (self.cg_warm and self._prev_step is not None and self._prev_step[0].shape == V.shape) else None
             if warm is not None:
                 x0V, x0E = warm[0] * free, proj_E(warm[1] * fE)
                 hV, hE = H(x0V, x0E)
                 hV = hV + lam_ * dV_ * x0V; hE = hE + lam_ * dE_ * x0E
-                if float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())) < 0:
+                if agree_float(float(-(bV * x0V).sum() - (bE * x0E).sum() + 0.5 * ((x0V * hV).sum() + (x0E * hE).sum())),
+                               V.device) < 0:
                     xV, xE, rV, rE = x0V.clone(), x0E.clone(), bV - hV, bE - hE
                     zV, zE = prec(rV, rE)
             dV, dE = zV.clone(), zE.clone()
             if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS):
                 rz = self._cg_on_device(H, prec, lam_, dV_, dE_, xV, xE, rV, rE, zV, zE, dV, dE)
             else:
-                rz = float((rV * zV).sum() + (rE * zE).sum())
+                rz = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)
             for _ in range(0 if getattr(self, 'cg_device_scalars', CG_DEVICE_SCALARS) else self.cg_iters):
                 if not rz > 0:                   # converged exactly (or NaN): the next update would divide by zero (q1377)
                     break
@@ -2307,9 +2337,22 @@ class TomoFit:
                 a = rz / max(float((dV * hV).sum() + (dE * hE).sum()), 1e-30)
                 xV += a * dV; xE += a * dE; rV -= a * hV; rE -= a * hE
                 zV, zE = prec(rV, rE)
-                rz_new = float((rV * zV).sum() + (rE * zE).sum())
+                rz_new = agree_float(float((rV * zV).sum() + (rE * zE).sum()), V.device)   # the loop's test agrees
                 dV, dE = zV + (rz_new / rz) * dV, zE + (rz_new / rz) * dE; rz = rz_new
-            dec = float(-(gV * free * xV).sum() - (gE * fE * xE).sum())            # Newton decrement^2 (deviance)
+            bad_V, bad_E = int((~torch.isfinite(xV)).sum()), int((~torch.isfinite(xE)).sum())
+            if bad_V or bad_E:
+                _warn_once(self, 'nonfinite_step', f'The volume step\'s solution has {bad_V} non-finite volume entries '
+                           f'and {bad_E} non-finite strain entries (preconditioned residual {rz:.3g}). They are set to '
+                           f'zero, so those voxels do not move in this step. The rest of the step is kept.')
+                xV = torch.nan_to_num(xV, nan=0.0, posinf=0.0, neginf=0.0)
+                xE = torch.nan_to_num(xE, nan=0.0, posinf=0.0, neginf=0.0)
+                self.nonfinite_step = dict(volume=bad_V, strain=bad_E, rz=float(rz))
+            # With the rays split, every process takes process 0's solution and numbers, so that the line search
+            # evaluates the same trials and takes the same branches everywhere (each process solved on its own copy of
+            # the volumes, and a GPU's rounding can differ between processes).
+            agree_(xV, xE)
+            rz = agree_float(rz, V.device)
+            dec = agree_float(float(-(gV * free * xV).sum() - (gE * fE * xE).sum()), V.device)   # Newton decrement^2
             l0 = self.loss(mask=mask)
             lean = self.lean_passes
 
@@ -3021,7 +3064,7 @@ class TomoFit:
         r per + per - 1 (per is L for the levels and L - 1 for the intervals between them)."""
         lo, step, L = self._level_grid
         s = (E * self._view_weights()[v].to(E.dtype)).sum(-1).double()                        # (n, n, n, R)
-        t = (s - lo) / step
+        t = torch.nan_to_num((s - lo) / step, nan=0.0, posinf=float(L - 2), neginf=0.0)   # a NaN strain stays in range
         i0 = t.floor().clamp(0, L - 2)
         base = torch.arange(self.R, device=t.device) * per
         return i0.long() + base, (t - i0).to(self.V.dtype), step.to(self.V.dtype)
@@ -3204,6 +3247,7 @@ class TomoFit:
         ridge = self._coef_ridge()
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
+            agree_(state['Jc'])                                   # with the rays split, process 0's (an elastic solve's rounding)
         if P is not None and state.get('Pc') is None:
             state['Pc'] = P(state['c'])
         # With edge_levels, the data term is the strain-level model at the coefficients' strain Jc, on a level grid set
@@ -3222,6 +3266,11 @@ class TomoFit:
             gE = V[..., None] * bU
         c = state['c']
         g_c = Jt(gE) + 2 * ridge * c
+        # With the rays split, each process applies J and its transpose (elastic solves) to its own copy, and the GPU's
+        # rounding differs between processes. Every vector that enters a sum over the processes' rays, and every number
+        # that a decision compares, is process 0's, so that the sums are the curvature times one vector and every
+        # process takes the same branches.
+        agree_(g_c)
         if P is not None:
             g_c = g_c + 2 * rho * Pt(state['Pc'] if shift is None else state['Pc'] + shift)
         Qc = Q(c) if Q is not None else None
@@ -3229,7 +3278,9 @@ class TomoFit:
             g_c = g_c + 2 * rho_q * Qt(Qc)
 
         def H(d):                                                 # the curvature times d, the strain J d, and P d
+            agree_(d)
             Jd = J(d)
+            agree_(Jd)
             if levels:
                 y = torch.einsum('pab,pb->pa', F, self._level_jvp(Jd, V, Ec).float())
                 Hd = Jt(self._level_back(y, V, Ec)) + 2 * ridge * d
@@ -3243,6 +3294,7 @@ class TomoFit:
                 Pd = P(d); Hd = Hd + 2 * rho * Pt(Pd)
             if Q is not None:
                 Hd = Hd + 2 * rho_q * Qt(Q(d))
+            agree_(Hd, Pd)
             return Hd, Jd, Pd
 
         Jc, Pc = state['Jc'], state.get('Pc')
@@ -3252,32 +3304,33 @@ class TomoFit:
             v = torch.randn(c.shape, generator=gen, device=c.device, dtype=c.dtype)
             Hv, _, Pv = H(v)
             data_v = Hv - 2 * ridge * v - (0 if P is None else 2 * rho * Pt(Pv)) - (0 if Q is None else 2 * rho_q * Qt(Q(v)))
-            delta = max(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), 0.0)
+            delta = max(agree_float(float((v * data_v).sum()) / max(float((v * v * col_J).sum()), 1e-300), c.device), 0.0)
             diag = delta * col_J + 2 * ridge + (0 if col_P is None else 2 * rho * col_P)
             Minv = (lambda r_, d_=diag: r_ / d_) if make_precond is None else make_precond(delta, diag)
         x = torch.zeros_like(c); Jx = torch.zeros_like(Jc); Px = None if P is None else torch.zeros_like(Pc)
         r = -g_c; z = r if Minv is None else Minv(r); dd = z.clone()
-        rz = float((r * z).sum()); rr0 = float((r * r).sum()); rr = rr0
+        rz = agree_float(float((r * z).sum()), c.device); rr0 = agree_float(float((r * r).sum()), c.device); rr = rr0
         trace = [] if getattr(self, 'coef_cg_trace', False) else None
         for _ in range(cg_iters):
             if not rz > 0 or rr <= 1e-12 * rr0:
                 break
-            q, Jd, Pd = H(dd); a = rz / float((dd * q).sum())
+            q, Jd, Pd = H(dd); a = rz / agree_float(float((dd * q).sum()), c.device)
             x = x + a * dd; Jx = Jx + a * Jd
             if P is not None:
                 Px = Px + a * Pd
             r = r - a * q; z = r if Minv is None else Minv(r)
-            rz_new = float((r * z).sum()); beta = rz_new / rz
-            dd = z + beta * dd; rz = rz_new; rr = float((r * r).sum())
+            rz_new = agree_float(float((r * z).sum()), c.device); beta = rz_new / rz
+            dd = z + beta * dd; rz = rz_new; rr = agree_float(float((r * r).sum()), c.device)
             if trace is not None:
                 trace.append((math.sqrt(rr / max(rr0, 1e-300)), float(-(g_c * x).sum()), a, beta))
-        dec = float(-(g_c * x).sum())
+        agree_(x, Jx, Px)
+        dec = agree_float(float(-(g_c * x).sum()), c.device)
         s0 = 0.0 if shift is None else shift
         pen_p = (lambda al: 0.0) if P is None else (lambda al: rho * float(((Pc + al * Px + s0) ** 2).sum()))
         Qx = Q(x) if Q is not None else None
         pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         data = (lambda E_: self._level_pass(V, E_)[0]) if levels else (lambda E_: float(self.data_loss(V, E_)))
-        obj = lambda al: data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
+        obj = lambda al: agree_float(data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al), c.device)
         if levels:
             # The line search's strains run from Jc to Jc + EIGEN_LINE_MAX Jx. The levels are set again to span them, so
             # that no trial strain leaves the grid, and every value of the search, l0 included, is on that one grid.
@@ -3846,6 +3899,7 @@ class TomoFit:
         J = lambda c: A(c).to(self.E.dtype)
         if state['Jc'] is None:                                   # the strain of the coefficients (the map is linear, so
             state['Jc'] = J(state['c'])                           # it is updated by the step, not recomputed)
+            agree_(state['Jc'])                                   # with the rays split, process 0's (an elastic solve's rounding)
         Jt = state['At']
         col_J = None
         if getattr(self, 'eigen_precond', False):                 # the curvature's approximate diagonal, once per map
@@ -4139,6 +4193,7 @@ class TomoFit:
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
 
         def H(xV, xE, xg):
+            agree_(xV, xE, xg)                      # a sum over the processes' rays needs one vector (as volume_step)
             xgf = xg.float() * fgf
             zW, zU = self._fwd(xV * fV, E * (xV * fV)[..., None] + V[..., None] * (xE * fE))
             z = torch.cat([zW, zU], 1)
@@ -4159,7 +4214,7 @@ class TomoFit:
         def total(Vn, En, gn):
             g_keep = fit.g; fit.g = gn
             try:
-                return self.loss(Vn, En, mask=mask) + float(fit.spline_penalty(gn))
+                return agree_float(self.loss(Vn, En, mask=mask) + float(fit.spline_penalty(gn)), V.device)
             finally:
                 fit.g = g_keep
 
@@ -4180,21 +4235,22 @@ class TomoFit:
             rV, rE, rg = bV.clone(), bE.clone(), bg.clone()
             zV, zE, zg = prec(rV, rE, rg)
             dV, dE, dg = zV.clone(), zE.clone(), zg.clone()
-            rz = float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()); rz0 = rz
+            rz = agree_float(float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()), V.device); rz0 = rz
             for _ in range(JOINT_CG_ITERS):
                 hV, hE, hg = H(dV, dE, dg)
                 hV = hV + lam_ * dV_ * dV; hE = hE + lam_ * dE_ * dE; hg = hg + lam_ * torch.diagonal(Fg) * dg
-                den = float((dV * hV).sum() + (dE * hE).sum() + (dg * hg).sum())
+                den = agree_float(float((dV * hV).sum() + (dE * hE).sum() + (dg * hg).sum()), V.device)
                 if den <= 0:
                     break
                 a = rz / den
                 xV += a * dV; xE += a * dE; xg += a * dg; rV -= a * hV; rE -= a * hE; rg -= a * hg
                 zV, zE, zg = prec(rV, rE, rg)
-                rz_new = float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum())
+                rz_new = agree_float(float((rV * zV).sum() + (rE * zE).sum() + (rg * zg).sum()), V.device)
                 b = rz_new / max(rz, 1e-30)
                 dV, dE, dg = zV + b * dV, zE + b * dE, zg + b * dg; rz = rz_new
             self.last_cg = math.sqrt(max(rz, 0.0) / max(rz0, 1e-300))                 # the CG's final relative residual
-            dec = float(-(gV * fV * xV).sum() - (gE * fE * xE).sum() - (gg * xg).sum())
+            agree_(xV, xE, xg)
+            dec = agree_float(float(-(gV * fV * xV).sum() - (gE * fE * xE).sum() - (gg * xg).sum()), V.device)
             for alpha in (1.0, 0.5, 0.25):
                 Vn = (V + alpha * xV).clamp(0, self.v_max); En = E + alpha * xE
                 gn = fit.g.clone(); gn[idx] = gn[idx] + alpha * xg
@@ -4229,7 +4285,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None, ray_index=None):
+           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4295,7 +4351,10 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     split over the processes as well (the streamed fit, hsnt.denoise._dehydrate_split), and the global step's ray
     subset (fisher_rays) is drawn from the global indices, so the fit does not depend on the split, up to rounding.
     It is required when the rays are split, and it may be given without a split (arange(rays)) to run the same
-    streamed warm start in one process."""
+    streamed warm start in one process.
+    wave_rebin describes data whose wavelength bins each join several adjacent measured bins (Hybrid2's rebin): lam
+    and d are then the joined bins' wavelengths and doses, and the model is the dose-weighted mean over the measured
+    bins of each joined bin. None: the bins are the measured ones."""
     from mbirtorch import hsnt
     from mbirtorch.hsnt.denoise import _dehydrate_split
     from .model import _compute_device
@@ -4407,7 +4466,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if d0_from_data:
         a0 = [float(th[0]) for th in thetas]
     M = Hybrid2(lam, d, lats, smooth_degree=smooth_degree, n_contam=n_contam, device=device,
-                shape_model=shape_model,
+                shape_model=shape_model, rebin=wave_rebin,
                 texture_basis=TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
                 else texture_knots ** 3)
     g = torch.zeros(M.n_global, device=device, dtype=torch.float64)
