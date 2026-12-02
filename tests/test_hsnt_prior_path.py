@@ -171,6 +171,10 @@ def test_prior_path_rules():
     slow = PriorPath(1e-4, stage_iters=2, stage_tol=1.0)
     assert not slow.stage_over(2, 3.0) and slow.stage_over(3, 0.5)
     assert slow.stage_over(6, 3.0)                            # PATH_STAGE_MAX_FACTOR x 2 iterations at the latest
+    burn = PriorPath(1e-4, stage_iters=3, first_iters=8)
+    assert not burn.stage_over(7) and burn.stage_over(8)
+    burn.end_stage(8, 5.0, [x])
+    assert not burn.stage_over(10) and burn.stage_over(11)
 
 
 PATH_START_SD = 1e-5             # the phantom path's first smoothness SD (strong prior: almost no strain)

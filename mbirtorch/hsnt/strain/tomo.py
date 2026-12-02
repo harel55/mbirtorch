@@ -4667,7 +4667,9 @@ class PriorPath:
 
     The fit starts at the smoothness SD start_sd and runs in stages. After each stage the caller scores the fit on the
     held-out rays (TomoFit.heldout_deviance), and the next stage continues from the fit's state with the SD times
-    factor. A stage has stage_iters iterations, and each stage has growth times the iterations of the stage before it.
+    factor. The first stage has first_iters iterations (default stage_iters), which lets the rest of the fit settle
+    before the stages are compared. The second stage has stage_iters iterations, and each later stage has growth
+    times the iterations of the stage before it.
     With stage_tol (micro-strain), a stage goes on after its iterations until the strain's RMS change in one iteration
     is below stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations. The path stops after patience stages in
     a row without a new lowest held-out deviance, or when the next SD would be above max_sd. It keeps a copy of the
@@ -4680,12 +4682,13 @@ class PriorPath:
     path.stages holds each stage's SD, held-out deviance and iterations."""
 
     def __init__(self, start_sd, factor=PATH_FACTOR, stage_iters=PATH_STAGE_ITERS, growth=PATH_STAGE_GROWTH,
-                 patience=PATH_PATIENCE, max_sd=None, stage_tol=None, keep_device='cpu'):
+                 patience=PATH_PATIENCE, max_sd=None, stage_tol=None, first_iters=None, keep_device='cpu'):
         assert start_sd > 0 and factor > 1 and stage_iters >= 1 and growth >= 1 and patience >= 1, \
             (start_sd, factor, stage_iters, growth, patience)
         self.sd, self.factor, self.growth, self.patience = float(start_sd), float(factor), float(growth), int(patience)
         self.max_sd, self.stage_tol, self.keep_device = max_sd, stage_tol, keep_device
-        self.stage_len, self.stage_start = int(stage_iters), 0
+        self.first_iters, self.base_len = first_iters, int(stage_iters)
+        self.stage_len, self.stage_start = int(stage_iters if first_iters is None else first_iters), 0
         self.stages, self.best, self.best_state, self.since_best, self.done = [], None, None, 0, False
 
     def stage_over(self, it, step_ue=None):
@@ -4715,7 +4718,10 @@ class PriorPath:
             self.done = True
             return None
         self.sd, self.stage_start = nxt, int(it)
-        self.stage_len = int(math.ceil(self.stage_len * self.growth))
+        if rec['stage'] == 0 and self.first_iters is not None:
+            self.stage_len = self.base_len
+        else:
+            self.stage_len = int(math.ceil(self.stage_len * self.growth))
         return self.sd
 
     @property
@@ -4735,4 +4741,5 @@ class PriorPath:
     def record(self):
         """The path for a log: its settings, its stages and the chosen stage."""
         return dict(factor=self.factor, growth=self.growth, patience=self.patience, max_sd=self.max_sd,
-                    stage_tol=self.stage_tol, stages=self.stages, chosen_stage=self.best, chosen_sd=self.chosen_sd)
+                    stage_tol=self.stage_tol, first_iters=self.first_iters, stage_iters=self.base_len,
+                    stages=self.stages, chosen_stage=self.best, chosen_sd=self.chosen_sd)
