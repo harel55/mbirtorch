@@ -2128,9 +2128,10 @@ class FitB:
         """Moves the Poisson bound of the shared open beam's likelihood to the current state: the open beam's estimate b
         per pixel and bin, each ray's dose s_v b, and the transmission T O / b. A no-op without a shared open beam.
         With t_storage 'host' or t_dtype T_HALF, T stays the measured transmission, and T_chunk multiplies each chunk by
-        O / b."""
+        O / b. With the attribute hold_open_beam True, it keeps the current estimate (a diagnostic that holds the open
+        beam while the rest of the fit moves)."""
         ob = self.shared_open_beam
-        if ob is None:
+        if ob is None or getattr(self, "hold_open_beam", False):
             return
         key = tuple((t, t._version if torch.is_tensor(t) else None)
                     for t in (self.g, self.W, self.eps, self.f, self.ray_weight) + tuple(self.tex_Q or ()))

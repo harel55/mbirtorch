@@ -243,3 +243,23 @@ def test_prior_path_paired_rule():
     assert capped.end_stage(1, 5.0, [x]) == pytest.approx(1e-4)          # first, then same at 1e-4
     assert capped.end_stage(2, 5.0, [x]) == pytest.approx(2e-4)          # weaker at 2e-4
     assert capped.end_stage(3, 4.0, [x]) is None and capped.chosen_sd == pytest.approx(2e-4)
+
+
+def test_hold_open_beam():
+    """With hold_open_beam, a global step leaves the shared open beam's estimate as it was. Without it, the estimate
+    follows the fit."""
+    P, K = 40, 300
+    gen = torch.Generator().manual_seed(7)
+    pix = torch.arange(P) // 8
+    s_ = 0.9 + 0.2 * torch.rand(P, generator=gen, dtype=torch.float64)
+    O = torch.poisson(50.0 * torch.ones(5, K, dtype=torch.float64), generator=gen).clamp_min(1.0)
+    T = 0.5 + 0.5 * torch.rand(P, K, generator=gen, dtype=torch.float64)
+    for hold in (True, False):
+        fit = _cubic_fit(T, None, 'device')
+        fit.set_shared_open_beam(O, pix, s_)
+        fit.hold_open_beam = hold
+        b0 = fit.shared_open_beam['b'].clone()
+        fit.global_step()
+        fit.refresh_open_beam()
+        same = torch.equal(fit.shared_open_beam['b'], b0)
+        assert same == hold, hold
