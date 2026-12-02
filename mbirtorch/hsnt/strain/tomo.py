@@ -4249,7 +4249,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None, ray_index=None):
+           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4315,7 +4315,10 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     split over the processes as well (the streamed fit, hsnt.denoise._dehydrate_split), and the global step's ray
     subset (fisher_rays) is drawn from the global indices, so the fit does not depend on the split, up to rounding.
     It is required when the rays are split, and it may be given without a split (arange(rays)) to run the same
-    streamed warm start in one process."""
+    streamed warm start in one process.
+    wave_rebin describes data whose wavelength bins each join several adjacent measured bins (Hybrid2's rebin): lam
+    and d are then the joined bins' wavelengths and doses, and the model is the dose-weighted mean over the measured
+    bins of each joined bin. None: the bins are the measured ones."""
     from mbirtorch import hsnt
     from mbirtorch.hsnt.denoise import _dehydrate_split
     from .model import _compute_device
@@ -4427,7 +4430,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if d0_from_data:
         a0 = [float(th[0]) for th in thetas]
     M = Hybrid2(lam, d, lats, smooth_degree=smooth_degree, n_contam=n_contam, device=device,
-                shape_model=shape_model,
+                shape_model=shape_model, rebin=wave_rebin,
                 texture_basis=TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
                 else texture_knots ** 3)
     g = torch.zeros(M.n_global, device=device, dtype=torch.float64)

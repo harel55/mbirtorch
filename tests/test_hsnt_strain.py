@@ -4693,3 +4693,34 @@ def test_qggmrf_second_derivative_closed_form():
     g = torch.autograd.grad(TomoFit._qggmrf_rho_floored(x, sx, QGGMRF_Q, QGGMRF_T).sum(), x, create_graph=True)[0]
     h = torch.autograd.grad(g.sum(), x)[0]
     torch.testing.assert_close(TomoFit._qggmrf_rho2(a, sx, QGGMRF_Q, QGGMRF_T), h, rtol=1e-10, atol=0.0)
+
+
+def test_rebinned_model_is_dose_weighted_mean():
+    """With rebin, Hybrid2 predicts each joined bin as the dose-weighted mean of the unjoined model over its measured
+    bins (the joined bin's counts are their sum), also for a short group before a gap in the wavelengths and across a
+    sharp edge, so a joined fit carries no edge bias from evaluating the model at the joined bin's mean wavelength."""
+    from mbirtorch.hsnt.strain.model import Hybrid2
+    step, gap_at, gap = 0.0016, 230, 0.13
+    lam = 3.9 + step * np.arange(400)
+    lam[gap_at:] += gap                                                  # a shutter gap
+    dose = 50.0 * (1 + 0.3 * np.sin(lam * 7))
+    K_JOIN = 4
+    starts = np.r_[np.arange(0, gap_at, K_JOIN), np.arange(gap_at, len(lam), K_JOIN)]
+    sizes = np.diff(np.r_[starts, len(lam)])
+    lam_j = np.add.reduceat(lam, starts) / sizes
+    dose_j = np.add.reduceat(dose, starts)
+    lat = [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))]
+    M0 = Hybrid2(lam, dose, lat, smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64)
+    M1 = Hybrid2(lam_j, dose_j, lat, smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64,
+                 rebin=dict(lam=lam, dose_per_bin=dose, starts=starts))
+    assert torch.allclose(M0.lamf, M1.lamf)                              # the same fine grid
+    g = torch.zeros(M0.n_global, dtype=torch.float64)
+    g[M0.res_sl[0]:M0.res_sl[0] + 6] = torch.tensor([0.0, 0.0013, 0.0, 0.0, 0.0, 0.004], dtype=torch.float64)
+    edge = 4.054                                                        # a sharp edge (the 110 edge's place)
+    E = torch.exp(-(0.5 + 0.8 * (M0.lamf < edge).double()))[None, :]       # a step in attenuation on the fine grid
+    n0 = M0.apply_band(E, M0.band(g))[0].numpy()                         # the unjoined model per measured bin
+    n1 = M1.apply_band(E, M1.band(g))[0].numpy()                         # the joined model per joined bin
+    w = np.add.reduceat(dose * n0, starts) / np.add.reduceat(dose, starts)
+    np.testing.assert_allclose(n1, w, rtol=1e-5)
+    at_mean = np.interp(lam_j, lam, n0)                                  # the model at the joined bins' mean wavelength
+    assert np.abs(at_mean - w).max() > 10 * np.abs(n1 - w).max()         # which the joined model is not

@@ -1056,13 +1056,26 @@ class Hybrid2:
     BAND = (-240, 220)                                   # fine-grid offsets of a bin's band: the tail is on the left
 
     def __init__(self, lam, dose_per_bin, lattices, smooth_degree=LEGENDRE_DEGREE, n_contam=2, device="cuda", dtype=torch.float32,
-                 pad=0.1, edge_slope=False, shape_model=None, texture_basis=1):
+                 pad=0.1, edge_slope=False, shape_model=None, texture_basis=1, rebin=None):
+        """rebin describes data whose bins each join several adjacent measured bins, as a dict: 'lam' (the measured
+        bins' wavelengths), 'dose_per_bin' (their doses) and 'starts' (the first measured bin of each data bin). The
+        fine grid then keeps the measured bins' spacing, the dose weights come from the measured bins, and each data
+        bin's interval runs from its first measured bin's lower edge to its last one's upper edge. A data bin's model
+        is then the dose-weighted mean of the model over its measured bins, as its counts are their sum. None: the data
+        bins are the measured bins."""
         self.dev, self.dt = device, dtype
         lam = np.asarray(lam, dtype=np.float64)
-        lo, hi = bin_intervals(lam)
-        hf = float(np.median(np.diff(lam)))
-        lamf = np.arange(lam[0] - pad, lam[-1] + pad + 0.5 * hf, hf)
-        phi = np.interp(lamf, lam, np.asarray(dose_per_bin, dtype=np.float64))
+        if rebin is None:
+            lo, hi = bin_intervals(lam)
+            lam_m, dose_m = lam, np.asarray(dose_per_bin, dtype=np.float64)
+        else:
+            lam_m, dose_m = np.asarray(rebin['lam'], np.float64), np.asarray(rebin['dose_per_bin'], np.float64)
+            starts = np.asarray(rebin['starts'], np.int64)
+            lo_m, hi_m = bin_intervals(lam_m)
+            lo, hi = lo_m[starts], hi_m[np.r_[starts[1:], len(lam_m)] - 1]
+        hf = float(np.median(np.diff(lam_m)))
+        lamf = np.arange(lam_m[0] - pad, lam_m[-1] + pad + 0.5 * hf, hf)
+        phi = np.interp(lamf, lam_m, dose_m)
         f64 = dict(device=device, dtype=torch.float64)
         self.hf = hf
         self.f0 = float(lamf[0])        # The fine grid's first wavelength. Using this Python number needs no GPU read.
