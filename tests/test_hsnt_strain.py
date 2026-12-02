@@ -82,14 +82,15 @@ IC_FLOOR_TEST_STEPS = 6          # test_ic_soft_floor_releases_tau: global steps
 
 
 def test_ic_soft_floor_unchanged_above_floor(monkeypatch):
-    """The Ikeda-Carpenter kernel with the smooth floor (IC_TAU_SOFT_FLOOR, the default) equals the hard clamp's when
-    the slowing-down time a0 + a1 lambda is well above the floor."""
+    """The Ikeda-Carpenter kernel with the smooth floor (IC_TAU_SOFT_FLOOR True) equals the hard clamp's when the
+    slowing-down time a0 + a1 lambda is well above the floor."""
     from mbirtorch.hsnt.strain import model
     lam = np.linspace(1.9, 4.41, 1400)
     M = model.Hybrid2(lam, np.ones_like(lam), [('fcc', (3.52 * 0.99, 3.52 * 1.01))], smooth_degree=5, n_contam=1,
                       device='cpu')
     g = torch.zeros(M.n_global, dtype=torch.float64)
     g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor([0.0, 0.0012, 0.0004, 0.0006, 0.0, 0.0002], dtype=torch.float64)
+    monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', True)
     soft = M.band(g)
     monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', False)
     assert torch.equal(soft, M.band(g))
