@@ -54,6 +54,7 @@ SUPPORT_REL = 0.1               # the support: voxels whose 3 x 3 x 3 mean densi
 EQUILIBRIUM_SD = 1e-5           # the equilibrium prior's standard deviation of div(stress) / Young's modulus per voxel
 QGGMRF_P, QGGMRF_Q, QGGMRF_T = 2.0, 1.2, 1.0   # the edge-preserving density prior's exponents and threshold (the
 #                                              package's q-GGMRF defaults)
+CURVATURE_SLAB = 16              # _strain_wts: the planes of the strain differences whose curvature is computed at once
 QGGMRF_FLOOR_REL = 1e-7         # The q-GGMRF priors raise each absolute difference to at least this fraction of
                                 # QGGMRF_T times the prior's scale. The floor keeps the power q - p finite at a zero
                                 # difference.
@@ -1607,6 +1608,20 @@ class TomoFit:
         ds = (a / (T * sx)) ** (q - QGGMRF_P)
         return a ** QGGMRF_P / (QGGMRF_P * sx ** QGGMRF_P) * ds / (1 + ds)
 
+    @staticmethod
+    def _qggmrf_rho2(a, sx, q=QGGMRF_Q, T=QGGMRF_T):
+        """The second derivative of _qggmrf_rho_floored at absolute differences a (at or above the floor), in closed
+        form. With r = q - p, ds = (a / (T sx))^r and g = ds / (1 + ds), the penalty is a^p g / (p sx^p), so its second
+        derivative is ((p - 1) a^(p-2) g + 2 a^(p-1) g' + a^p g'' / p) / sx^p, with g' = r ds / (a (1 + ds)^2) and
+        g'' = r ds / (a^2 (1 + ds)^2) (r - 1 - 2 r ds / (1 + ds)). It needs no automatic differentiation, so it keeps
+        no graph of strain-sized arrays (the 256^3 cube fit's largest memory, q1636)."""
+        p, r = QGGMRF_P, q - QGGMRF_P
+        ds = (a / (T * sx)) ** r
+        g = ds / (1 + ds)
+        g1 = r * ds / (a * (1 + ds) ** 2)
+        g2 = r * ds / (a ** 2 * (1 + ds) ** 2) * (r - 1 - 2 * r * ds / (1 + ds))
+        return ((p - 1) * a ** (p - 2) * g + 2 * a ** (p - 1) * g1 + a ** p * g2 / p) / sx ** p
+
     def _strain_wts(self, E, curvature=False):
         """Per-axis neighbour weights of the q-GGMRF strain prior at E, per material and component, or None for the
         quadratic prior: rho'(d) / d (the surrogate, whose weighted Laplacian at E is the prior's gradient), or with
@@ -1622,14 +1637,15 @@ class TomoFit:
                     for d in range(3)]
         out = []
         for d in range(3):
-            with torch.enable_grad():
-                # rho is even, so rho''(d) = rho''(|d|); the floor keeps zero differences at the quadratic curvature
-                x = self._sdiff(E, d).detach().double().abs().clamp_min(T * sx * QGGMRF_FLOOR_REL).requires_grad_(True)
-                # x is already floored. A second clamp at the same floor would make the derivatives at the floor
-                # depend on torch's choice of gradient at the clamp's boundary.
-                g = torch.autograd.grad(self._qggmrf_rho_floored(x, sx, q, T).sum(), x, create_graph=True)[0]
-                h = torch.autograd.grad(g.sum(), x)[0]
-            out.append(self._smooth_vs() * h.clamp_min(0).to(E.dtype))
+            # rho is even, so rho''(d) = rho''(|d|); the floor keeps zero differences at the quadratic curvature. The
+            # closed form is computed in float64 a slab of planes at a time, so only a slab's temporaries exist at once.
+            diff = self._sdiff(E, d).detach()
+            h = torch.empty_like(diff)
+            for s0 in range(0, diff.shape[0], CURVATURE_SLAB):
+                x = diff[s0:s0 + CURVATURE_SLAB].double().abs().clamp_min(T * sx * QGGMRF_FLOOR_REL)
+                h[s0:s0 + CURVATURE_SLAB] = self._qggmrf_rho2(x, sx, q, T).clamp_min(0).to(h.dtype)
+            del diff
+            out.append(self._smooth_vs() * h)
         return out
 
     def strain_lap(self, x, wts):

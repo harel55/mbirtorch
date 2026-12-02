@@ -4681,3 +4681,15 @@ def test_air_rays_and_levels_from_means():
     lv2, fl2 = view_levels_from_means(mt, air, shape, tiles=(2, 2))
     np.testing.assert_allclose(lv2, lv, rtol=1e-12)
     assert fl2 == fl
+
+
+def test_qggmrf_second_derivative_closed_form():
+    """TomoFit._qggmrf_rho2 equals the second derivative of _qggmrf_rho_floored by automatic differentiation, from the
+    floor through the threshold to large differences (it replaced the autograd version in _strain_wts)."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit, QGGMRF_FLOOR_REL, QGGMRF_Q, QGGMRF_T
+    sx = 3.8e-4
+    a = torch.logspace(math.log10(QGGMRF_T * sx * QGGMRF_FLOOR_REL), math.log10(100 * sx), 400, dtype=torch.float64)
+    x = a.clone().requires_grad_(True)
+    g = torch.autograd.grad(TomoFit._qggmrf_rho_floored(x, sx, QGGMRF_Q, QGGMRF_T).sum(), x, create_graph=True)[0]
+    h = torch.autograd.grad(g.sum(), x)[0]
+    torch.testing.assert_close(TomoFit._qggmrf_rho2(a, sx, QGGMRF_Q, QGGMRF_T), h, rtol=1e-10, atol=0.0)
