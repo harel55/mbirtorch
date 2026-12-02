@@ -54,7 +54,7 @@ SUPPORT_REL = 0.1               # the support: voxels whose 3 x 3 x 3 mean densi
 EQUILIBRIUM_SD = 1e-5           # the equilibrium prior's standard deviation of div(stress) / Young's modulus per voxel
 QGGMRF_P, QGGMRF_Q, QGGMRF_T = 2.0, 1.2, 1.0   # the edge-preserving density prior's exponents and threshold (the
 #                                              package's q-GGMRF defaults)
-CURVATURE_SLAB = 16              # _strain_wts: the planes of the strain differences whose curvature is computed at once
+CURVATURE_SLAB = 16              # _strain_wts, _strain_prior_value: the planes of strain differences treated at once
 QGGMRF_FLOOR_REL = 1e-7         # The q-GGMRF priors raise each absolute difference to at least this fraction of
                                 # QGGMRF_T times the prior's scale. The floor keeps the power q - p finite at a zero
                                 # difference.
@@ -818,6 +818,11 @@ class TomoFit:
         # data's strain block from one forward projection.  Its output is the default preconditioner's up to rounding.
         # It is on by default, and it applies only to precond fft.
         self.fft_compact = True
+        # fft_single=True stores fft_compact's symbol and its inverse in single precision (each block is still
+        # inverted in double precision) and applies it with single-precision FFTs. It halves the preconditioner's
+        # memory (145 of the 256^3 cube fit's bytes per voxel, q1637) and only preconditions, so the step's solution
+        # differs by the conjugate gradients' path alone. Off by default.
+        self.fft_single = False
         # support=True: MONSTR's support prior in place of the weak strain ridge (strain held at 0 outside the sample)
         self.support = support
         self.R = fit.M.R
@@ -1675,9 +1680,11 @@ class TomoFit:
             tot = sum(per(self._sdiff(E, d).double() ** 2) for d in range(3))
             return 0.5 * self.smooth_E * float(tot)
         sx = float(self.smooth_sd); tot = 0.0
-        for d in range(3):
-            tot += float(per(self._qggmrf_rho(self._sdiff(E, d).double(), sx, getattr(self, 'strain_q', QGGMRF_Q),
-                                              getattr(self, 'strain_T', QGGMRF_T))))
+        q, T = getattr(self, 'strain_q', QGGMRF_Q), getattr(self, 'strain_T', QGGMRF_T)
+        for d in range(3):                    # a slab of planes at a time, so only a slab's float64 temporaries exist
+            diff = self._sdiff(E, d)
+            for s0 in range(0, diff.shape[0], CURVATURE_SLAB):
+                tot += float(per(self._qggmrf_rho(diff[s0:s0 + CURVATURE_SLAB].double(), sx, q, T)))
         return self._smooth_vs() * tot
 
     def _dens_wts(self, V):
@@ -2560,7 +2567,8 @@ class TomoFit:
         inv = self._invert_blocks(self._prior_symbol_half(), add)          # the symbol's storage now holds the inverse
 
         def apply(rV, rE):
-            f = torch.fft.rfftn(rE.double(), dim=(0, 1, 2))                                   # (n, n, n // 2 + 1, R, C)
+            f = torch.fft.rfftn(rE.float() if inv.dtype in (torch.float32, torch.complex64) else rE.double(),
+                                dim=(0, 1, 2))                                                # (n, n, n // 2 + 1, R, C)
             if inv.is_complex():
                 f = torch.matmul(inv, f[..., None])[..., 0]
             else:
@@ -2572,9 +2580,10 @@ class TomoFit:
     def _prior_symbol_half(self):
         """(n, n, n // 2 + 1, R, C, C): the strain priors' Fourier symbol (_prior_symbol) on the half of the spectrum
         that torch.fft.rfftn returns.  The symbol is real when the priors do not change under reflection through a
-        voxel, and it is then stored as float64.  symbol_imag_rel records, for the material where it is largest, the
+        voxel, and it is then stored as float64 (float32 with fft_single).  symbol_imag_rel records, for the material
+        where it is largest, the
         largest imaginary part relative to that material's largest real part.  When that ratio exceeds SYMBOL_IMAG_TOL,
-        the symbol is built again and stored as complex128, which takes twice the memory.  fft_compact_storage records
+        the symbol is built again and stored as complex128 (complex64), which takes twice the memory.  fft_compact_storage records
         which of the two was used."""
         R, C, V = self.R, self.C, self.V
         n = V.shape[0]; c = (n // 2,) * 3
@@ -2598,10 +2607,11 @@ class TomoFit:
                     out[..., r, :, k] = f if dtype.is_complex else f.real
             return out, float((imag / real.clamp_min(torch.finfo(torch.float64).tiny)).max())
 
-        out, self.symbol_imag_rel = build(torch.float64)
+        single = getattr(self, 'fft_single', False)
+        out, self.symbol_imag_rel = build(torch.float32 if single else torch.float64)
         if self.symbol_imag_rel > SYMBOL_IMAG_TOL:
             out = None                                      # the real symbol is freed before the complex one is built
-            out, _ = build(torch.complex128)
+            out, _ = build(torch.complex64 if single else torch.complex128)
         self.fft_compact_storage = 'complex' if out.is_complex() else 'real'
         return out
 

@@ -4724,3 +4724,28 @@ def test_rebinned_model_is_dose_weighted_mean():
     np.testing.assert_allclose(n1, w, rtol=1e-5)
     at_mean = np.interp(lam_j, lam, n0)                                  # the model at the joined bins' mean wavelength
     assert np.abs(at_mean - w).max() > 10 * np.abs(n1 - w).max()         # which the joined model is not
+
+
+FFT_SINGLE_TOL = 1e-3                      # fft_single: the largest relative difference from the double-precision output
+
+
+@pytest.mark.parametrize('storage', ['chosen', 'complex'])
+def test_fft_single_preconditioner(storage, monkeypatch):
+    """With fft_single, fft_compact's symbol is stored in single precision, and its output for single-precision volumes
+    is the 'fft' preconditioner's to FFT_SINGLE_TOL. The equilibrium prior makes the 6 x 6 blocks ill-conditioned, so
+    single precision keeps about three digits of their inverses, which a preconditioner does not need (it changes only
+    the conjugate gradients' path)."""
+    from mbirtorch.hsnt.strain import tomo
+    if storage == 'complex':
+        monkeypatch.setattr(tomo, 'SYMBOL_IMAG_TOL', -1.0)
+    n, R = 16, 2
+    tf, args = _fft_fit(n, R, dtype=torch.float32)
+    tf.fft_single = True
+    old, new = _both_preconditioners(tf, args)
+    g = torch.Generator().manual_seed(3)
+    rV, rE = torch.randn(n, n, n, R, generator=g), torch.randn(n, n, n, R, 6, generator=g)
+    z0, z1 = old(rV, rE)[1], new(rV, rE)[1]
+    assert z1.dtype == torch.float32
+    assert tf._prior_symbol_half().dtype in (torch.float32, torch.complex64)
+    rel = float((z1 - z0).norm() / z0.norm())
+    assert rel < FFT_SINGLE_TOL, (rel, tf.fft_compact_storage)
