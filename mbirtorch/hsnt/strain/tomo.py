@@ -29,6 +29,7 @@ import torch
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
+from .model import FIBER_COMPONENTS, FIBER_CRYSTAL_DIRS, FIBER_MAX_DEGREE, FIBER_SLOTS, fiber_kernel_legendre, legendre_even
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 
@@ -738,6 +739,22 @@ def _weight_product(w, cs, k):
     return out
 
 
+def _tangents(axis):
+    """Returns two orthonormal unit vectors (2, 3) perpendicular to the unit vector axis (3,)."""
+    a = np.asarray(axis, dtype=np.float64)
+    e = np.eye(3)[int(np.argmin(np.abs(a)))]
+    t1 = np.cross(a, e); t1 /= np.linalg.norm(t1)
+    return np.stack([t1, np.cross(a, t1)])
+
+
+def _hemisphere(n):
+    """Returns n unit vectors (n, 3) spread evenly over the hemisphere z > 0 (a Fibonacci lattice). An axis and its
+    opposite describe the same fiber, so these cover every axis."""
+    k = np.arange(n) + 0.5
+    z = 1 - k / n; rr = np.sqrt(1 - z * z); ph = np.pi * (1 + 5 ** 0.5) * k
+    return np.stack([rr * np.cos(ph), rr * np.sin(ph), z], 1)
+
+
 def _otsu_threshold(x):
     """Otsu's threshold of the values x: the cut of their histogram (OTSU_BINS bins) that maximizes the variance
     between the two classes."""
@@ -763,6 +780,15 @@ TEXTURE_RIDGE_SD = 1.0           # per-voxel texture: each coefficient's standar
 TEXTURE6_RIDGE_SD = 1.0
 TEXTURE_CG_ITERS = 20            # per-voxel texture: conjugate-gradient iterations of each texture step
 TEXTURE_STEP_TRIES = (1.0, 0.5, 0.25, 0.125)   # per-voxel texture: step lengths tried by the line search
+# Fiber texture components (shape_model 'fiber', set_texture_components). The weight and shape steps use
+# TEXTURE_CG_ITERS and TEXTURE_STEP_TRIES.
+FIBER_SEARCH_DIRECTIONS = 64     # fiber_add_component: candidate axes per crystal direction, over a hemisphere
+FIBER_START_STRENGTH = {"march_dollase": 0.6, "watson": 4.0}   # fiber_add_component: the candidates' strength
+FIBER_TRIALS = 3                 # fiber_add_component: the best-scoring candidates that are tried in full
+FIBER_TRIAL_STEPS = 3            # fiber_add_component: weight steps in each trial, before its shape step
+FIBER_TRIAL_MIN_ANGLE = 0.35     # fiber_add_component: radians between the axes of two tried candidates of one crystal direction
+FIBER_SHAPE_DAMPING = 1e-3       # fiber_shape_step: Levenberg-Marquardt damping, relative to the Fisher information's diagonal
+FIBER_SCORE_GROUP = 32           # fiber_add_component: candidates back-projected together
 
 class TomoFit:
     """The volume part of the tomographic fit. Per material r: a density volume V (n, n, n, R) and strain volumes E
@@ -1042,8 +1068,51 @@ class TomoFit:
             out[r] = torch.where(Wr > EPS_W_MIN, U[:, nc * i:nc * i + nc] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
 
+    def set_texture_components(self):
+        """Fiber texture components (shape_model 'fiber', with Hybrid2 texture_basis the number of components per
+        material). Each voxel's orientation distribution is (1 - sum_k w_k) times a random powder plus sum_k w_k times
+        component k, with weights w_k >= 0 and sum_k w_k <= 1, so its texture factor is non-negative. The weights Tx
+        (n, n, n, cubic materials, components) start at 0, a random powder, and have no prior. Each component's crystal
+        direction, axis and strength are shared by the whole sample. fiber_add_component switches a component on,
+        texture_step fits the weights and fiber_shape_step fits the axes and strengths."""
+        fit = self.fit; M = fit.M
+        if M.shape_model != 'fiber':
+            raise ValueError("texture components need shape_model 'fiber'")
+        self.tex_r = [r for r in range(M.R) if M._fiber_cubic(r)]
+        n = self.V.shape[0]
+        self.Tx = torch.zeros(n, n, n, len(self.tex_r), M.tex_nb, device=self.V.device, dtype=self.V.dtype)
+        self.sync()
+
+    def _components(self):
+        """True when the per-voxel texture holds fiber-component weights (set_texture_components)."""
+        return self.fit.M.shape_model == 'fiber'
+
+    def _component_on(self):
+        """Returns a bool tensor (cubic materials, components): True for the fiber components that are on."""
+        M = self.fit.M
+        on = [[c[0] > 0 for c in M.fiber_components(self.fit.g, r)] for r in self.tex_r]
+        return torch.as_tensor(on, dtype=torch.bool, device=self.V.device).reshape(len(self.tex_r), M.tex_nb)
+
+    @staticmethod
+    def _component_project(X, on):
+        """Returns the nearest point to the component weights X (..., materials, components) with every weight >= 0, each
+        material's weights summing to at most 1 in every voxel, and the weights of components that are off (on False)
+        at 0."""
+        Y = torch.where(on, X, torch.full_like(X, -1.0))
+        Z = Y.clamp_min(0)
+        over = Z.sum(-1, keepdim=True) > 1
+        u, _ = torch.sort(Y, dim=-1, descending=True)          # the projection onto the simplex (sum 1) where it is over
+        css = u.cumsum(-1) - 1
+        k = torch.arange(1, X.shape[-1] + 1, device=X.device, dtype=X.dtype)
+        cnt = (u - css / k > 0).sum(-1, keepdim=True).clamp_min(1)
+        theta = css.gather(-1, cnt - 1) / cnt.to(X.dtype)
+        return torch.where(over, (Y - theta).clamp_min(0), Z)
+
     def texture_prior(self, Tx):
-        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2."""
+        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2.
+        Fiber-component weights (set_texture_components) have no prior, so it is 0 for them."""
+        if self._components():
+            return 0.0
         tot = 0.0
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
@@ -1055,7 +1124,10 @@ class TomoFit:
         return agree_float(tot, Tx.device)       # with the rays split, process 0's value (texture_step compares it)
 
     def _texture_prior_apply(self, X):
-        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
+        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2 (0 for
+        fiber-component weights)."""
+        if self._components():
+            return torch.zeros_like(X)
         if X.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
             inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=X.dtype)
             inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
@@ -1128,7 +1200,10 @@ class TomoFit:
         gradients on the normal equations, then a line search on the data loss plus the texture prior. Each ray's
         Fisher information in its mean coefficients is (Y Y^T) x B, with Y the view's degree-4 harmonics and B
         (materials x materials) from each material's texture curve (FitB.texture_curve). Returns the objective's change.
-        With shape_model 'cubic46', the degree-4 and the degree-6 coefficients each have their own texture curve."""
+        With shape_model 'cubic46', the degree-4 and the degree-6 coefficients each have their own texture curve.
+        Fiber-component weights (set_texture_components) take a projected step: the weights at 0 that the gradient
+        pushes below 0 and the components that are off are held, and each trial point is projected onto the allowed
+        weights (_component_project)."""
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         fit = self.fit; nt = len(self.tex_r)
@@ -1136,10 +1211,19 @@ class TomoFit:
             return 0.0
         grad_data, A, At, fisher = self._texture_system()
         rhs = -(grad_data + self._texture_prior_apply(self.Tx))
+        free = None
+        if self._components():
+            on = self._component_on()
+            if not bool(on.any()):
+                return 0.0
+            free = (on & ~((self.Tx <= 0) & (grad_data > 0))).to(self.Tx.dtype)
+            rhs = rhs * free
         x = torch.zeros_like(self.Tx); r_cg = rhs.clone(); p_cg = r_cg.clone(); rr = float((r_cg * r_cg).sum())
         for _ in range(cg_iters):
             agree_(p_cg)                   # the summed product needs the same vector on every process (as H_data)
             q = At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg)
+            if free is not None:
+                q = q * free
             al = rr / max(float((p_cg * q).sum()), 1e-30)
             x += al * p_cg; r_cg -= al * q; rn = float((r_cg * r_cg).sum())
             p_cg = r_cg + (rn / max(rr, 1e-30)) * p_cg; rr = rn
@@ -1148,6 +1232,8 @@ class TomoFit:
         obj0 = float(fit.data_loss()) + self.texture_prior(old_Tx)
         for step in TEXTURE_STEP_TRIES:
             cand = old_Tx + step * x
+            if free is not None:
+                cand = self._component_project(cand, on)
             fit.tex_Q = self.texture_rays(self.V, cand, fit.W)
             obj = float(fit.data_loss()) + self.texture_prior(cand)
             if obj < obj0:
@@ -1174,8 +1260,11 @@ class TomoFit:
         Fisher information applied to mean coefficients (functions of tensors). See texture_step."""
         fit = self.fit; M = fit.M; nt = len(self.tex_r)
         nc = self.Tx.shape[-1]; no = 1 if nc == CUBIC4_COEFFS else 2      # the texture's orders: degree 4, and 6
+        comp = self._components()
+        if comp:                         # fiber components: one curve per component, and each ray's term is its weight
+            no = nc
         self._sync_if_needed(); cache = fit._state(fit.g); _, Rb, _ = cache
-        P = fit.P; Y = M._harmonics_views().to(self.V.dtype)
+        P = fit.P; Y = None if comp else M._harmonics_views().to(self.V.dtype)
         a = torch.zeros(P, nt * no, device=self.V.device, dtype=self.V.dtype)        # sum_k r d_r per ray
         B = torch.zeros(P, nt * no, nt * no, device=self.V.device, dtype=self.V.dtype)    # sum_k w d_r d_r' per ray
         # With lean_passes, this pass also sums the data loss, as data_loss would, so texture_step's obj0 costs no pass.
@@ -1187,16 +1276,16 @@ class TomoFit:
                 devs.append(fit._chunk_total(fit.deviance_terms(sl, m, T).sum(dtype=torch.float64)))
             r_ = fit.residual(sl, T, mm); w_ = fit.weight(sl, mm)
             W = fit.W[sl]
-            if no == 1:
+            if no == 1 and not comp:
                 d = torch.stack([-s_ * M.apply_band(E * (W[:, r:r + 1] * fit.texture_curve(sl, r)), Rb) for r in self.tex_r], 2)
-            else:                       # per material, the degree-4 and then the degree-6 curve
+            else:                       # per material, the degree-4 and then the degree-6 curve (or each component's)
                 d = torch.stack([-s_ * M.apply_band(E * (W[:, r:r + 1] * cv), Rb) for r in self.tex_r
                                  for cv in self._texture_curves(sl, r, no)], 2)
             a[sl] = torch.einsum('pk,pkr->pr', r_, d).to(a.dtype)
             B[sl] = torch.einsum('pk,pkr,pks->prs', w_, d, d).to(B.dtype)
         if devs is not None:
             fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
-        views = fit.ray_view; Yv = Y[views]                                         # (P, nc)
+        Yv = None if comp else Y[fit.ray_view]                                      # (P, nc)
         Wt = torch.stack([fit.W[:, r] for r in self.tex_r], 1)                      # (P, nt)
         inv_w = torch.where(Wt > EPS_W_MIN, 1.0 / Wt.clamp_min(EPS_W_MIN), torch.zeros_like(Wt))
         Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
@@ -1208,6 +1297,11 @@ class TomoFit:
         def At(Yr):                                      # its adjoint
             return pr.back((Yr * inv_w[..., None]).reshape(P, nc * nt)).reshape(*Vt.shape, nc) * Vt[..., None]
 
+        if comp:
+            def fisher(C):                               # each ray's Fisher information in its mean weights (P, nt, nc)
+                return torch.einsum('pab,pb->pa', B, C.reshape(P, nt * nc)).reshape(P, nt, nc)
+
+            return At(a.reshape(P, nt, nc)), A, At, fisher
         if no == 1:
             def fisher(C):                               # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
                 z = torch.einsum('pj,prj->pr', Yv, C)
@@ -1230,7 +1324,7 @@ class TomoFit:
         rays' edge terms and texture factors computed once."""
         fit = self.fit; M = fit.M; eps = fit.eps[sl]; tq = fit._views(sl)
         terms = M.edge_terms(fit.g, eps, r, fit._sd(sl))
-        fac = M.texture_factor_rays(fit.g, r, tq.views, tq.Q[r])
+        fac = None if self._components() else M.texture_factor_rays(fit.g, r, tq.views, tq.Q[r])
         return [fit.texture_curve(sl, r, eps, terms, fac, order=o) for o in range(no)]
 
     def texture_q(self, V, W):
@@ -1242,6 +1336,181 @@ class TomoFit:
             P = pr.fwd(V[..., r:r + 1] * B)
             out.append(torch.where(W[:, r:r + 1] > EPS_W_MIN, P / W[:, r:r + 1].clamp_min(EPS_W_MIN), torch.zeros_like(P)))
         return out
+
+    def _fiber_derivative_tables(self):
+        """Returns, for each fiber component that is on, (material r, component k, tangents (2, 3), dG (3, views,
+        edges, Kf)): the derivatives of the component's table (Hybrid2.fiber_tables) with respect to moves of its axis
+        along the two tangents and with respect to its strength, in the model's dtype."""
+        fit = self.fit; M = fit.M; out = []
+        g0 = fit.g.detach().double()
+        for r in self.tex_r:
+            for k, (code, ax, _) in enumerate(M.fiber_components(fit.g, r)):
+                if code <= 0:
+                    continue
+                Tg = torch.as_tensor(_tangents(ax), dtype=torch.float64, device=g0.device)
+                x0 = M.slices[r]['x'][0] + FIBER_SLOTS * k
+
+                def tab(th, x0=x0, r=r, k=k, Tg=Tg):
+                    gg = torch.cat([g0[:x0 + 1], g0[x0 + 1:x0 + 4] + th[:2] @ Tg, (g0[x0 + 4] + th[2]).reshape(1),
+                                    g0[x0 + FIBER_SLOTS:]])
+                    return M.fiber_tables(gg, r)[k]
+
+                th0 = torch.zeros(3, dtype=torch.float64, device=g0.device)
+                dG = torch.stack([torch.func.jvp(tab, (th0,), (torch.eye(3, dtype=torch.float64, device=g0.device)[j],))[1]
+                                  for j in range(3)]).to(M.dt)
+                out.append((r, k, Tg, dG))
+        return out
+
+    def fiber_shape_step(self, damping=FIBER_SHAPE_DAMPING):
+        """One Gauss-Newton step on the axes and strengths of the fiber components that are on (set_texture_components),
+        with the volumes, strain, spectra and component weights fixed, then a line search on the data loss. Each axis
+        moves in its tangent plane and each strength along its kernel's scale, so a component has 3 parameters. The
+        Fisher information has Levenberg-Marquardt damping (damping times its diagonal). Returns the data loss's change
+        (0 when no trial step lowers it)."""
+        if not self._components():
+            return 0.0
+        self.refresh_spread()
+        self.fit.refresh_open_beam()
+        fit = self.fit; M = fit.M
+        self._sync_if_needed()
+        dts = self._fiber_derivative_tables()
+        if not dts:
+            return 0.0
+        n = 3 * len(dts)
+        cache = fit._state(fit.g); _, Rb, _ = cache
+        grad = torch.zeros(n, dtype=torch.float64, device=fit.g.device)
+        F = torch.zeros(n, n, dtype=torch.float64, device=fit.g.device)
+        for sl in fit.chunks():
+            m, E, _, _, s_ = fit.mean(sl, cache=cache)
+            mm = m.clamp_min(1e-12); T = fit.T_chunk(sl)
+            r_ = fit.residual(sl, T, mm); w_ = fit.weight(sl, mm)
+            tq = fit._views(sl); eps = fit.eps[sl]; W = fit.W[sl]
+            terms, cols = {}, []
+            for r, k, _, dG in dts:
+                if r not in terms:
+                    terms[r] = M.edge_terms(fit.g, eps, r, fit._sd(sl))
+                h = fit.g[M.slices[r]['h'][0]:M.slices[r]['h'][1]].to(M.dt)
+                wq = W[:, r:r + 1] * tq.Q[r][:, k:k + 1].to(M.dt)
+                for j in range(3):
+                    cols.append(E * (wq * (h[None, :, None] * terms[r] * dG[j][tq.views]).sum(1)))
+            Jc = (-s_ * M.apply_band(torch.cat(cols, 0), Rb)).reshape(n, E.shape[0], -1)       # (parameters, Pc, K)
+            grad += torch.einsum('pk,npk->n', r_, Jc).double()
+            F += torch.einsum('pk,apk,bpk->ab', w_, Jc, Jc).double()
+        all_sum(grad); all_sum(F)
+        if not bool(torch.isfinite(F).all() & torch.isfinite(grad).all()) or float(torch.diagonal(F).max()) <= 0:
+            return 0.0                     # no component has weight yet, or the state is not finite
+        dg = torch.diagonal(F).clamp_min(1e-12 * float(torch.diagonal(F).max()))
+        step = torch.linalg.solve(F + damping * torch.diag(dg) + torch.diag(dg - torch.diagonal(F)), -grad)
+        agree_(step)
+        old = [(r, k, Tg, M.fiber_components(fit.g, r)[k]) for r, k, Tg, _ in dts]
+        loss0 = float(fit.data_loss())
+        for t in TEXTURE_STEP_TRIES:
+            d = (t * step).cpu().numpy()
+            for i, (r, k, Tg, (code, ax, s)) in enumerate(old):
+                M.set_fiber_component(fit.g, r, k, code, ax + d[3 * i:3 * i + 2] @ Tg.cpu().numpy(), s + d[3 * i + 2])
+            loss = float(fit.data_loss())
+            if loss < loss0:
+                return loss - loss0
+        for r, k, _, (code, ax, s) in old:
+            M.set_fiber_component(fit.g, r, k, code, ax, s)
+        return 0.0
+
+    def _fiber_scores(self, r, directions):
+        """Returns candidate fiber components of material r, a list of (code, axis), and their scores (a tensor). The
+        candidates are every crystal-direction code with axes spread over a hemisphere (directions of them) at the
+        kernel's start strength (FIBER_START_STRENGTH). A candidate's score is the sum over voxels of the squared
+        negative part of the data loss's gradient with respect to the candidate's weight at 0, over the candidate's mean
+        square factor less 1 over views and reflections, so that a candidate scores by how much of the misfit a
+        non-negative weight could take up rather than by its strength."""
+        fit = self.fit; M = fit.M; L = FIBER_MAX_DEGREE
+        cache = fit._state(fit.g); _, Rb, _ = cache
+        Sd = Rb if Rb.layout != torch.strided or Rb.shape == (M.K, M.Kf) else M.band_matrix(Rb, M.dt)
+        Sd = Sd.to_dense() if Sd.layout != torch.strided else Sd
+        codes = sorted(FIBER_CRYSTAL_DIRS)
+        S = M._fiber_sums(r)[codes].to(M.dt)                                            # (codes, edges, degrees)
+        slr = M.slices[r]
+        e = 2.0 * fit.g[slr['a']] / torch.sqrt(M.mats[r]['ns'])
+        pst = legendre_even((M.lamf[None, :] / e[:, None]).clamp(0.0, 1.0), L).to(M.dt)  # (degrees, edges, Kf)
+        axes = _hemisphere(directions)
+        dirs = torch.as_tensor(M.view_dirs, dtype=torch.float64, device=fit.g.device)
+        ax_t = torch.as_tensor(axes, dtype=torch.float64, device=fit.g.device)
+        lw = 2 * torch.arange(0, L + 1, 2, dtype=torch.float64, device=fit.g.device) + 1; lw[0] = 0.0
+        coef = lw * fiber_kernel_legendre(M.fiber_kernel, torch.tensor(FIBER_START_STRENGTH[M.fiber_kernel],
+                                                                         device=fit.g.device), L)
+        Pv = (legendre_even(dirs @ ax_t.T, L).permute(1, 2, 0) * coef).to(M.dt)       # (views, axes, degrees)
+        h = fit.g[slr['h'][0]:slr['h'][1]].to(M.dt)
+        gall = torch.zeros(fit.P, len(codes), len(axes), device=fit.g.device, dtype=M.dt)
+        for sl in fit.chunks():
+            m, E, _, _, s_ = fit.mean(sl, cache=cache)
+            mm = m.clamp_min(1e-12); T = fit.T_chunk(sl)
+            u = -((fit.residual(sl, T, mm) * s_) @ Sd.to(M.dt)) * E * fit.W[sl][:, r:r + 1]    # (Pc, Kf)
+            terms = M.edge_terms(fit.g, fit.eps[sl], r, fit._sd(sl))
+            Hl = torch.einsum('pef,lef->pel', u[:, None, :] * h[None, :, None] * terms, pst)
+            Hc = torch.einsum('cel,pel->pcl', S, Hl)                                     # (Pc, codes, degrees)
+            gall[sl] = torch.einsum('pjl,pcl->pcj', Pv[fit.ray_view[sl]], Hc)
+        gall = gall.reshape(fit.P, -1)
+        Wr = fit.W[:, r:r + 1]
+        inv_w = torch.where(Wr > EPS_W_MIN, 1.0 / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
+        Vr = self.V[..., r:r + 1]
+        scores = []
+        for c0 in range(0, gall.shape[1], FIBER_SCORE_GROUP):
+            c1 = min(c0 + FIBER_SCORE_GROUP, gall.shape[1])
+            gv = self.proj.with_q(c1 - c0).back((gall[:, c0:c1] * inv_w).contiguous()) * Vr
+            all_sum(gv)
+            scores.append((gv.clamp(max=0) ** 2).sum((0, 1, 2)).double())
+        amp = torch.einsum('cel,vjl->cvej', S.double(), Pv.double()).pow(2).mean((1, 2)).reshape(-1)
+        cand = [(c, axes[j]) for c in codes for j in range(len(axes))]
+        return cand, torch.cat(scores) / amp.clamp_min(1e-30)
+
+    def fiber_add_component(self, r=None, trials=FIBER_TRIALS, trial_steps=FIBER_TRIAL_STEPS,
+                            directions=FIBER_SEARCH_DIRECTIONS):
+        """Switches on one more fiber component of material r (the first cubic material by default), if one is off
+        (set_texture_components). Candidates are scored (_fiber_scores). The best `trials` of them, with axes at least
+        FIBER_TRIAL_MIN_ANGLE apart for the same crystal direction, are each tried from zero weight with trial_steps
+        weight steps (texture_step) and one shape step (fiber_shape_step). The trial with the lowest data loss is kept.
+        Trying several candidates in full guards against a poor start. Returns a dict with the component's index, the
+        data loss's change and the trials, or None when every component is on."""
+        fit = self.fit; M = fit.M
+        r = self.tex_r[0] if r is None else r
+        comps = M.fiber_components(fit.g, r)
+        off = [k for k, c in enumerate(comps) if c[0] == 0]
+        if not off:
+            return None
+        k_new = off[0]
+        self.refresh_spread(); fit.refresh_open_beam(); self._sync_if_needed()
+        cand, score = self._fiber_scores(r, directions)
+        picked = []
+        for j in torch.argsort(score, descending=True).tolist():
+            code, ax = cand[j]
+            if all(c != code or math.acos(min(1.0, abs(float(np.dot(ax, a2))))) > FIBER_TRIAL_MIN_ANGLE for c, a2 in picked):
+                picked.append((code, ax))
+            if len(picked) == trials:
+                break
+        loss0 = float(fit.data_loss())
+        saved = (self.Tx.clone(), fit.g.detach().clone(), M.lb.clone(), M.ub.clone())
+        best, tried = None, []
+        for code, ax in picked:
+            M.set_fiber_component(fit.g, r, k_new, code, ax, FIBER_START_STRENGTH[M.fiber_kernel])
+            for _ in range(trial_steps):
+                self.texture_step()
+            self.fiber_shape_step()
+            loss = float(fit.data_loss())
+            c_, a_, s_ = M.fiber_components(fit.g, r)[k_new]
+            tried.append(dict(code=int(code), start_axis=[float(v) for v in ax], axis=[float(v) for v in a_],
+                              strength=s_, loss_change=loss - loss0))
+            if best is None or loss < best[0]:
+                best = (loss, self.Tx.clone(), fit.g.detach().clone(), M.lb.clone(), M.ub.clone())
+            self.Tx = saved[0].clone()
+            with torch.no_grad():
+                fit.g.copy_(saved[1])
+            M.lb.copy_(saved[2]); M.ub.copy_(saved[3])
+            self.sync()
+        self.Tx = best[1]
+        with torch.no_grad():
+            fit.g.copy_(best[2])
+        M.lb.copy_(best[3]); M.ub.copy_(best[4])
+        self.sync()
+        return dict(component=k_new, loss_change=best[0] - loss0, trials=tried)
 
     def refresh_spread(self):
         """Each ray's spread of strain along the beam (fit.eps_sd, (rays, R)), from the current volumes: the
@@ -4327,7 +4596,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None):
+           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None, texture_components=FIBER_COMPONENTS,
+           fiber_kernel=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4359,6 +4629,9 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     each view's edges carry their own factor (it needs the strain-tensor weights, which hold the views' beam
     directions). The texture starts as a random powder. shape_model='cubic46' adds the degree-6 cubic harmonic (13 more
     coefficients; model.harmonics6), and texture_voxels then gives every voxel 22 coefficients.
+    shape_model='fiber' (an option, off by default) gives each cubic material texture_components fiber components with
+    per-voxel weights (TomoFit.set_texture_components), all off at the start. fiber_kernel names their axis density
+    (model.FIBER_KERNELS; None: model.FIBER_KERNEL). texture_voxels is not used with it.
     per_bin_dispersion=True divides the dose
     by each bin's measured dispersion (noise.noise_statistics' dispersion_per_bin) instead of the overall one; it needs
     noise='measure'. open_beam_obs: the open beam's counts over the sample's at T = 1, when each transmission was divided
@@ -4509,8 +4782,11 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
         a0 = [float(th[0]) for th in thetas]
     M = Hybrid2(lam, d, lats, smooth_degree=smooth_degree, n_contam=n_contam, device=device,
                 shape_model=shape_model, rebin=wave_rebin,
-                texture_basis=TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
+                texture_basis=int(texture_components) if shape_model == 'fiber'
+                else TEXTURE_COEFFS.get(shape_model, CUBIC4_COEFFS) if texture_voxels is not None
                 else texture_knots ** 3)
+    if fiber_kernel is not None:
+        M.fiber_kernel = fiber_kernel
     g = torch.zeros(M.n_global, device=device, dtype=torch.float64)
     g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, resolution[0], IC_START_A0, resolution[1] if IC_START_A1 is None else IC_START_A1,
                                                IC_START_LAM_R, IC_START_TS, 0.0, 0.0],
@@ -4610,7 +4886,9 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
                  strain_prior=strain_prior, smooth_order=smooth_order)
     if texture_knots > 1:
         tf.set_texture_basis(texture_knots)
-    if texture_voxels is not None:                       # (smooth_sd, ridge_sd) of the per-voxel texture's prior
+    if shape_model == 'fiber':
+        tf.set_texture_components()
+    elif texture_voxels is not None:                     # (smooth_sd, ridge_sd) of the per-voxel texture's prior
         tf.set_texture_voxels(*texture_voxels)
     if free_lattice:
         tf.free_lattice()

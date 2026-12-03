@@ -27,6 +27,7 @@ the contamination is separated from the neutron spectra before any lattice is so
 replaces H by Bragg materials. Loss: Poisson deviance of the counts, sum_pk d_k (m - T + T log(T / m)), d_k the open
 beam's counts per pixel in bin k; plus the L1 on f and a ridge on the splines.
 """
+import itertools
 import math
 import mmap
 import os
@@ -226,6 +227,92 @@ def cubic46_min(a, b):
     return (1 + a[None] * p4 + b[None] * legendre_p6(x)).amin(0)
 
 
+def legendre_even(x, degree):
+    """Returns the Legendre polynomials of the even degrees 0, 2, ..., degree at x, stacked along a new first axis.
+    degree must be even and at least 2."""
+    p_prev, p = torch.ones_like(x), x
+    out = [p_prev]
+    for l in range(1, degree):
+        p_prev, p = p, ((2 * l + 1) * x * p - l * p_prev) / (l + 1)
+        if (l + 1) % 2 == 0:
+            out.append(p)
+    return torch.stack(out, 0)
+
+
+def fiber_kernel_density(kernel, s, t):
+    """Returns the density, up to a constant factor, of a fiber component's axis at cos(angle to the fiber axis) t.
+    'march_dollase': (s^2 t^2 + (1 - t^2) / s)^(-3/2), with s = 1 a random powder, s < 1 a fiber and s > 1 a girdle.
+    'watson': exp(s (t^2 - 1)), the axial form of the von Mises-Fisher distribution, with s = 0 a random powder, s > 0 a
+    fiber and s < 0 a girdle. s and t broadcast."""
+    if kernel == "march_dollase":
+        return (s * s * t * t + (1 - t * t) / s) ** -1.5
+    if kernel == "watson":
+        return torch.exp(s * (t * t - 1))
+    raise ValueError(f"fiber kernel must be one of {FIBER_KERNELS}, not {kernel!r}")
+
+
+def fiber_kernel_legendre(kernel, s, degree=None):
+    """Returns the Legendre coefficients (..., degree / 2 + 1) of the even degrees 0, 2, ..., degree of each fiber
+    axis density (fiber_kernel_density) with strength s (...), normalized so that the degree-0 coefficient is 1. The
+    coefficient of degree l is the density's mean of P_l over the sphere. They are differentiable in s."""
+    degree = FIBER_MAX_DEGREE if degree is None else degree
+    s = torch.as_tensor(s, dtype=torch.float64)
+    t, w = np.polynomial.legendre.leggauss(FIBER_KERNEL_NODES)
+    t = torch.as_tensor(t, dtype=torch.float64, device=s.device); w = torch.as_tensor(w, dtype=torch.float64, device=s.device)
+    rho = fiber_kernel_density(kernel, s[..., None], t) * w                     # (..., nodes)
+    c = rho @ legendre_even(t, degree).T                                       # (..., degrees)
+    return c / c[..., :1]
+
+
+def cubic_orbit(direction):
+    """Returns the distinct unit vectors (n, 3) that the cubic point group makes from direction, with each vector and
+    its opposite counted once."""
+    v = np.asarray(direction, dtype=np.float64); v = v / np.linalg.norm(v)
+    out = []
+    for perm in itertools.permutations(range(3)):
+        for sg in itertools.product((1.0, -1.0), repeat=3):
+            u = np.array(sg) * v[list(perm)]
+            if not any(np.allclose(u, o) or np.allclose(u, -o) for o in out):
+                out.append(u)
+    return np.array(out)
+
+
+def fiber_family_sums(lattice, ns, crystal_dir, degree=None):
+    """Returns, for each h^2 + k^2 + l^2 in ns, the mean of P_l(h . c) over the unit vectors h of the reflections the
+    lattice type allows and over the cubic equivalents c of crystal_dir, for the even degrees l = 0, 2, ..., degree, as
+    an array (len(ns), degree / 2 + 1). A fiber component whose crystal direction crystal_dir lies along the fiber
+    axis gives reflection hkl the pole figure sum_l (2 l + 1) rho_l S_l P_l(y . axis), with rho_l the kernel's
+    coefficients (fiber_kernel_legendre) and S_l these sums."""
+    from .bragg import LATTICES
+    degree = FIBER_MAX_DEGREE if degree is None else degree
+    allowed = LATTICES[lattice]
+    orbit = torch.as_tensor(cubic_orbit(crystal_dir), dtype=torch.float64)
+    out = []
+    for n in ns:
+        n = int(round(float(n))); hm = int(math.isqrt(n)) + 1
+        hkl = [(h, k, l) for h in range(-hm, hm + 1) for k in range(-hm, hm + 1) for l in range(-hm, hm + 1)
+               if h * h + k * k + l * l == n and allowed(abs(h), abs(k), abs(l))]
+        u = torch.as_tensor(hkl, dtype=torch.float64) / math.sqrt(n)
+        out.append(legendre_even(u @ orbit.T, degree).mean((1, 2)).numpy())
+    return np.array(out)
+
+
+def fiber_pole_factor(kernel, s, sums, axis, dirs, st):
+    """Returns a fiber component's texture factor (views, edges, Kf) in float64: each reflection's pole figure averaged
+    over its diffraction cone in each view, sum_l (2 l + 1) rho_l(s) S_l P_l(sin theta) P_l(beam . axis), over the even
+    degrees up to FIBER_MAX_DEGREE. sums (edges, degrees) are the reflections' family sums (fiber_family_sums), axis (3,)
+    the fiber axis in the sample frame, dirs (views, 3) the beam directions and st (edges, Kf) sin(theta). A random
+    powder gives 1. Use it to check the fit's fiber components (Hybrid2.fiber_tables) or to make phantom textures."""
+    sums = torch.as_tensor(sums, dtype=torch.float64)
+    degree = 2 * (sums.shape[-1] - 1)
+    rho = fiber_kernel_legendre(kernel, s, degree)
+    lw = 2 * torch.arange(0, degree + 1, 2, dtype=torch.float64) + 1
+    axis = torch.as_tensor(axis, dtype=torch.float64); axis = axis / axis.norm()
+    pv = legendre_even(torch.as_tensor(dirs, dtype=torch.float64) @ axis, degree)          # (degrees, views)
+    pst = legendre_even(torch.as_tensor(st, dtype=torch.float64), degree)                   # (degrees, edges, Kf)
+    return torch.einsum('l,el,lv,lef->vef', rho * lw, sums, pv, pst)
+
+
 # A global parameter whose Fisher information is below this fraction of the largest is held in the global step.
 INFO_FLOOR = 1e-12
 CONTAM_MAX_SHARE = 0.99      # the contamination shares' largest sum per bin (the neutrons keep the rest)
@@ -251,7 +338,7 @@ MODEL_FLOOR = 1e-12              # The global Fisher passes clamp the model from
 P4_MIN = -3.0 / 7.0                # the smallest value of the Legendre polynomial P4 (at x^2 = 3/7)
 CUBIC4_FLOOR = 0.05              # cubic4: the smallest texture factor (a truncated expansion can go negative)
 CUBIC4_QUADRATURE = (12, 24)     # cubic4: Gauss-Legendre nodes in cos(polar) x uniform azimuths, exact for degree 8
-VIEW_TEXTURES = ("cubic4", "cubic46")   # shape models whose spectra depend on the view
+VIEW_TEXTURES = ("cubic4", "cubic46", "fiber")   # shape models whose spectra depend on the view
 # shape_model 'cubic46' adds the degree-6 cubic harmonic to cubic4. It uses CUBIC4_FLOOR as its smallest texture factor.
 TEXTURE6_DEGREE = 6              # the degree of the second cubic harmonic (harmonics6, cubic_k6)
 CUBIC4_COEFFS = 9                # the number of degree-4 texture coefficients per material (harmonics4)
@@ -259,13 +346,30 @@ CUBIC6_COEFFS = 13               # the number of degree-6 texture coefficients p
 CUBIC6_BOUND = 1.0               # cubic46: the bound on each degree-6 texture coefficient
 # the number of texture coefficients per material and basis function for each view-dependent shape model
 TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COEFFS}
+# shape_model 'fiber' (option, off by default): each voxel's orientation distribution is (1 - sum_k w_k) times a random
+# powder plus sum_k w_k times fiber component k, with weights w_k >= 0 per voxel and each component's crystal direction,
+# axis and strength shared by the whole sample. The factor is non-negative for all parameters.
+FIBER_COMPONENTS = 3             # fiber: the default number of components per material (Hybrid2 texture_basis)
+# fiber: the highest Legendre degree of the components' pole figures. With the strength bounds below, the left-out
+# degrees change a factor by at most 2e-6 (March-Dollase) and 4e-9 (Watson) (tests/test_hsnt_fiber.py).
+FIBER_MAX_DEGREE = 60
+FIBER_KERNEL_NODES = 256         # fiber: Gauss-Legendre nodes for each kernel's Legendre coefficients
+FIBER_KERNELS = ("march_dollase", "watson")   # fiber: the axis densities (fiber_kernel_density)
+FIBER_KERNEL = "march_dollase"   # fiber: the default axis density (Hybrid2.fiber_kernel)
+# fiber: each kernel's strength bounds. The March-Dollase bound 0.45 is a peak axis density of 11 times a powder's, and
+# its bound 2.0 a girdle with a peak of 2.8 times. The Watson bound 30 is a peak of 59 times.
+FIBER_STRENGTH_RANGE = {"march_dollase": (0.45, 2.0), "watson": (-10.0, 30.0)}
+FIBER_POWDER_STRENGTH = {"march_dollase": 1.0, "watson": 0.0}   # fiber: each kernel's strength of a random powder
+FIBER_SLOTS = 5                  # fiber: x-block slots per component (crystal-direction code, axis x, y, z, strength)
+# fiber: the crystal directions a component can hold along its axis, by code (code 0: the component is off)
+FIBER_CRYSTAL_DIRS = {1: (1, 0, 0), 2: (1, 1, 0), 3: (1, 1, 1)}
 EDGE_SPREAD_MIN = 1e-3           # edge_step: an edge spread below this share of a fine bin is a sharp step
 WINDOW_COMPILE = True             # compile the windowed spectrum's assembly on a GPU (fused passes; no-gradient evaluations)
 SHARED_WINDOW = False             # FitB.shared_window: one spectral window per material for all chunks of a pass, its fixed parts
                                   # computed once per state (rounding-level changes; needs lean_syncs)
 DEVIANCE_COMPILE = False          # FitB.deviance_compile: compile each chunk's deviance and its sum on a GPU (rounding-level changes)
 EDGE_SPREAD_REACH = 8.0          # edge spread: bins farther than this many widths from an edge take the sharp step's share
-SHAPE_MODELS = (None, "extinction", "texture", "cubic4", "cubic46")   # the shape models Hybrid2 accepts
+SHAPE_MODELS = (None, "extinction", "texture", "cubic4", "cubic46", "fiber")   # the shape models Hybrid2 accepts
 CONTAM_INNER_ITERS = 300     # inner accelerated proximal-gradient iterations of the contamination Newton step
 CONTAM_POWER_ITERS = 30      # power iterations for the largest curvature (the inner step size) of that step
 CONTAM_STEP_MARGIN = 1.05    # the inner step is 1 / (this x the largest curvature)
@@ -1120,6 +1224,11 @@ class Hybrid2:
         # the number of texture coefficients per material and basis function (0 without a view-dependent texture)
         self.n_tex = TEXTURE_COEFFS.get(shape_model, 0)
         nx = self.n_tex * self.tex_nb if shape_model in VIEW_TEXTURES else 2  # the linked shape block's width
+        if shape_model == "fiber":
+            # texture_basis is the number of fiber components per material. Each has FIBER_SLOTS x-block slots
+            # (set_fiber_component), and all are off at the start.
+            nx = FIBER_SLOTS * self.tex_nb
+        self.fiber_kernel = FIBER_KERNEL                                    # shape_model 'fiber': the axis density
         for m in self.mats:
             ne = len(m["ns"]); o = off + 1 + 2 * ne
             sl = dict(a=off, h=(off + 1, off + 1 + ne), t=(off + 1 + ne, o), x=(o, o + nx), c=(o + nx, o + nx + 2),
@@ -1161,6 +1270,93 @@ class Hybrid2:
         ub[self.res_sl[0]:self.res_sl[1]] = [0.006, 0.002, 0.01, 0.004, 10.0, 0.04, 0.0, 0.0]
         lb[self.kap_sl[0]:self.kap_sl[1]] = 0.0
         self.lb = torch.as_tensor(lb, **f64); self.ub = torch.as_tensor(ub, **f64)
+
+    @property
+    def ray_texture(self):
+        """True when each ray carries its own texture weights: a texture field, a per-voxel texture or fiber
+        components (shape_model 'fiber')."""
+        return self.tex_nb > 1 or self.shape_model == "fiber"
+
+    def set_fiber_component(self, g, r, k, code, axis, strength):
+        """Sets material r's fiber component k in g (shape_model 'fiber'). Code 0 switches it off. Codes 1, 2 and 3 put
+        the crystal direction <100>, <110> or <111> (FIBER_CRYSTAL_DIRS) along the sample direction axis (3,), with the
+        kernel's strength (fiber_kernel_density), which is clipped to FIBER_STRENGTH_RANGE. The bounds hold these slots
+        at their values, so the global step leaves them alone. TomoFit.fiber_shape_step fits them."""
+        lo, hi = FIBER_STRENGTH_RANGE[self.fiber_kernel]
+        ax = np.asarray(axis, dtype=np.float64); ax = ax / np.linalg.norm(ax)
+        if ax[np.argmax(np.abs(ax))] < 0:                  # an axis and its opposite are the same component
+            ax = -ax
+        vals = torch.tensor([float(code), *ax, min(max(float(strength), lo), hi)], dtype=torch.float64)
+        x0 = self.slices[r]["x"][0] + FIBER_SLOTS * k
+        with torch.no_grad():
+            g[x0:x0 + FIBER_SLOTS] = vals.to(g.device)
+        self.lb[x0:x0 + FIBER_SLOTS] = vals.to(self.lb.device); self.ub[x0:x0 + FIBER_SLOTS] = vals.to(self.ub.device)
+
+    def fiber_components(self, g, r):
+        """Returns material r's fiber components (shape_model 'fiber') as a list of (code, unit axis (3,), strength),
+        one per component."""
+        x0 = self.slices[r]["x"][0]
+        p = g[x0:x0 + FIBER_SLOTS * self.tex_nb].detach().double().cpu().numpy().reshape(self.tex_nb, FIBER_SLOTS)
+        return [(int(round(q[0])), q[1:4] / max(np.linalg.norm(q[1:4]), 1e-30), float(q[4])) for q in p]
+
+    def _fiber_cubic(self, r):
+        """True when material r has a cubic lattice, the only kind that fiber components describe."""
+        from .bragg import hcp_ratio
+        return hcp_ratio(self.mats[r]["lattice"]) is None
+
+    def _fiber_sums(self, r):
+        """Returns material r's family sums (fiber_family_sums) for every crystal-direction code, (codes, edges,
+        degrees) in float64, with zeros for code 0. They are computed once."""
+        c = self.mats[r].get("fiber_sums")
+        if c is None:
+            ns = self.mats[r]["ns"].cpu().numpy()
+            rows = [np.zeros((len(ns), FIBER_MAX_DEGREE // 2 + 1))]
+            rows += [fiber_family_sums(self.mats[r]["lattice"], ns, FIBER_CRYSTAL_DIRS[cd]) for cd in sorted(FIBER_CRYSTAL_DIRS)]
+            c = torch.as_tensor(np.stack(rows), dtype=torch.float64, device=self.dev)
+            self.mats[r]["fiber_sums"] = c
+        return c
+
+    def fiber_tables(self, g, r):
+        """Returns the texture factor less 1 of each of material r's fiber components, (components, views, edges, Kf)
+        in float64, at its unstrained edges: each reflection's pole figure averaged over its diffraction cone in each
+        view (fiber_pole_factor), less a random powder's 1. A component that is off gives 0. The result is
+        differentiable in g."""
+        sl = self.slices[r]; x0 = sl["x"][0]; L = FIBER_MAX_DEGREE
+        p = g[x0:x0 + FIBER_SLOTS * self.tex_nb].reshape(self.tex_nb, FIBER_SLOTS)
+        code = p[:, 0].detach().round().long().clamp(0, len(FIBER_CRYSTAL_DIRS))
+        axis = p[:, 1:4] / p[:, 1:4].norm(dim=1, keepdim=True).clamp_min(1e-12)
+        on = code > 0                                  # an off component's slots may hold any strength, such as 0
+        s = torch.where(on, p[:, 4], torch.full_like(p[:, 4], FIBER_POWDER_STRENGTH[self.fiber_kernel]))
+        rho = fiber_kernel_legendre(self.fiber_kernel, s, L) * on[:, None]            # (components, degrees)
+        lw = 2 * torch.arange(0, L + 1, 2, dtype=torch.float64, device=self.dev) + 1
+        lw[0] = 0.0                                                                     # less the powder's 1
+        S = self._fiber_sums(r)[code]                                                   # (components, edges, degrees)
+        e = 2.0 * g[sl["a"]] / torch.sqrt(self.mats[r]["ns"])
+        st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)
+        pst = legendre_even(st, L)                                                      # (degrees, edges, Kf)
+        dirs = torch.as_tensor(self.view_dirs, dtype=torch.float64, device=self.dev)
+        pv = legendre_even(dirs @ axis.T, L).permute(2, 1, 0)                           # (components, views, degrees)
+        A = (rho * lw)[:, None, None, :] * S[:, None, :, :] * pv[:, :, None, :]        # (components, views, edges, degrees)
+        return torch.einsum('kvel,lef->kvef', A, pst)
+
+    def fiber_tables_kept(self, g, r):
+        """Returns fiber_tables in the model's dtype. They are kept while g is the same tensor and unchanged, and they
+        are computed afresh when g carries derivatives."""
+        traced = g.requires_grad
+        try:
+            traced = traced or torch._C._functorch.is_functorch_wrapped_tensor(g)
+        except AttributeError:
+            pass
+        if traced:
+            return self.fiber_tables(g, r).to(self.dt)
+        c = getattr(self, "_fiber_memo", None)
+        if c is None or c[0]() is not g or c[1] != g._version or c[2] is not self.view_dirs:
+            c = (weakref.ref(g), g._version, self.view_dirs, {})
+            self._fiber_memo = c
+        if r not in c[3]:
+            with torch.no_grad():
+                c[3][r] = self.fiber_tables(g, r).to(self.dt)
+        return c[3][r]
 
     def set_dec(self, r, alpha, beta):
         """Each reflection of material r sees its own lattice strain (user 2026-11-22: elastic anisotropy): the edge e
@@ -1265,8 +1461,10 @@ class Hybrid2:
     def _texture_term(self, g, r, views):
         """Returns each ray's cubic4 texture term A (Pc,) in float64 for material r. The term is the sum over the
         degree-4 harmonics of the ray's view times the ray's mean coefficients. It is None without a view-dependent
-        texture or without views."""
+        texture or without views, and with shape_model 'fiber', whose factor is not linear in one term."""
         sl = self.slices[r]
+        if self.shape_model == "fiber":
+            return None
         if self.shape_model == "cubic46" and views is not None:
             return self._texture_terms46(g, r, views)
         if isinstance(views, RayTexture):
@@ -1345,8 +1543,8 @@ class Hybrid2:
         (Pc, Kf), in closed form: every edge moves in proportion to a. plan is a WindowPlan for these rays
         (FitB.lean_syncs), or None. A window wider than the rays' own gives the same sums, because its extra bins are
         masked. with_de=True also returns the spectra's derivatives with respect to each ray's strain along the beam and
-        its mean trace, in closed form (_strain_slopes)."""
-        if self.shape_model in ("extinction", "texture"):
+        its mean trace, in closed form (_strain_slopes). shape_model 'fiber' also returns None."""
+        if self.shape_model in ("extinction", "texture", "fiber"):
             return None
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
@@ -1713,8 +1911,18 @@ class Hybrid2:
         over the sample: 1 + k4(hkl) P4(sin theta) sum_j Y4_j(beam) cbar_j, where cbar_j = sum_b beta_jb Q_b is the
         ray's density-weighted average of coefficient j's field (beta: the x block as (9, nb); Q (Pc, nb): the rays'
         basis weights). With nb = 1 and Q = 1 it equals texture_factor. For shape_model 'cubic46', the factor also has
-        the degree-6 term (texture_factor)."""
+        the degree-6 term (texture_factor). For shape_model 'fiber', Q (Pc, components) holds the rays' mean component
+        weights, and the factor is 1 + sum_k Q_k (F_k - 1), with F_k component k's factor in the ray's view
+        (fiber_tables). It is not held at a floor, because it is non-negative."""
         m, sl = self.mats[r], self.slices[r]; x0 = sl["x"][0]
+        if self.shape_model == "fiber":
+            if not self._fiber_cubic(r):
+                return torch.ones(len(views), len(m["ns"]), self.Kf, dtype=self.dt, device=self.dev)
+            G = self.fiber_tables_kept(g, r); Q = Q.to(G.dtype)
+            fac = 1 + Q[:, 0, None, None] * G[0][views]
+            for k in range(1, G.shape[0]):
+                fac = fac + Q[:, k, None, None] * G[k][views]
+            return fac.to(self.dt)
         e = 2.0 * g[sl["a"]] / torch.sqrt(m["ns"])
         st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)
         p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8                                            # (edges, Kf)
@@ -1749,7 +1957,10 @@ class Hybrid2:
         view and reflection, 1 + k4(hkl) P4(sin theta) sum_j c_j Y4_j(beam). This is the lowest-order texture of a cubic
         crystal (harmonics4, cubic_k4). P4(sin theta) is the average of a degree-4 harmonic over the diffraction cone
         (Funk-Hecke). The cone closes on the beam at the edge. For shape_model 'cubic46', the factor also has the
-        degree-6 term k6(hkl) P6(sin theta) sum_j d_j Y6_j(beam) (harmonics6, cubic_k6)."""
+        degree-6 term k6(hkl) P6(sin theta) sum_j d_j Y6_j(beam) (harmonics6, cubic_k6). shape_model 'fiber' has no
+        texture without per-voxel weights (texture_factor_rays)."""
+        if self.shape_model == "fiber":
+            raise ValueError("shape_model 'fiber' needs per-voxel component weights (TomoFit.set_texture_components)")
         m, sl = self.mats[r], self.slices[r]; x0 = sl["x"][0]
         e = 2.0 * g[sl["a"]] / torch.sqrt(m["ns"])                                              # unstrained edges
         st = (self.lamf[None, :] / e[:, None]).clamp(0.0, 1.0)                                  # sin(theta), (edges, Kf)
@@ -2249,7 +2460,7 @@ class FitB:
     def _texture(self, g):
         """The texture factors per material at g (cubic4), computed once per state of g and kept; None when g carries
         derivatives (automatic differentiation then goes through the factor) or there is no view-dependent texture."""
-        if self.M.shape_model not in VIEW_TEXTURES or self.ray_view is None or g.requires_grad or self.M.tex_nb > 1:
+        if self.M.shape_model not in VIEW_TEXTURES or self.ray_view is None or g.requires_grad or self.M.ray_texture:
             return None
         try:
             if torch._C._functorch.is_functorch_wrapped_tensor(g):
@@ -2274,7 +2485,7 @@ class FitB:
         texture field, a RayTexture that also carries the rays' basis weights (tex_Q, set by TomoFit.sync)."""
         if self.ray_view is None:
             return None
-        if self.M.tex_nb > 1:                       # before the field's weights exist: no views, so a random powder
+        if self.M.ray_texture:                      # before the field's weights exist: no views, so a random powder
             return None if self.tex_Q is None else RayTexture(self.ray_view[sl], [Q[sl] for Q in self.tex_Q])
         return self.ray_view[sl]
 
@@ -2336,7 +2547,7 @@ class FitB:
         the widest over all rays, so one width serves every chunk of a pass. With eps_all None, each chunk finds its
         own width."""
         M = self.M
-        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture"):
+        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture", "fiber"):
             return None
         widths = None if eps_all is None else self._window_widths(g, eps_all)
         starts = getattr(self, "_window_starts", None) if widths is not None and self._shared_window() else None
@@ -2818,7 +3029,7 @@ class FitB:
             closed = self._ray_jacobian_closed(sl, cache)
             if closed is not None:
                 return closed
-            if M.shape_model in VIEW_TEXTURES and not M.dense_spectra:     # A ray of the chunk is at CUBIC4_FLOOR.
+            if M.shape_model in ("cubic4", "cubic46") and not M.dense_spectra:     # A ray of the chunk is at CUBIC4_FLOOR.
                 _warn_once(self, "closed_form_strain",
                            "Some chunks of rays take their strain derivatives by the slower general method, because "
                            "the fitted texture is strong enough that some rays' texture factor could reach its "
@@ -2884,12 +3095,18 @@ class FitB:
         (Pc, Kf) in the model's dtype: sum over edges of height x k4 x P4(sin theta) x the edge term, where the factor is
         above its floor. With a texture field or per-voxel texture, d mu_r / d cbar_j = Y_j(view) times this curve.
         terms and fac: the rays' edge terms (Hybrid2.edge_terms) and texture factors, when already computed.
-        order 1 gives the curve of the degree-6 term (shape_model 'cubic46'), with k6 and P6 in place of k4 and P4."""
+        order 1 gives the curve of the degree-6 term (shape_model 'cubic46'), with k6 and P6 in place of k4 and P4.
+        With shape_model 'fiber', order k gives the derivative with respect to the ray's mean weight of component k:
+        the sum over edges of height x the edge term x the component's factor less 1 (fac is not used)."""
         M = self.M; slr = M.slices[r]
         eps = self.eps[sl] if eps is None else eps
         tq = self._views(sl)
         if terms is None:
             terms = M.edge_terms(self.g, eps, r, self._sd(sl))
+        if M.shape_model == "fiber":
+            h = self.g[slr["h"][0]:slr["h"][1]].to(M.dt)
+            G = M.fiber_tables_kept(self.g, r)[order][tq.views]
+            return (h[None, :, None] * terms * G).sum(1)
         if fac is None:
             fac = M.texture_factor_rays(self.g, r, tq.views, tq.Q[r])
         e_ = 2.0 * self.g[slr["a"]] / torch.sqrt(M.mats[r]["ns"])
@@ -3155,7 +3372,7 @@ class FitB:
             if i < M.res_sl[0]:                                                      # a material parameter
                 r = next(rr for rr, slc in enumerate(M.slices) if slc["a"] <= i < slc["s"][1])
                 slr = M.slices[r]
-                field = M.tex_nb > 1 and eps is not None and self._views(sl) is not None
+                field = M.ray_texture and eps is not None and self._views(sl) is not None
                 if field and ("E", r) not in terms:
                     # a texture field or per-voxel texture: the rays' edge terms and texture factors, computed once and
                     # shared by the heights and the texture parameters
@@ -3464,7 +3681,7 @@ class FitB:
         grad = torch.zeros(len(idx), device=M.dev, dtype=torch.float64)
         F = torch.zeros(len(idx), len(idx), device=M.dev, dtype=torch.float64)
         dtex = None
-        if M.shape_model in VIEW_TEXTURES and self.ray_view is not None and M.tex_nb == 1:
+        if M.shape_model in VIEW_TEXTURES and self.ray_view is not None and not M.ray_texture:
             dtex = []
             for r in range(M.R):
                 x0, x1 = M.slices[r]["x"]
@@ -3731,7 +3948,7 @@ class FitB:
         cache, dmu, dRb = self.global_derivatives(idx)
         g0 = self.g.clone()
         dtex = None
-        if M.shape_model in VIEW_TEXTURES and self.ray_view is not None and M.tex_nb == 1:
+        if M.shape_model in VIEW_TEXTURES and self.ray_view is not None and not M.ray_texture:
             dtex = []
             for r in range(M.R):
                 x0, x1 = M.slices[r]["x"]
