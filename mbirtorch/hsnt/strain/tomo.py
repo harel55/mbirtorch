@@ -839,6 +839,9 @@ class TomoFit:
         # mask_refresh: with mask_freeze, volume_step replaces a frozen mask that no longer matches the volume
         # (refresh_mask). False keeps the first mask for the whole fit.
         self.mask_refresh = True
+        # mask_iou_min: refresh_mask replaces a material's frozen mask when it overlaps the current mask (intersection
+        # over union) less than this. A lower value replaces only masks that are far off.
+        self.mask_iou_min = MASK_IOU_MIN
         # volume_block: the volume fractions are fitted on a grid this many times coarser than the strain's (constant
         # on blocks of volume_block^3 voxels; 1: on the strain's grid). Use it with a fine grid (FineProjector), so
         # that the volume fractions keep the detector's resolution while the strain gets the finer grid. The grid
@@ -2498,8 +2501,8 @@ class TomoFit:
 
     def refresh_mask(self):
         """With mask_freeze: recompute each material's mask from the current volume fractions, and replace the frozen
-        one where the two overlap (intersection over union) less than MASK_IOU_MIN. Returns [(material, overlap)] for
-        the masks replaced. volume_step calls it every MASK_CHECK_EVERY steps."""
+        one where the two overlap (intersection over union) less than mask_iou_min (MASK_IOU_MIN by default). Returns
+        [(material, overlap)] for the masks replaced. volume_step calls it every MASK_CHECK_EVERY steps."""
         frozen = getattr(self, '_mask', None)
         if not getattr(self, 'mask_freeze', False) or frozen is None:
             return []
@@ -2512,7 +2515,7 @@ class TomoFit:
         for r in range(now.shape[-1]):
             inter = float((frozen[..., r] & now[..., r]).sum()); union = float((frozen[..., r] | now[..., r]).sum())
             iou = inter / union if union > 0 else 1.0
-            if iou < MASK_IOU_MIN:
+            if iou < getattr(self, 'mask_iou_min', MASK_IOU_MIN):
                 frozen[..., r] = now[..., r]; out.append((r, iou))
         return out
 
