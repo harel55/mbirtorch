@@ -1068,20 +1068,47 @@ class TomoFit:
             out[r] = torch.where(Wr > EPS_W_MIN, U[:, nc * i:nc * i + nc] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
 
-    def set_texture_components(self):
+    def set_texture_components(self, smooth_sd=None):
         """Fiber texture components (shape_model 'fiber', with Hybrid2 texture_basis the number of components per
         material). Each voxel's orientation distribution is (1 - sum_k w_k) times a random powder plus sum_k w_k times
         component k, with weights w_k >= 0 and sum_k w_k <= 1, so its texture factor is non-negative. The weights Tx
-        (n, n, n, cubic materials, components) start at 0, a random powder, and have no prior. Each component's crystal
-        direction, axis and strength are shared by the whole sample. fiber_add_component switches a component on,
-        texture_step fits the weights and fiber_shape_step fits the axes and strengths."""
+        (n, n, n, cubic materials, components) start at 0, a random powder. Each component's crystal direction, axis and
+        strength are shared by the whole sample. fiber_add_component switches a component on, texture_step fits the
+        weights and fiber_shape_step fits the axes and strengths.
+        By default the weights have no prior. With smooth_sd (for example TEXTURE_SMOOTH_SD), they have the per-voxel
+        texture's smoothness prior in the same form: each neighbour difference of a component's weight has standard
+        deviation smooth_sd x c / f_k, so that it changes the texture factor as much as a neighbour difference of
+        smooth_sd in one degree-4 coefficient does. c is the RMS factor change of a unit degree-4 coefficient
+        (k4 P4(sin theta) over the reflections and the bins below their edges; the harmonics have an RMS of 1), and f_k
+        is the RMS of component k's factor less 1 over the views, reflections and the same bins (_fiber_prior_scales)."""
         fit = self.fit; M = fit.M
         if M.shape_model != 'fiber':
             raise ValueError("texture components need shape_model 'fiber'")
         self.tex_r = [r for r in range(M.R) if M._fiber_cubic(r)]
         n = self.V.shape[0]
         self.Tx = torch.zeros(n, n, n, len(self.tex_r), M.tex_nb, device=self.V.device, dtype=self.V.dtype)
+        self.fiber_smooth_sd = None if smooth_sd is None else float(smooth_sd)
+        self._fiber_inv_var = torch.zeros(len(self.tex_r), M.tex_nb, device=self.V.device, dtype=self.V.dtype)
         self.sync()
+
+    def _fiber_prior_scales(self):
+        """Sets the weight prior's inverse variances per material and component (_fiber_inv_var) from the components'
+        current factors (set_texture_components). Off components and a fit without the prior get 0."""
+        M = self.fit.M; g = self.fit.g
+        inv = torch.zeros(len(self.tex_r), M.tex_nb, device=self.V.device, dtype=torch.float64)
+        sd = getattr(self, 'fiber_smooth_sd', None)
+        if sd is not None:
+            for i, r in enumerate(self.tex_r):
+                e = 2.0 * g[M.slices[r]['a']] / torch.sqrt(M.mats[r]['ns'])
+                st = M.lamf[None, :] / e[:, None]
+                below = ((st < 1) & (M.lamf[None, :] >= M.lam[0])).double()                # (edges, Kf)
+                p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8
+                c = torch.sqrt(((M.mats[r]['k4'][:, None] * p4) ** 2 * below).sum() / below.sum())
+                G = M.fiber_tables_kept(g, r).double()                                      # (components, views, edges, Kf)
+                f = torch.sqrt((G ** 2 * below).sum((1, 2, 3)) / (below.sum() * G.shape[1]))
+                on = torch.as_tensor([cc[0] > 0 for cc in M.fiber_components(g, r)], device=f.device)
+                inv[i] = torch.where(on & (f > 0), (f / (sd * c)) ** 2, torch.zeros_like(f))
+        self._fiber_inv_var = inv.to(self.V.dtype)
 
     def _components(self):
         """True when the per-voxel texture holds fiber-component weights (set_texture_components)."""
@@ -1110,9 +1137,16 @@ class TomoFit:
 
     def texture_prior(self, Tx):
         """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2.
-        Fiber-component weights (set_texture_components) have no prior, so it is 0 for them."""
+        Fiber-component weights (set_texture_components) have the smoothness prior that set_texture_components
+        describes, or none."""
         if self._components():
-            return 0.0
+            inv = getattr(self, '_fiber_inv_var', None)
+            if getattr(self, 'fiber_smooth_sd', None) is None or inv is None:
+                return 0.0
+            tot = 0.0
+            for d in range(3):
+                tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2 * inv.double()).sum())
+            return agree_float(tot, Tx.device)
         tot = 0.0
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
@@ -1125,9 +1159,11 @@ class TomoFit:
 
     def _texture_prior_apply(self, X):
         """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2 (0 for
-        fiber-component weights)."""
+        fiber-component weights without their prior; laplacian / their standard deviations^2 with it)."""
         if self._components():
-            return torch.zeros_like(X)
+            if getattr(self, 'fiber_smooth_sd', None) is None:
+                return torch.zeros_like(X)
+            return self.laplacian(X) * self._fiber_inv_var.to(X.dtype)
         if X.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
             inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=X.dtype)
             inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
@@ -1209,6 +1245,8 @@ class TomoFit:
         fit = self.fit; nt = len(self.tex_r)
         if nt == 0:
             return 0.0
+        if self._components():
+            self._fiber_prior_scales()
         grad_data, A, At, fisher = self._texture_system()
         rhs = -(grad_data + self._texture_prior_apply(self.Tx))
         free = None
@@ -1252,6 +1290,8 @@ class TomoFit:
         self.fit.refresh_open_beam()
         if len(self.tex_r) == 0:
             return torch.zeros_like(self.Tx)
+        if self._components():
+            self._fiber_prior_scales()
         return self._texture_system()[0] + self._texture_prior_apply(self.Tx)
 
     def _texture_system(self):
@@ -4597,7 +4637,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
            t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None, texture_components=FIBER_COMPONENTS,
-           fiber_kernel=None):
+           fiber_kernel=None, fiber_smooth_sd=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4631,7 +4671,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     coefficients; model.harmonics6), and texture_voxels then gives every voxel 22 coefficients.
     shape_model='fiber' (an option, off by default) gives each cubic material texture_components fiber components with
     per-voxel weights (TomoFit.set_texture_components), all off at the start. fiber_kernel names their axis density
-    (model.FIBER_KERNELS; None: model.FIBER_KERNEL). texture_voxels is not used with it.
+    (model.FIBER_KERNELS; None: model.FIBER_KERNEL). fiber_smooth_sd gives their weights a smoothness prior
+    (TomoFit.set_texture_components; None, the default: no prior). texture_voxels is not used with it.
     per_bin_dispersion=True divides the dose
     by each bin's measured dispersion (noise.noise_statistics' dispersion_per_bin) instead of the overall one; it needs
     noise='measure'. open_beam_obs: the open beam's counts over the sample's at T = 1, when each transmission was divided
@@ -4887,7 +4928,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if texture_knots > 1:
         tf.set_texture_basis(texture_knots)
     if shape_model == 'fiber':
-        tf.set_texture_components()
+        tf.set_texture_components(fiber_smooth_sd)
     elif texture_voxels is not None:                     # (smooth_sd, ridge_sd) of the per-voxel texture's prior
         tf.set_texture_voxels(*texture_voxels)
     if free_lattice:

@@ -352,13 +352,13 @@ TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COE
 FIBER_COMPONENTS = 3             # fiber: the default number of components per material (Hybrid2 texture_basis)
 # fiber: the highest Legendre degree of the components' pole figures. With the strength bounds below, the left-out
 # degrees change a factor by at most 2e-6 (March-Dollase) and 4e-9 (Watson) (tests/test_hsnt_fiber.py).
-FIBER_MAX_DEGREE = 60
-FIBER_KERNEL_NODES = 256         # fiber: Gauss-Legendre nodes for each kernel's Legendre coefficients
+FIBER_MAX_DEGREE = 100
+FIBER_KERNEL_NODES = 512         # fiber: Gauss-Legendre nodes for each kernel's Legendre coefficients
 FIBER_KERNELS = ("march_dollase", "watson")   # fiber: the axis densities (fiber_kernel_density)
 FIBER_KERNEL = "march_dollase"   # fiber: the default axis density (Hybrid2.fiber_kernel)
-# fiber: each kernel's strength bounds. The March-Dollase bound 0.45 is a peak axis density of 11 times a powder's, and
+# fiber: each kernel's strength bounds. The March-Dollase bound 0.35 is a peak axis density of 23 times a powder's, and
 # its bound 2.0 a girdle with a peak of 2.8 times. The Watson bound 30 is a peak of 59 times.
-FIBER_STRENGTH_RANGE = {"march_dollase": (0.45, 2.0), "watson": (-10.0, 30.0)}
+FIBER_STRENGTH_RANGE = {"march_dollase": (0.35, 2.0), "watson": (-10.0, 30.0)}
 FIBER_POWDER_STRENGTH = {"march_dollase": 1.0, "watson": 0.0}   # fiber: each kernel's strength of a random powder
 FIBER_SLOTS = 5                  # fiber: x-block slots per component (crystal-direction code, axis x, y, z, strength)
 # fiber: the crystal directions a component can hold along its axis, by code (code 0: the component is off)

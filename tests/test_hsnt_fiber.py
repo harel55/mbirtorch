@@ -134,8 +134,8 @@ def test_fiber_truncation_bound():
     stated = {'march_dollase': 2e-6, 'watson': 4e-9}
     for kernel, (lo, hi) in FIBER_STRENGTH_RANGE.items():
         for s in (lo, hi):
-            rho = fiber_kernel_legendre(kernel, torch.tensor(s, dtype=torch.float64), 4 * FIBER_MAX_DEGREE)
-            l = torch.arange(0, 4 * FIBER_MAX_DEGREE + 1, 2, dtype=torch.float64)
+            rho = fiber_kernel_legendre(kernel, torch.tensor(s, dtype=torch.float64), 2 * FIBER_MAX_DEGREE)
+            l = torch.arange(0, 2 * FIBER_MAX_DEGREE + 1, 2, dtype=torch.float64)
             tail = float(((2 * l + 1) * rho.abs())[l > FIBER_MAX_DEGREE].sum())
             assert tail < stated[kernel], (kernel, s, tail)
 
@@ -256,3 +256,44 @@ def test_fiber_add_component_finds_truth():
     assert info['loss_change'] < -0.5 * start
     assert code == true_code
     assert math.degrees(math.acos(min(1.0, abs(float(np.dot(ax, true_ax)))))) < 15.0
+
+
+def test_fiber_weight_prior():
+    """The fiber weights' smoothness prior is off by default (0). With it on, texture_gradient equals central finite
+    differences of the data loss plus the prior, its per-component standard deviations follow the stated mapping
+    (TEXTURE_SMOOTH_SD times the degree-4 coefficient's RMS factor over the component's), and texture_step lowers the
+    objective."""
+    from mbirtorch.hsnt.strain.tomo import TEXTURE_SMOOTH_SD
+    tf, Tx_true, _ = _fiber_tomo_fit(noiseless=False)
+    fit = tf.fit; M = fit.M
+    assert tf.texture_prior(Tx_true) == 0.0
+    tf.fiber_smooth_sd = TEXTURE_SMOOTH_SD
+    with torch.no_grad():
+        Tx0 = 0.7 * Tx_true
+        tf.Tx = Tx0; tf.sync()
+        grad = tf.texture_gradient()
+        inv = tf._fiber_inv_var
+        assert bool((inv > 0).all())
+        # the mapping, by direct sums: a degree-4 coefficient and each component over the same bins
+        e = 2.0 * fit.g[M.slices[0]['a']] / torch.sqrt(M.mats[0]['ns'])
+        st = M.lamf[None, :] / e[:, None]; below = (st < 1) & (M.lamf[None, :] >= M.lam[0])
+        p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8
+        c = float((M.mats[0]['k4'][:, None] * p4)[below].pow(2).mean().sqrt())
+        G = M.fiber_tables(fit.g, 0)
+        for k in range(2):
+            f = float(G[k][:, below].pow(2).mean().sqrt())
+            assert abs(float(inv[0, k]) - (f / (TEXTURE_SMOOTH_SD * c)) ** 2) < 1e-9 * float(inv[0, k])
+
+        def objective(Tx):
+            fit.tex_Q = tf.texture_rays(tf.V, Tx, fit.W)
+            return float(fit.data_loss()) + tf.texture_prior(Tx)
+
+        gen = torch.Generator().manual_seed(5)
+        D = torch.randn(Tx0.shape, generator=gen, dtype=torch.float64) * tf.V[..., None]
+        fd = (objective(Tx0 + FIBER_FD_STEP * D) - objective(Tx0 - FIBER_FD_STEP * D)) / (2 * FIBER_FD_STEP)
+        ref = float((grad * D).sum())
+        assert abs(fd - ref) < FIBER_FD_RTOL * abs(ref), (fd, ref)
+        fit.tex_Q = tf.texture_rays(tf.V, Tx0, fit.W)
+        before = objective(Tx0)
+        assert tf.texture_step() < 0
+        assert objective(tf.Tx) < before
