@@ -753,6 +753,7 @@ TEXTURE_RIDGE_SD = 1.0           # per-voxel texture: each coefficient's standar
 # TEXTURE_RIDGE_SD, and it is a separate setting so that the degree-6 part can be held more tightly.
 TEXTURE6_RIDGE_SD = 1.0
 TEXTURE_CG_ITERS = 20            # per-voxel texture: conjugate-gradient iterations of each texture step
+TEXTURE_BLOCK = 1                # per-voxel texture: its grid's spacing in volume voxels (1: one texture per voxel)
 TEXTURE_STEP_TRIES = (1.0, 0.5, 0.25, 0.125)   # per-voxel texture: step lengths tried by the line search
 
 class TomoFit:
@@ -978,14 +979,18 @@ class TomoFit:
         self.tex_basis = torch.einsum('ai,bj,ck->abcijk', b1, b1, b1).reshape(n, n, n, k ** 3).to(self.V.dtype)
         self.sync()
 
-    def set_texture_voxels(self, smooth_sd=TEXTURE_SMOOTH_SD, ridge_sd=TEXTURE_RIDGE_SD, ridge6_sd=TEXTURE6_RIDGE_SD):
+    def set_texture_voxels(self, smooth_sd=TEXTURE_SMOOTH_SD, ridge_sd=TEXTURE_RIDGE_SD, ridge6_sd=TEXTURE6_RIDGE_SD,
+                           block=TEXTURE_BLOCK):
         """Per-voxel texture (shape_model 'cubic4' with Hybrid2 texture_basis = 9): each cubic material's 9 degree-4
         coefficients in every voxel, Tx (n, n, n, materials with a cubic texture, 9), starting as a random powder. The
         model's field weights are held at the identity, so each ray's Q is its density-weighted mean coefficients.
         The prior is quadratic: neighbouring voxels differ with standard deviation smooth_sd, and each coefficient has
         standard deviation ridge_sd about 0, which holds the combinations the views cannot see. texture_step updates Tx.
         With shape_model 'cubic46' (Hybrid2 texture_basis = 22), each voxel holds the 9 degree-4 and then the 13 degree-6
-        coefficients, and the degree-6 ones have the standard deviation ridge6_sd about 0."""
+        coefficients, and the degree-6 ones have the standard deviation ridge6_sd about 0.
+        With block > 1, Tx lives on a grid block times coarser than the volume's: each texture value covers block^3
+        voxels, which saves memory on large volumes. The prior is then the prior above of that block-constant field.
+        The volume's side must be a multiple of block."""
         fit = self.fit; M = fit.M
         nc = getattr(M, 'n_tex', 9)
         if nc == 0 or M.tex_nb != nc:
@@ -995,16 +1000,37 @@ class TomoFit:
             x0, x1 = M.slices[r]['x']
             fit.g[x0:x1] = eye; M.lb[x0:x1] = eye.to(M.lb.device); M.ub[x0:x1] = eye.to(M.ub.device)
         self.tex_r = [r for r in range(M.R) if float(M.mats[r]['k4'].abs().max()) > 0]
-        n = self.V.shape[0]
-        self.Tx = torch.zeros(n, n, n, len(self.tex_r), nc, device=self.V.device, dtype=self.V.dtype)
+        n = self.V.shape[0]; block = int(block)
+        if block < 1 or n % block:
+            raise ValueError(f'set_texture_voxels: block {block} does not divide the volume side {n}')
+        self.tex_block = block; nb = n // block
+        self.Tx = torch.zeros(nb, nb, nb, len(self.tex_r), nc, device=self.V.device, dtype=self.V.dtype)
         self.tex_smooth_sd, self.tex_ridge_sd = float(smooth_sd), float(ridge_sd)
         self.tex_ridge6_sd = float(ridge6_sd)
         self.sync()
 
+    def texture_fine(self, X):
+        """Returns the per-voxel texture X (on the texture's grid, see set_texture_voxels) on the volume's grid: each
+        texture value repeated over its block of voxels. X itself when the texture has one value per voxel."""
+        b = getattr(self, 'tex_block', 1)
+        if b == 1:
+            return X
+        return X.repeat_interleave(b, 0).repeat_interleave(b, 1).repeat_interleave(b, 2)
+
+    def _texture_coarse(self, Y):
+        """The adjoint of texture_fine: Y (on the volume's grid) summed over each texture block."""
+        b = getattr(self, 'tex_block', 1)
+        if b == 1:
+            return Y
+        n = Y.shape[0] // b
+        return Y.reshape(n, b, n, b, n, b, *Y.shape[3:]).sum((1, 3, 5))
+
     def texture_rays(self, V, Tx, W):
         """Per material, each ray's density-weighted mean texture coefficients (P, 9): projection(V_r Tx_r) /
-        projection(V_r); zeros for materials without a cubic texture and where a ray misses the material."""
+        projection(V_r); zeros for materials without a cubic texture and where a ray misses the material. Tx is on the
+        texture's grid (set_texture_voxels)."""
         nt = len(self.tex_r); P = W.shape[0]; nc = Tx.shape[-1]          # nc: 9 coefficients, or 22 with 'cubic46'
+        Tx = self.texture_fine(Tx)
         out = [torch.zeros(P, nc, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
         if nt == 0:
             return out
@@ -1015,24 +1041,28 @@ class TomoFit:
         return out
 
     def texture_prior(self, Tx):
-        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2."""
+        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2,
+        summed over the volume's voxels (with a texture block, over the block-constant field)."""
+        b = getattr(self, 'tex_block', 1)
         tot = 0.0
-        for d in range(3):
-            tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
+        for d in range(3):           # a block-constant field differs only across block faces, each b^2 voxel pairs
+            tot = tot + 0.5 * b ** 2 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
         if Tx.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
-            tot = tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
-                + 0.5 * float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2
+            tot = tot + 0.5 * b ** 3 * (float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2
+                                        + float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2)
         else:
-            tot = tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+            tot = tot + 0.5 * b ** 3 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
         return agree_float(tot, Tx.device)       # with the rays split, process 0's value (texture_step compares it)
 
     def _texture_prior_apply(self, X):
-        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
+        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2, with the
+        texture block's weights (texture_prior)."""
+        b = getattr(self, 'tex_block', 1)
         if X.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
             inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=X.dtype)
             inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
-            return self.laplacian(X) / self.tex_smooth_sd ** 2 + X * inv
-        return self.laplacian(X) / self.tex_smooth_sd ** 2 + X / self.tex_ridge_sd ** 2
+            return b ** 2 * self.laplacian(X) / self.tex_smooth_sd ** 2 + b ** 3 * X * inv
+        return b ** 2 * self.laplacian(X) / self.tex_smooth_sd ** 2 + b ** 3 * X / self.tex_ridge_sd ** 2
 
     def set_d0_field(self, smooth_sd=D0_SMOOTH_SD, ridge_sd=D0_RIDGE_SD):
         """A stress-free lattice that varies over the sample (user 2026-11-22, D0_FIELD.md): each material's dilatation
@@ -1174,11 +1204,11 @@ class TomoFit:
         Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
         pr = self.proj.with_q(nc * nt)
 
-        def A(X):                                        # voxel coefficients -> rays' mean coefficients (P, nt, nc)
-            return pr.fwd((Vt[..., None] * X).reshape(*X.shape[:3], nc * nt)).reshape(P, nt, nc) * inv_w[..., None]
+        def A(X):                                        # texture coefficients -> rays' mean coefficients (P, nt, nc)
+            return pr.fwd((Vt[..., None] * self.texture_fine(X)).reshape(*Vt.shape[:3], nc * nt)).reshape(P, nt, nc) * inv_w[..., None]
 
         def At(Yr):                                      # its adjoint
-            return pr.back((Yr * inv_w[..., None]).reshape(P, nc * nt)).reshape(*Vt.shape, nc) * Vt[..., None]
+            return self._texture_coarse(pr.back((Yr * inv_w[..., None]).reshape(P, nc * nt)).reshape(*Vt.shape, nc) * Vt[..., None])
 
         if no == 1:
             def fisher(C):                               # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
@@ -4259,7 +4289,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None):
+           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None, texture_block=TEXTURE_BLOCK):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4290,7 +4320,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     shape_model='cubic4' gives each cubic material its lowest-order texture (9 coefficients, linear; model.harmonics4):
     each view's edges carry their own factor (it needs the strain-tensor weights, which hold the views' beam
     directions). The texture starts as a random powder. shape_model='cubic46' adds the degree-6 cubic harmonic (13 more
-    coefficients; model.harmonics6), and texture_voxels then gives every voxel 22 coefficients.
+    coefficients; model.harmonics6), and texture_voxels then gives every voxel 22 coefficients. texture_block: the
+    per-voxel texture's grid spacing in voxels (TomoFit.set_texture_voxels' block).
     per_bin_dispersion=True divides the dose
     by each bin's measured dispersion (noise.noise_statistics' dispersion_per_bin) instead of the overall one; it needs
     noise='measure'. open_beam_obs: the open beam's counts over the sample's at T = 1, when each transmission was divided
@@ -4543,7 +4574,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if texture_knots > 1:
         tf.set_texture_basis(texture_knots)
     if texture_voxels is not None:                       # (smooth_sd, ridge_sd) of the per-voxel texture's prior
-        tf.set_texture_voxels(*texture_voxels)
+        tf.set_texture_voxels(*texture_voxels, block=texture_block)
     if free_lattice:
         tf.free_lattice()
     tf.edge_spread = edge_spread

@@ -4645,6 +4645,47 @@ def test_cubic46_texture_voxels_gradient():
     assert change < 0
 
 
+def test_texture_block():
+    """With a texture block of 2 (set_texture_voxels' block), the per-voxel texture lives on a grid 2 times coarser:
+    texture_fine and its adjoint agree, the prior and its Hessian equal the one-per-voxel prior of the block-constant
+    field, texture_gradient equals central finite differences of the data loss plus the prior, and texture_step lowers
+    the objective."""
+    tf = _voxel_fit46()
+    fit = tf.fit
+    block = 2
+    tf.set_texture_voxels(0.5, 1.0, 0.7, block=block)
+    n = tf.V.shape[0]
+    assert tf.Tx.shape[:3] == (n // block,) * 3
+    gen = torch.Generator().manual_seed(4)
+    X = 0.3 * torch.randn(tf.Tx.shape, generator=gen, dtype=torch.float64)
+    Y = torch.randn(n, n, n, *tf.Tx.shape[3:], generator=gen, dtype=torch.float64)
+    with torch.no_grad():
+        Xf = tf.texture_fine(X)
+        assert abs(float((Xf * Y).sum()) - float((X * tf._texture_coarse(Y)).sum())) < 1e-10 * float(Y.abs().sum())
+        prior_b, apply_b = tf.texture_prior(X), tf._texture_prior_apply(X)
+        tf.tex_block = 1
+        prior_1, apply_fine = tf.texture_prior(Xf), tf._texture_prior_apply(Xf)
+        tf.tex_block = block
+        apply_1 = tf._texture_coarse(apply_fine)
+        assert abs(prior_b - prior_1) < 1e-12 * abs(prior_1), (prior_b, prior_1)
+        assert torch.allclose(apply_b, apply_1, rtol=1e-12, atol=1e-12 * float(apply_1.abs().max()))
+        tf.Tx = X; tf.sync()
+
+        def objective(Tx):
+            fit.tex_Q = tf.texture_rays(tf.V, Tx, fit.W)
+            return float(fit.data_loss()) + tf.texture_prior(Tx)
+
+        grad = tf.texture_gradient()
+        D = torch.randn(X.shape, generator=gen, dtype=torch.float64)
+        step = CUBIC46_FD_STEP
+        fd = (objective(X + step * D) - objective(X - step * D)) / (2 * step)
+        ref = float((grad * D).sum())
+        assert abs(fd - ref) < CUBIC46_FD_RTOL * abs(ref), (fd, ref)
+        fit.tex_Q = tf.texture_rays(tf.V, X, fit.W)
+        change = tf.texture_step()
+    assert change < 0
+
+
 def test_window_bins_nonfinite_extent():
     """A non-finite edge extent (a trial state with a NaN or infinite strain) gives window bins inside the fine grid, so
     the window's gather cannot index out of range (q1591, q1614: a device-side assert on the GPU)."""
