@@ -351,6 +351,9 @@ TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COE
 TEXTURE_DEGREES = {"cubic4": (4,), "cubic46": (4, 6), "cubic468": (4, 6, 8), "cubic46810": (4, 6, 8, 10)}
 HIGH_TEXTURES = ("cubic468", "cubic46810")
 HIGH_WINDOWED = True             # 'cubic468' and 'cubic46810' take the windowed sum (False: every bin, as a check)
+# The default per-voxel texture model (degrees 4, 6 and 8). Drivers use it when they ask for a per-voxel texture without
+# naming a shape model.
+TEXTURE_DEFAULT = "cubic468"
 FLOOR_GRID = 1001                # their floor check: points in sin(theta) at which the factor is evaluated
 FLOOR_GRID_MARGIN = 0.02         # their floor check: a ray within this of CUBIC4_FLOOR on the grid sums every bin
 TEXTURE_COEFFS.update({m_: sum(2 * l_ + 1 for l_ in TEXTURE_DEGREES[m_]) for m_ in HIGH_TEXTURES})
