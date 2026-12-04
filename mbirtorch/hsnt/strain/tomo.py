@@ -1029,25 +1029,58 @@ class TomoFit:
             out[r] = torch.where(Wr > EPS_W_MIN, U[:, nc * i:nc * i + nc] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
 
+    def set_texture_global(self, degrees):
+        """Holds the per-voxel texture's coefficients of the given degrees (for example (8,) with shape_model
+        'cubic468') the same in every voxel: those degrees describe the sample-mean texture only, and the other degrees
+        vary per voxel. Their ridge applies once to the shared values, not once per voxel, and they have no
+        smoothness term. An empty tuple (the default state) lets every degree vary. Call it after set_texture_voxels."""
+        from .model import texture_blocks, TEXTURE_DEGREES
+        M = self.fit.M
+        degs = TEXTURE_DEGREES[M.shape_model]
+        if any(d not in degs for d in degrees):
+            raise ValueError(f'set_texture_global: degrees {degrees} not in the model\'s {degs}')
+        mask = torch.zeros(self.Tx.shape[-1], dtype=torch.bool, device=self.Tx.device)
+        for d, (a, b) in zip(degs, texture_blocks(M.shape_model)):
+            if d in degrees:
+                mask[a:b] = True
+        self.tex_global = mask if bool(mask.any()) else None
+        self.Tx = self._texture_global_project(self.Tx)
+        self.sync()
+
+    def _texture_global_project(self, X):
+        """Returns X with the shared degrees' coefficients (set_texture_global) replaced by their mean over the voxels:
+        the orthogonal projection onto textures whose shared degrees are the same in every voxel."""
+        m = getattr(self, 'tex_global', None)
+        if m is None:
+            return X
+        mean = X.mean((0, 1, 2), keepdim=True).expand_as(X)
+        return torch.where(m, mean, X)
+
+    def _texture_ridge_inv(self, X):
+        """Each coefficient's ridge weight, 1 / its standard deviation^2, (coefficients,). The shared degrees'
+        (set_texture_global) are divided by the number of voxels, so that their ridge counts once."""
+        inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=torch.float64)
+        if X.shape[-1] > CUBIC4_COEFFS:          # cubic46 and higher: the degree-6 and higher coefficients' own ridge
+            inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
+        m = getattr(self, 'tex_global', None)
+        if m is not None:
+            inv = torch.where(m, inv / float(X.shape[0] * X.shape[1] * X.shape[2]), inv)
+        return inv
+
     def texture_prior(self, Tx):
-        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2."""
+        """The per-voxel texture's prior: 0.5 sum (neighbour differences / smooth_sd)^2 + 0.5 sum (Tx / ridge_sd)^2,
+        with ridge6_sd for the degree-6 and higher coefficients and the shared degrees' ridge counted once
+        (set_texture_global)."""
         tot = 0.0
         for d in range(3):
             tot = tot + 0.5 * float((Tx.diff(dim=d).double() ** 2).sum()) / self.tex_smooth_sd ** 2
-        if Tx.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
-            tot = tot + 0.5 * float((Tx[..., :CUBIC4_COEFFS].double() ** 2).sum()) / self.tex_ridge_sd ** 2 \
-                + 0.5 * float((Tx[..., CUBIC4_COEFFS:].double() ** 2).sum()) / self.tex_ridge6_sd ** 2
-        else:
-            tot = tot + 0.5 * float((Tx.double() ** 2).sum()) / self.tex_ridge_sd ** 2
+        tot = tot + 0.5 * float(((Tx.double() ** 2).sum((0, 1, 2, 3)) * self._texture_ridge_inv(Tx)).sum())
         return agree_float(tot, Tx.device)       # with the rays split, process 0's value (texture_step compares it)
 
     def _texture_prior_apply(self, X):
-        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2."""
-        if X.shape[-1] > CUBIC4_COEFFS:          # cubic46: the degree-6 coefficients have their own ridge
-            inv = torch.full((X.shape[-1],), 1.0 / self.tex_ridge_sd ** 2, device=X.device, dtype=X.dtype)
-            inv[CUBIC4_COEFFS:] = 1.0 / self.tex_ridge6_sd ** 2
-            return self.laplacian(X) / self.tex_smooth_sd ** 2 + X * inv
-        return self.laplacian(X) / self.tex_smooth_sd ** 2 + X / self.tex_ridge_sd ** 2
+        """The prior's Hessian applied to X (its gradient at X): laplacian / smooth_sd^2 + X / ridge_sd^2 (see
+        texture_prior)."""
+        return self.laplacian(X) / self.tex_smooth_sd ** 2 + X * self._texture_ridge_inv(X).to(X.dtype)
 
     def set_d0_field(self, smooth_sd=D0_SMOOTH_SD, ridge_sd=D0_RIDGE_SD):
         """A stress-free lattice that varies over the sample (user 2026-11-22, D0_FIELD.md): each material's dilatation
@@ -1122,11 +1155,11 @@ class TomoFit:
         if nt == 0:
             return 0.0
         grad_data, A, At, fisher = self._texture_system()
-        rhs = -(grad_data + self._texture_prior_apply(self.Tx))
+        rhs = self._texture_global_project(-(grad_data + self._texture_prior_apply(self.Tx)))
         x = torch.zeros_like(self.Tx); r_cg = rhs.clone(); p_cg = r_cg.clone(); rr = float((r_cg * r_cg).sum())
         for _ in range(cg_iters):
             agree_(p_cg)                   # the summed product needs the same vector on every process (as H_data)
-            q = At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg)
+            q = self._texture_global_project(At(fisher(A(p_cg))) + self._texture_prior_apply(p_cg))
             al = rr / max(float((p_cg * q).sum()), 1e-30)
             x += al * p_cg; r_cg -= al * q; rn = float((r_cg * r_cg).sum())
             p_cg = r_cg + (rn / max(rr, 1e-30)) * p_cg; rr = rn

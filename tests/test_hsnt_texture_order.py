@@ -295,3 +295,49 @@ def test_order_ray_spectrum_matches_dense(shape, case):
     assert bool(hit.any())
     assert bool((M.floor_rays(0, A) | ~hit).all())                       # Every ray at the floor is found.
     assert M._ray_spectrum(gs, 0, eps, views, sd, x, torch.zeros_like(x)) is None
+
+
+def test_order_global_degree8():
+    """With the degree-8 coefficients shared by every voxel (set_texture_global((8,)), cubic468), on noiseless data
+    from a texture whose degree-8 part is the same everywhere: the shared block stays the same in every voxel through
+    the texture steps, the steps remove almost all of the misfit from a perturbed start, the prior counts the shared
+    ridge once, and the projected gradient matches finite differences along a direction in the allowed set. Without the
+    call, every degree varies per voxel (the default)."""
+    from mbirtorch.hsnt.strain.model import texture_blocks
+    tf, Tx_true = _order_fit('cubic468')
+    fit = tf.fit
+    assert getattr(tf, 'tex_global', None) is None
+    a8, b8 = texture_blocks('cubic468')[2]
+    with torch.no_grad():
+        Tx_true[..., a8:b8] = Tx_true[..., a8:b8].mean((0, 1, 2), keepdim=True)
+        tf.Tx = Tx_true.clone(); tf.sync()
+        fit.T = torch.cat([fit.mean(s)[0] for s in fit.chunks()]).clone()
+        tf.set_texture_global((8,))
+        assert bool(tf.tex_global[a8:b8].all()) and int(tf.tex_global.sum()) == b8 - a8
+        n3 = float(Tx_true[..., 0, 0].numel())
+        ridge = 0.5 * float((Tx_true[0, 0, 0, :, a8:b8] ** 2).sum()) / tf.tex_ridge6_sd ** 2
+        base = tf.texture_prior(torch.where(tf.tex_global, torch.zeros_like(Tx_true), Tx_true))
+        assert abs(tf.texture_prior(Tx_true) - base - ridge) < 1e-9 * max(ridge, 1e-30)
+        gen = torch.Generator().manual_seed(7)
+        tf.Tx = tf._texture_global_project(0.5 * Tx_true + 0.01 * torch.randn(Tx_true.shape, generator=gen,
+                                                                               dtype=torch.float64) * tf.V[..., None])
+        tf.sync()
+
+        def objective(Tx):
+            fit.tex_Q = tf.texture_rays(tf.V, Tx, fit.W)
+            return float(fit.data_loss()) + tf.texture_prior(Tx)
+
+        Tx0 = tf.Tx.clone()
+        grad = tf._texture_global_project(tf.texture_gradient())
+        D = tf._texture_global_project(torch.randn(Tx0.shape, generator=gen, dtype=torch.float64))
+        fd = (objective(Tx0 + CUBIC46_FD_STEP * D) - objective(Tx0 - CUBIC46_FD_STEP * D)) / (2 * CUBIC46_FD_STEP)
+        ref = float((grad * D).sum())
+        assert abs(fd - ref) < 1e-4 * abs(ref), (fd, ref)
+        fit.tex_Q = tf.texture_rays(tf.V, Tx0, fit.W)
+        start = float(fit.data_loss())
+        for _ in range(ORDER_RECOVERY_STEPS):
+            tf.texture_step()
+            blk = tf.Tx[..., a8:b8]
+            assert float((blk - blk[:1, :1, :1]).abs().max()) < 1e-12
+        end = float(fit.data_loss())
+    assert end < ORDER_RECOVERY_SHARE * start, (start, end)
