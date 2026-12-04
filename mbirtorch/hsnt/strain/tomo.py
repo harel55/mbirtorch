@@ -28,7 +28,7 @@ import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
-from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, _warn_once
+from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 
@@ -1161,6 +1161,9 @@ class TomoFit:
         Fisher information applied to mean coefficients (functions of tensors). See texture_step."""
         fit = self.fit; M = fit.M; nt = len(self.tex_r)
         nc = self.Tx.shape[-1]; no = 1 if nc == CUBIC4_COEFFS else 2      # the texture's orders: degree 4, and 6
+        high = M.shape_model in HIGH_TEXTURES
+        if high:                         # 'cubic468', 'cubic46810': one order per degree
+            no = len(texture_blocks(M.shape_model))
         self._sync_if_needed(); cache = fit._state(fit.g); _, Rb, _ = cache
         P = fit.P; Y = M._harmonics_views().to(self.V.dtype)
         a = torch.zeros(P, nt * no, device=self.V.device, dtype=self.V.dtype)        # sum_k r d_r per ray
@@ -1204,7 +1207,11 @@ class TomoFit:
         # cubic46: Ym (P, 2, nc) holds each ray's degree-4 harmonics in row 0 and its degree-6 harmonics in row 1, so
         # that Ym C gives the ray's two texture terms per material
         Ym = torch.zeros(P, no, nc, device=Yv.device, dtype=Yv.dtype)
-        Ym[:, 0, :CUBIC4_COEFFS] = Yv[:, :CUBIC4_COEFFS]; Ym[:, 1, CUBIC4_COEFFS:] = Yv[:, CUBIC4_COEFFS:]
+        if high:                         # row o holds degree o's harmonics
+            for o, (a_, b_) in enumerate(texture_blocks(M.shape_model)):
+                Ym[:, o, a_:b_] = Yv[:, a_:b_]
+        else:
+            Ym[:, 0, :CUBIC4_COEFFS] = Yv[:, :CUBIC4_COEFFS]; Ym[:, 1, CUBIC4_COEFFS:] = Yv[:, CUBIC4_COEFFS:]
 
         def fisher(C):                                   # the Fisher information applied to mean coefficients (P, nt, nc)
             z = torch.einsum('poj,prj->pro', Ym, C).reshape(P, nt * no)

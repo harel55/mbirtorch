@@ -226,6 +226,83 @@ def cubic46_min(a, b):
     return (1 + a[None] * p4 + b[None] * legendre_p6(x)).amin(0)
 
 
+def legendre_l(x, l):
+    """Returns the Legendre polynomial of degree l at x (a tensor), by Horner's rule on its power-series coefficients."""
+    coef = np.polynomial.legendre.Legendre.basis(l).convert(kind=np.polynomial.Polynomial).coef
+    out = torch.zeros_like(x)
+    for a in coef[::-1]:
+        out = out * x + float(a)
+    return out
+
+
+def _harmonics_raw(u, l):
+    """Returns the 2 l + 1 real spherical harmonics of degree l at unit vectors u (..., 3) as unnormalized functions,
+    in the order of _harmonics6_raw: the one symmetric about z, then the cos(m phi) and sin(m phi) pairs for m = 1 to
+    l."""
+    x, y, z = u[..., 0], u[..., 1], u[..., 2]
+    leg = np.polynomial.legendre.Legendre.basis(l)
+    out = []
+    c, s = torch.ones_like(x), torch.zeros_like(x)
+    for mo in range(l + 1):
+        coef = leg.deriv(mo).convert(kind=np.polynomial.Polynomial).coef
+        pz = torch.zeros_like(z)
+        for a in coef[::-1]:
+            pz = pz * z + float(a)
+        if mo == 0:
+            out.append(pz)
+        else:
+            out += [c * pz, s * pz]
+        c, s = c * x - s * y, s * x + c * y
+    return torch.stack(out, -1)
+
+
+def harmonics_l(u, l):
+    """Returns the 2 l + 1 real spherical harmonics of degree l at unit vectors u (..., 3) in float64, each scaled to a
+    root mean square of 1 over the sphere. Shape models 'cubic468' and 'cubic46810' use them for degrees 8 and 10. The
+    sphere quadrature is exact for their squares up to degree 10."""
+    u = torch.as_tensor(u, dtype=torch.float64)
+    pts, w = _sphere_quadrature(device=u.device)
+    norm = torch.sqrt((w[:, None] * _harmonics_raw(pts, l) ** 2).sum(0))
+    return _harmonics_raw(u, l) / norm
+
+
+def _cubic_raw(u, l):
+    """Returns P_l(x) + P_l(y) + P_l(z) at unit vectors u (..., 3). It is invariant under the cubic point group. At
+    degrees 4, 6, 8 and 10 cubic symmetry admits only one such function, so for l = 8 and 10 it is the crystal-side
+    function of a degree-l cubic texture, up to a constant factor."""
+    return legendre_l(u[..., 0], l) + legendre_l(u[..., 1], l) + legendre_l(u[..., 2], l)
+
+
+def cubic_kl(lattice, ns, l):
+    """Returns, for each h^2 + k^2 + l^2 in ns, the degree-l cubic harmonic at the unit vector along (h, k, l), averaged
+    over the (h, k, l) that the lattice type allows. The harmonic is _cubic_raw scaled to the root mean square over the
+    sphere of the degree-4 one (_cubic4_raw). It is the degree-l analogue of cubic_k4 and cubic_k6, used by shape
+    models 'cubic468' and 'cubic46810'. A hexagonal lattice gives 0."""
+    from .bragg import LATTICES, hcp_ratio
+    if hcp_ratio(lattice) is not None:
+        return [0.0] * len(ns)
+    allowed = LATTICES[lattice]
+    pts, w = _sphere_quadrature()
+    scale = float(torch.sqrt((w * _cubic4_raw(pts) ** 2).sum() / (w * _cubic_raw(pts, l) ** 2).sum()))
+    out = []
+    for n in ns:
+        n = int(round(n)); hm = int(math.isqrt(n)) + 1
+        hkl = [(h, k, m) for h in range(-hm, hm + 1) for k in range(-hm, hm + 1) for m in range(-hm, hm + 1)
+               if h * h + k * k + m * m == n and allowed(abs(h), abs(k), abs(m))]
+        u = torch.as_tensor(hkl, dtype=torch.float64) / math.sqrt(n)
+        out.append(scale * float(_cubic_raw(u, l).mean()))
+    return out
+
+
+def texture_blocks(shape_model):
+    """Returns the (start, stop) of each degree's coefficients within a material's coefficients for a harmonic texture
+    model (TEXTURE_DEGREES): 9 for degree 4, then 13 for degree 6, 17 for degree 8 and 21 for degree 10."""
+    out, o = [], 0
+    for l in TEXTURE_DEGREES[shape_model]:
+        out.append((o, o + 2 * l + 1)); o += 2 * l + 1
+    return out
+
+
 # A global parameter whose Fisher information is below this fraction of the largest is held in the global step.
 INFO_FLOOR = 1e-12
 CONTAM_MAX_SHARE = 0.99      # the contamination shares' largest sum per bin (the neutrons keep the rest)
@@ -251,7 +328,7 @@ MODEL_FLOOR = 1e-12              # The global Fisher passes clamp the model from
 P4_MIN = -3.0 / 7.0                # the smallest value of the Legendre polynomial P4 (at x^2 = 3/7)
 CUBIC4_FLOOR = 0.05              # cubic4: the smallest texture factor (a truncated expansion can go negative)
 CUBIC4_QUADRATURE = (12, 24)     # cubic4: Gauss-Legendre nodes in cos(polar) x uniform azimuths, exact for degree 8
-VIEW_TEXTURES = ("cubic4", "cubic46")   # shape models whose spectra depend on the view
+VIEW_TEXTURES = ("cubic4", "cubic46", "cubic468", "cubic46810")   # shape models whose spectra depend on the view
 # shape_model 'cubic46' adds the degree-6 cubic harmonic to cubic4. It uses CUBIC4_FLOOR as its smallest texture factor.
 TEXTURE6_DEGREE = 6              # the degree of the second cubic harmonic (harmonics6, cubic_k6)
 CUBIC4_COEFFS = 9                # the number of degree-4 texture coefficients per material (harmonics4)
@@ -259,13 +336,19 @@ CUBIC6_COEFFS = 13               # the number of degree-6 texture coefficients p
 CUBIC6_BOUND = 1.0               # cubic46: the bound on each degree-6 texture coefficient
 # the number of texture coefficients per material and basis function for each view-dependent shape model
 TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COEFFS}
+# Shape models 'cubic468' and 'cubic46810' (options, off by default) add the degree-8 and then the degree-10 cubic
+# harmonics, 17 and 21 more coefficients. Cubic symmetry admits one crystal-side function at each of these degrees
+# (cubic_kl). Their spectra are summed over every bin, with no windowed sum.
+TEXTURE_DEGREES = {"cubic4": (4,), "cubic46": (4, 6), "cubic468": (4, 6, 8), "cubic46810": (4, 6, 8, 10)}
+HIGH_TEXTURES = ("cubic468", "cubic46810")
+TEXTURE_COEFFS.update({m_: sum(2 * l_ + 1 for l_ in TEXTURE_DEGREES[m_]) for m_ in HIGH_TEXTURES})
 EDGE_SPREAD_MIN = 1e-3           # edge_step: an edge spread below this share of a fine bin is a sharp step
 WINDOW_COMPILE = True             # compile the windowed spectrum's assembly on a GPU (fused passes; no-gradient evaluations)
 SHARED_WINDOW = False             # FitB.shared_window: one spectral window per material for all chunks of a pass, its fixed parts
                                   # computed once per state (rounding-level changes; needs lean_syncs)
 DEVIANCE_COMPILE = False          # FitB.deviance_compile: compile each chunk's deviance and its sum on a GPU (rounding-level changes)
 EDGE_SPREAD_REACH = 8.0          # edge spread: bins farther than this many widths from an edge take the sharp step's share
-SHAPE_MODELS = (None, "extinction", "texture", "cubic4", "cubic46")   # the shape models Hybrid2 accepts
+SHAPE_MODELS = (None, "extinction", "texture", "cubic4", "cubic46", "cubic468", "cubic46810")   # the shape models Hybrid2 accepts
 CONTAM_INNER_ITERS = 300     # inner accelerated proximal-gradient iterations of the contamination Newton step
 CONTAM_POWER_ITERS = 30      # power iterations for the largest curvature (the inner step size) of that step
 CONTAM_STEP_MARGIN = 1.05    # the inner step is 1 / (this x the largest curvature)
@@ -1107,8 +1190,11 @@ class Hybrid2:
             self.mats.append(dict(lattice=lt, ns=torch.as_tensor(ns, device=device, dtype=torch.float64), a_range=(a_lo, a_hi),
                                   mult=torch.as_tensor(multiplicities(lt, ns), device=device, dtype=torch.float64),
                                   k4=torch.as_tensor(cubic_k4(lt, ns), device=device, dtype=torch.float64)))
-            if shape_model == "cubic46":
+            if shape_model in ("cubic46",) + HIGH_TEXTURES:
                 self.mats[-1]["k6"] = torch.as_tensor(cubic_k6(lt, ns), device=device, dtype=torch.float64)
+            if shape_model in HIGH_TEXTURES:     # each degree's crystal-side values (degrees, edges)
+                kl = [cubic_k4(lt, ns), cubic_k6(lt, ns)] + [cubic_kl(lt, ns, l_) for l_ in TEXTURE_DEGREES[shape_model][2:]]
+                self.mats[-1]["k_deg"] = torch.as_tensor(kl, device=device, dtype=torch.float64)
         if shape_model not in SHAPE_MODELS:
             raise ValueError(f"shape_model must be one of {SHAPE_MODELS}, not {shape_model!r}")
         self.shape_model = shape_model
@@ -1151,6 +1237,9 @@ class Hybrid2:
                 x4 = sl["x"][0] + CUBIC4_COEFFS * self.tex_nb
                 lb[sl["x"][0]:x4] = -CUBIC4_BOUND; ub[sl["x"][0]:x4] = CUBIC4_BOUND
                 lb[x4:sl["x"][1]] = -CUBIC6_BOUND; ub[x4:sl["x"][1]] = CUBIC6_BOUND
+            elif shape_model in HIGH_TEXTURES:
+                # each degree's coefficients in turn (texture_blocks), each for every basis function of the field
+                lb[sl["x"][0]:sl["x"][1]] = -CUBIC4_BOUND; ub[sl["x"][0]:sl["x"][1]] = CUBIC4_BOUND
             else:
                 lb[sl["x"][0]:sl["x"][1]] = ub[sl["x"][0]:sl["x"][1]] = 0.0
         # the Ikeda-Carpenter kernel's slots (s0, s1, a0, a1, lam_R, t_s): Gaussian sqrt(s0^2 + (s1 lam)^2); the
@@ -1265,8 +1354,10 @@ class Hybrid2:
     def _texture_term(self, g, r, views):
         """Returns each ray's cubic4 texture term A (Pc,) in float64 for material r. The term is the sum over the
         degree-4 harmonics of the ray's view times the ray's mean coefficients. It is None without a view-dependent
-        texture or without views."""
+        texture or without views, and with shape_model 'cubic468' or 'cubic46810', whose spectra sum every bin."""
         sl = self.slices[r]
+        if self.shape_model in HIGH_TEXTURES:
+            return None
         if self.shape_model == "cubic46" and views is not None:
             return self._texture_terms46(g, r, views)
         if isinstance(views, RayTexture):
@@ -1289,6 +1380,29 @@ class Hybrid2:
             return torch.stack([((Y[:, :n4] @ beta[:n4]) * Q).sum(1), ((Y[:, n4:] @ beta[n4:]) * Q).sum(1)], 1)
         Y = self._harmonics_views(); c = beta[:, 0]
         return torch.stack([Y[:, :n4] @ c[:n4], Y[:, n4:] @ c[n4:]], 1)[views]
+
+    def _texture_terms_high(self, g, r, views):
+        """Returns each ray's texture term per degree (Pc, degrees) in float64 for material r under shape_model 'cubic468'
+        or 'cubic46810'. A degree's term is the sum over its harmonics of the ray's view times the ray's mean
+        coefficients. views is each ray's view (Pc,) or a RayTexture."""
+        x0 = self.slices[r]["x"][0]; nb = self.tex_nb
+        beta = g[x0:x0 + self.n_tex * nb].reshape(self.n_tex, nb)
+        blocks = texture_blocks(self.shape_model)
+        if isinstance(views, RayTexture):
+            Y = self._harmonics_views()[views.views]; Q = views.Q[r].double()
+            return torch.stack([((Y[:, a:b] @ beta[a:b]) * Q).sum(1) for a, b in blocks], 1)
+        Y = self._harmonics_views(); c = beta[:, 0]
+        return torch.stack([Y[:, a:b] @ c[a:b] for a, b in blocks], 1)[views]
+
+    def _factor_high(self, r, st, A):
+        """Returns material r's texture factor (rows, edges, Kf) under shape_model 'cubic468' or 'cubic46810' in the
+        model's dtype: 1 + the sum over degrees l of k_l(hkl) P_l(sin theta) A_l, held at CUBIC4_FLOOR or above. st
+        (edges, Kf) is sin(theta), and A (rows, degrees) holds each row's texture terms."""
+        kd = self.mats[r]["k_deg"]
+        fac = 1.0
+        for i, l in enumerate(TEXTURE_DEGREES[self.shape_model]):
+            fac = fac + kd[i][None, :, None] * legendre_l(st, l)[None] * A[:, i, None, None]
+        return fac.clamp_min(CUBIC4_FLOOR).to(self.dt)
 
     def floor_rays(self, r, A):
         """Returns a bool tensor (Pc,) for the texture terms A (Pc,) of material r. It is True for each ray whose cubic4
@@ -1346,7 +1460,7 @@ class Hybrid2:
         (FitB.lean_syncs), or None. A window wider than the rays' own gives the same sums, because its extra bins are
         masked. with_de=True also returns the spectra's derivatives with respect to each ray's strain along the beam and
         its mean trace, in closed form (_strain_slopes)."""
-        if self.shape_model in ("extinction", "texture"):
+        if self.shape_model in ("extinction", "texture") + HIGH_TEXTURES:
             return None
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
@@ -1720,6 +1834,8 @@ class Hybrid2:
         p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8                                            # (edges, Kf)
         if self.shape_model == "cubic46":
             return self._factor46(r, st, self._texture_terms46(g, r, RayTexture(views, [Q] * self.R)))
+        if self.shape_model in HIGH_TEXTURES:
+            return self._factor_high(r, st, self._texture_terms_high(g, r, RayTexture(views, [Q] * self.R)))
         A = ((self._harmonics_views()[views] @ g[x0:x0 + 9 * self.tex_nb].reshape(9, self.tex_nb)) * Q.double()).sum(1)
         return (1 + m["k4"][None, :, None] * p4[None] * A[:, None, None]).clamp_min(CUBIC4_FLOOR).to(self.dt)
 
@@ -1739,7 +1855,8 @@ class Hybrid2:
         c = getattr(self, "_y4_cache", None)
         if c is None or c[0] is not self.view_dirs:
             u = torch.as_tensor(self.view_dirs, dtype=torch.float64, device=self.dev)
-            y = harmonics4(u) if self.shape_model != "cubic46" else torch.cat([harmonics4(u), harmonics6(u)], 1)
+            y = harmonics4(u) if self.shape_model not in ("cubic46",) + HIGH_TEXTURES else torch.cat(
+                [harmonics4(u), harmonics6(u)] + [harmonics_l(u, l_) for l_ in TEXTURE_DEGREES[self.shape_model][2:]], 1)
             c = (self.view_dirs, y)
             self._y4_cache = c
         return c[1]
@@ -1756,6 +1873,8 @@ class Hybrid2:
         p4 = (35 * st ** 4 - 30 * st ** 2 + 3) / 8
         if self.shape_model == "cubic46":
             return self._factor46(r, st, self._texture_terms46(g, r, torch.arange(len(self.view_dirs), device=self.dev)))
+        if self.shape_model in HIGH_TEXTURES:
+            return self._factor_high(r, st, self._texture_terms_high(g, r, torch.arange(len(self.view_dirs), device=self.dev)))
         A = harmonics4(torch.as_tensor(self.view_dirs, dtype=torch.float64, device=self.dev)) @ g[x0:x0 + 9]
         return (1 + m["k4"][None, :, None] * p4[None] * A[:, None, None]).clamp_min(CUBIC4_FLOOR).to(self.dt)
 
@@ -2336,7 +2455,7 @@ class FitB:
         the widest over all rays, so one width serves every chunk of a pass. With eps_all None, each chunk finds its
         own width."""
         M = self.M
-        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture"):
+        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture") + HIGH_TEXTURES:
             return None
         widths = None if eps_all is None else self._window_widths(g, eps_all)
         starts = getattr(self, "_window_starts", None) if widths is not None and self._shared_window() else None
@@ -2896,7 +3015,9 @@ class FitB:
         st = (M.lamf[None, :] / e_[:, None]).clamp(0.0, 1.0)
         p4 = ((35 * st ** 4 - 30 * st ** 2 + 3) / 8).to(M.dt)
         h = self.g[slr["h"][0]:slr["h"][1]].to(M.dt); k4 = M.mats[r]["k4"].to(M.dt)
-        if order == 1:
+        if M.shape_model in HIGH_TEXTURES:             # order o: the o-th degree of TEXTURE_DEGREES
+            p4 = legendre_l(st, TEXTURE_DEGREES[M.shape_model][order]).to(M.dt); k4 = M.mats[r]["k_deg"][order].to(M.dt)
+        elif order == 1:
             p4 = legendre_p6(st).to(M.dt); k4 = M.mats[r]["k6"].to(M.dt)
         return ((h * k4)[None, :, None] * terms * p4[None] * (fac > CUBIC4_FLOOR).to(M.dt)).sum(1)
 
@@ -3167,7 +3288,8 @@ class FitB:
                     # Y_j(view) Q_b x sum_e h_e k4_e P4_e x (edge term) (the floor's clamp is ignored)
                     # (cubic46: the degree-6 coefficients j >= 9 take the degree-6 curve)
                     j, b = divmod(i - slr["x"][0], M.tex_nb)
-                    o = int(j >= CUBIC4_COEFFS)
+                    o = int(j >= CUBIC4_COEFFS) if M.shape_model not in HIGH_TEXTURES else \
+                        next(i_ for i_, (a_, b_) in enumerate(texture_blocks(M.shape_model)) if a_ <= j < b_)
                     if ("G", r, o) not in terms:
                         tq = self._views(sl)
                         terms[("G", r, o)] = self.texture_curve(sl, r, eps, terms[("E", r)], terms[("F", r)], order=o)
