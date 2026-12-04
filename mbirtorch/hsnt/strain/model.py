@@ -2634,8 +2634,9 @@ class FitB:
     # tied to the state's tensors and their version counters, so any change to them makes it stale.
     def _state_key(self):
         tex = tuple(self.tex_Q) if self.tex_Q is not None else (None,)     # the texture's ray weights change the loss too
+        spread = (getattr(self, "eps_sd", None), getattr(self, "eps_k3", None))  # the rays' strain spread changes it too
         return tuple((t, t._version if torch.is_tensor(t) else None)
-                     for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex)
+                     for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex + spread)
 
     def remember_data_loss(self, value):
         """Record value as the data loss (the deviance, no penalties) at the current state."""

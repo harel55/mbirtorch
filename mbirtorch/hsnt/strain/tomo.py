@@ -63,6 +63,8 @@ DENSITY_SMOOTH_REL = 0.2        # the density smoothness prior's standard deviat
 CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
+SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
+                                # strain spread refreshed at the moved state (the line search holds the spread fixed)
 RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
@@ -2452,6 +2454,11 @@ class TomoFit:
                 # the same key, so the trial is made again.
                 chosen = at(alpha, beta)
             l_best, d1, Vn, En = chosen[:4]
+            if l_best < l0 and getattr(self, 'edge_spread', False) and SPREAD_CHECK_TRIES > 0:
+                l_best, d1, Vn, En, f_ = self._spread_check(V, E, Vn, En, l0, mask)
+                chosen = (l_best, d1, Vn, En, None)
+                self.last_line['spread_check'] = f_
+                alpha, beta = alpha * (f_ or 0.0), beta * (f_ or 0.0)
             if l_best < l0:
                 self.last_line['alpha'] = alpha; self.last_line['beta'] = beta
                 self.last_step_se = self._step_se(alpha * alpha * dec)
@@ -2462,7 +2469,7 @@ class TomoFit:
                 elif getattr(self, 'normalize', False):
                     self.V, self.E = Vn, En           # normalize_fractions below projects the maps, so none is made here
                 else:
-                    self.V, self.E = Vn, En; self.sync(rays=chosen[4]); fit.remember_data_loss(d1)
+                    self.V, self.E = Vn, En; self.sync(rays=chosen[4] if len(chosen) > 4 else None); fit.remember_data_loss(d1)
                 self.damp = max(self.damp / 3, 1e-6)
                 if getattr(self, 'normalize', False):
                     self.normalize_fractions()
@@ -2474,6 +2481,25 @@ class TomoFit:
             self.damp *= 10
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _spread_check(self, V, E, Vn, En, l0, mask):
+        """The volume step's line search holds the rays' strain spread (edge_spread) at the step's start, so a move that
+        lowers the loss there can raise it once the spread follows the new strain (the Fe cube's continuations rose by
+        up to 0.3M per iteration that way). This checks the move from (V, E) to (Vn, En), and then its halves, up to
+        SPREAD_CHECK_TRIES moves, with the spread refreshed at each, and returns (loss, data loss, V, E, fraction) of
+        the first that lowers the loss below l0. When none does, the volumes and the spread return to (V, E), and the
+        loss is infinite and the fraction None."""
+        dV, dE = Vn - V, En - E
+        for k in range(SPREAD_CHECK_TRIES):
+            f_ = 0.5 ** k
+            Vt, Et = (V + f_ * dV).clamp(0, self.v_max), E + f_ * dE
+            self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
+            d1 = self.data_loss(Vt, Et)
+            l1 = d1 + self.prior(Vt, Et, mask)
+            if l1 < l0:
+                return l1, d1, Vt, Et, f_
+        self.V, self.E = V, E; self.sync(); self.refresh_spread()
+        return math.inf, None, V, E, None
 
     def free_lattice(self, rel=FREE_LATTICE_RANGE):
         """Let the global step fit each material's lattice parameter, within rel of its current value either way. Use

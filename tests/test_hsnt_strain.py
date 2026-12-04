@@ -4782,3 +4782,43 @@ def test_volume_block_keeps_volumes_coarse():
     assert dec > 0 and float((Vb - Vb.mean((1, 3, 5), keepdim=True)).abs().max()) < 1e-6
     dE = (tf.E - E0)[..., 0, 0].reshape(nd, f, nd, f, nd, f)
     assert float((dE - dE.mean((1, 3, 5), keepdim=True)).abs().max()) > 1e-3 * float(dE.abs().max())
+
+
+def test_volume_step_with_spread_lowers_refreshed_loss():
+    """With edge_spread, each volume step lowers the loss as it stands once the rays' strain spread is refreshed at the
+    new state (the line search holds the spread fixed, and TomoFit._spread_check checks the chosen move with it
+    refreshed), and a remembered data loss is stale once the spread changes."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    E_true = 3e-3 * torch.randn(N, N, N, 1, 1, generator=torch.Generator().manual_seed(11)).to(dev) * (V[..., None] > 0)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_true.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data at the truth
+    tf.E = 0.2 * E_true; tf.sync(); tf.refresh_spread()
+    before = tf.loss(tf.V, tf.E)
+    for _ in range(4):
+        tf.volume_step()
+        tf.refresh_spread()
+        after = tf.loss(tf.V, tf.E)                                               # the data loss recomputed
+        assert after <= before
+        before = after
+    # a remembered data loss does not survive a change of the spread alone
+    fit.remember_data_loss(1.0)
+    assert fit.recall_data_loss() == 1.0
+    tf.E = 2.0 * tf.E                                                              # the maps are not synced
+    tf.refresh_spread()
+    assert fit.recall_data_loss() is None
