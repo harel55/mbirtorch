@@ -578,6 +578,56 @@ class MultiProjector:
         return out.contiguous()
 
 
+def _series_transform(ax):
+    """A series' (perm, signs, shift, rot), from a beam_geometry.PERMS key or a mount tuple as MultiProjector takes."""
+    from .geometry import PERMS
+    if isinstance(ax, str):
+        return tuple(PERMS[ax]), (1, 1, 1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    return (tuple(int(v) for v in ax[0]), tuple(int(v) for v in ax[1]), tuple(float(v) for v in ax[2]),
+            tuple(float(v) for v in ax[3]) if len(ax) > 3 else (0.0, 0.0, 0.0))
+
+
+def frame_displacement(ax, t):
+    """The displacement in a series' frame (its rows, cols, slices, in voxels) of the sample volume's content moved by
+    t (voxels along the sample volume's axes). ax is a series' axis key or mount, as MultiProjector takes."""
+    perm, signs, _, rot = _series_transform(ax)
+    w = np.radians(np.asarray(rot, float)); th = float(np.linalg.norm(w))
+    k = w / max(th, 1e-30)
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    R = np.eye(3) + math.sin(th) * K + (1 - math.cos(th)) * K @ K           # MultiProjector._warp's rotation
+    tf = np.array([signs[i] * float(t[perm[i]]) for i in range(3)])
+    return R.T @ tf
+
+
+def align_rows(series, factor=1):
+    """Move the volume grid by a fraction of a voxel so that every series' detector rows line up with the grid's
+    voxel slabs along its rotation axis. Returns the series with their mount shifts changed accordingly, and the move
+    t (detector pixels along the sample volume's axes; the fitted volume shows the sample moved by -t).
+
+    Use it when a series' mount shift leaves its rows between two voxel slabs (a fractional row offset near half a
+    voxel). The projection then nearly cancels a one-voxel alternation along that series' rotation axis, and least
+    squares fills that direction with ringing at sharp faces. series is a list of (axis, angles) as MultiProjector and
+    FineProjector take, and factor is the volume grid's refinement (FineProjector's factor; rows line up in fine
+    voxels). Rows can be lined up exactly when each series turns about a different sample axis. Otherwise the move is
+    the least-squares best. The channel offsets are not changed."""
+    trs = [_series_transform(ax) for ax, _ in series]
+    A = np.array([[factor * frame_displacement(ax, e)[2] for e in np.eye(3)] for ax, _ in series])
+    b = np.array([factor * tr[2][2] for tr in trs])
+    best = None
+    for ups in np.ndindex(*(2,) * len(trs)):                       # each series' row: the whole number below or above
+        target = np.floor(b) + np.array(ups) - b
+        t, *_ = np.linalg.lstsq(A, target, rcond=None)
+        key = (round(float(np.abs(A @ t - target).max()), 9), float(np.linalg.norm(t)))
+        if best is None or key < best[0]:
+            best = (key, t)
+    t = best[1]
+    out = []
+    for (ax, ang), tr in zip(series, trs):
+        d = frame_displacement(ax, t)
+        out.append(((tr[0], tr[1], tuple(float(s + v) for s, v in zip(tr[2], d)), tr[3]), ang))
+    return out, t
+
+
 class FineProjector:
     """A MultiProjector on a volume grid `factor` times finer than the detector: the volume has side factor * n, it is
     projected onto a detector factor times finer, and each detector pixel averages its factor^2 fine pixels, as a
