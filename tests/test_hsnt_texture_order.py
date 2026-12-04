@@ -222,3 +222,76 @@ def test_order_texture_gradient():
         fd = (objective(Tx0 + CUBIC46_FD_STEP * D) - objective(Tx0 - CUBIC46_FD_STEP * D)) / (2 * CUBIC46_FD_STEP)
         ref = float((grad * D).sum())
     assert abs(fd - ref) < 1e-4 * abs(ref), (fd, ref)
+
+
+@pytest.mark.parametrize('shape', ['cubic468', 'cubic46810'])
+@pytest.mark.parametrize('case', ['views', 'field'])
+def test_order_ray_spectrum_matches_dense(shape, case):
+    """With cubic468 and cubic46810, the windowed per-ray spectra equal the dense sum over every fine bin, with the
+    strain's spread, and so do their derivatives with respect to the global parameters, the strains (forward mode and
+    spectra_de) and the lattice parameter (spectra_da). A texture strong enough to near CUBIC4_FLOOR sends the spectra
+    to the dense sum, and floor_rays finds every ray that reaches it."""
+    from mbirtorch.hsnt.strain.model import RayTexture, CUBIC4_FLOOR, TEXTURE_DEGREES, legendre_l, texture_blocks
+    lam = np.linspace(1.2, 4.4, 600)
+    nb = 2 if case == 'field' else 1
+    M = _model(lam, shape, nb)
+    gen = torch.Generator().manual_seed(5)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]; ne = sl['h'][1] - sl['h'][0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3 + 0.1 * torch.rand(ne, generator=gen, dtype=torch.float64)
+    g[sl['c'][0]] = 0.2
+    g[sl['x'][0]:sl['x'][1]] = 0.04 * torch.randn(sl['x'][1] - sl['x'][0], generator=gen, dtype=torch.float64)
+    M.view_dirs = _unit(torch.randn(8, 3, generator=gen, dtype=torch.float64)).numpy()
+    P = 30
+    eps = 2e-3 * torch.randn(P, 1, generator=gen, dtype=torch.float64)
+    views = torch.arange(P) % 8
+    if case == 'field':
+        q = torch.rand(P, generator=gen, dtype=torch.float64)
+        views = RayTexture(views, [torch.stack([q, 1 - q], 1)])
+    sd = 3e-4 * torch.rand(P, 1, generator=gen, dtype=torch.float64)
+
+    def run(dense, gg, ee):
+        M.dense_spectra = dense
+        return M.spectra(gg, ee, views, sd=sd)
+    x = M.lamf / M.lam_ref
+    assert M._ray_spectrum(g, 0, eps, views, sd, x, torch.zeros_like(x)) is not None    # the windowed path runs
+    a, b = run(False, g, eps), run(True, g, eps)
+    tol = 1e-10 * float(b.abs().max())
+    assert torch.allclose(a, b, rtol=0, atol=tol)
+    with torch.no_grad():                                 # the assembly without derivatives
+        assert torch.allclose(run(False, g, eps), b, rtol=0, atol=tol)
+    # The degree-8 part matters: without it the spectra differ.
+    b8 = texture_blocks(shape)[2]
+    g0 = g.clone(); g0[sl['x'][0] + b8[0] * nb:sl['x'][0] + b8[1] * nb] = 0.0
+    assert not torch.allclose(run(True, g0, eps), b, rtol=0, atol=1e3 * tol)
+    w = torch.randn_like(b)
+    grads = []
+    for dense in (False, True):
+        gp = g.clone().requires_grad_(True)
+        grads.append(torch.autograd.grad((run(dense, gp, eps) * w).sum(), gp)[0])
+    assert torch.allclose(grads[0], grads[1], rtol=1e-8, atol=1e-10 * float(grads[1].abs().max()))
+    tang = torch.randn_like(eps)
+    jv = [torch.func.jvp(lambda ee: run(dense, g, ee), (eps,), (tang,))[1] for dense in (False, True)]
+    assert torch.allclose(jv[0], jv[1], rtol=0, atol=1e-8 * float(jv[1].abs().max()))
+    M.dense_spectra = False
+    mu, de, _ = M.spectra_de(g, eps, 0, views, sd)
+    assert torch.allclose(mu, b[:, 0], rtol=0, atol=tol)
+    _, d_ref = torch.func.jvp(lambda ee: run(True, g, ee)[:, 0], (eps,), (torch.ones_like(eps),))
+    assert torch.allclose(de, d_ref, rtol=0, atol=1e-8 * float(d_ref.abs().max()))
+    tg = torch.zeros_like(g); tg[sl['a']] = 1.0
+    _, d_ref = torch.func.jvp(lambda gg: run(True, gg, eps)[:, 0], (g,), (tg,))
+    M.dense_spectra = False
+    mu_da = M.spectra_da(g, eps, 0, views, sd)
+    assert torch.allclose(mu_da[0], b[:, 0], rtol=0, atol=tol)
+    assert torch.allclose(mu_da[1], d_ref, rtol=0, atol=1e-8 * float(d_ref.abs().max()))
+    # A strong degree-8 texture: some rays reach the floor, floor_rays finds them, and the spectra take the dense sum.
+    gs = g.clone(); gs[sl['x'][0] + b8[0] * nb:sl['x'][0] + b8[1] * nb] *= 60.0
+    A = M._texture_term(gs, 0, views)
+    st = (M.lamf[None, :] / (2 * 2.8665 / torch.sqrt(M.mats[0]['ns']))[:, None]).clamp(0, 1)
+    fac = 1.0
+    for i, l in enumerate(TEXTURE_DEGREES[shape]):
+        fac = fac + M.mats[0]['k_deg'][i][None, :, None] * legendre_l(st, l)[None] * A[:, i, None, None]
+    hit = (fac.amin(2) <= CUBIC4_FLOOR).any(1)
+    assert bool(hit.any())
+    assert bool((M.floor_rays(0, A) | ~hit).all())                       # Every ray at the floor is found.
+    assert M._ray_spectrum(gs, 0, eps, views, sd, x, torch.zeros_like(x)) is None

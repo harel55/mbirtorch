@@ -235,6 +235,15 @@ def legendre_l(x, l):
     return out
 
 
+def legendre_l_slope(x, l):
+    """Returns the derivative of the Legendre polynomial of degree l at x (a tensor)."""
+    coef = np.polynomial.legendre.Legendre.basis(l).deriv().convert(kind=np.polynomial.Polynomial).coef
+    out = torch.zeros_like(x)
+    for a in coef[::-1]:
+        out = out * x + float(a)
+    return out
+
+
 def _harmonics_raw(u, l):
     """Returns the 2 l + 1 real spherical harmonics of degree l at unit vectors u (..., 3) as unnormalized functions,
     in the order of _harmonics6_raw: the one symmetric about z, then the cos(m phi) and sin(m phi) pairs for m = 1 to
@@ -338,9 +347,12 @@ CUBIC6_BOUND = 1.0               # cubic46: the bound on each degree-6 texture c
 TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COEFFS}
 # Shape models 'cubic468' and 'cubic46810' (options, off by default) add the degree-8 and then the degree-10 cubic
 # harmonics, 17 and 21 more coefficients. Cubic symmetry admits one crystal-side function at each of these degrees
-# (cubic_kl). Their spectra are summed over every bin, with no windowed sum.
+# (cubic_kl).
 TEXTURE_DEGREES = {"cubic4": (4,), "cubic46": (4, 6), "cubic468": (4, 6, 8), "cubic46810": (4, 6, 8, 10)}
 HIGH_TEXTURES = ("cubic468", "cubic46810")
+HIGH_WINDOWED = True             # 'cubic468' and 'cubic46810' take the windowed sum (False: every bin, as a check)
+FLOOR_GRID = 1001                # their floor check: points in sin(theta) at which the factor is evaluated
+FLOOR_GRID_MARGIN = 0.02         # their floor check: a ray within this of CUBIC4_FLOOR on the grid sums every bin
 TEXTURE_COEFFS.update({m_: sum(2 * l_ + 1 for l_ in TEXTURE_DEGREES[m_]) for m_ in HIGH_TEXTURES})
 EDGE_SPREAD_MIN = 1e-3           # edge_step: an edge spread below this share of a fine bin is a sharp step
 WINDOW_COMPILE = True             # compile the windowed spectrum's assembly on a GPU (fused passes; no-gradient evaluations)
@@ -831,12 +843,54 @@ def _near_values(near, off, w, hf, where):
     return torch.where(near, off, torch.zeros_like(off)), torch.where(near, w, torch.full_like(off, hf))
 
 
+def _hi_lin(A6, C6):
+    """The rays' higher-degree terms below the window: A6 (Pc,) x C6 (Kf,), or the sum over degrees of A6 (Pc, D) x C6
+    (D, Kf)."""
+    return A6[:, None] * C6[None, :] if A6.dim() == 1 else A6 @ C6
+
+
+def _hi_q(A6, q, BqA6):
+    """The rays' higher-degree slope terms below the window: (A6 q) BqA6 with A6 (Pc,) and BqA6 (n_e, Kf), or the sum
+    over degrees with A6 (Pc, D) and BqA6 (D, n_e, Kf). q (Pc, n_e) is each ray's 1 / edge."""
+    if A6.dim() == 1:
+        return (A6[:, None] * q) @ BqA6
+    out = (A6[:, :1] * q) @ BqA6[0]
+    for d in range(1, A6.shape[1]):
+        out = out + (A6[:, d:d + 1] * q) @ BqA6[d]
+    return out
+
+
+def _hi_fac(kp6, A6):
+    """The rays' higher-degree factor terms in the window (Pc, n_e, wb): kp6 (n_e, wb) x A6 (Pc,), or the sum over
+    degrees with kp6 (D, n_e, wb) and A6 (Pc, D)."""
+    if A6.dim() == 1:
+        return kp6[None] * A6[:, None, None]
+    out = kp6[0][None] * A6[:, 0, None, None]
+    for d in range(1, A6.shape[1]):
+        out = out + kp6[d][None] * A6[:, d, None, None]
+    return out
+
+
+def _hi_C(coef, below, p6):
+    """The higher-degree constant parts below the window: coef (n_e,) @ (below p6) (Kf,), or per degree with coef (D,
+    n_e) and p6 (D, n_e, Kf), (D, Kf)."""
+    if coef.dim() == 1:
+        return coef @ (below * p6)
+    return torch.einsum('de,def->df', coef, below[None] * p6)
+
+
+def _hi_gather(p6, idx):
+    """p6 (n_e, Kf) or (D, n_e, Kf) at the window bins idx (n_e, wb)."""
+    return p6.gather(-1, idx.expand(*p6.shape[:-1], idx.shape[-1]))
+
+
 def _window_terms(off, w, hf, t, ee, h, valid, kp4, A, k3=None, kp6=None, A6=None):
     """The windowed spectrum's per-bin edge terms (Pc, n_e, wb): height x edge step x slope x cubic4 factor, for the
     window offsets off. w (Pc, n_e, 1) the edge's spread (zeros for none), kp4 (n_e, wb) k4 x P4 or None, A (Pc,) the
     rays' texture term or None. The same values as edge_step and spectra's window, evaluated on the whole window with
     torch.where (the window is a few tens of bins), so torch.compile can fuse it (WINDOW_COMPILE).
-    For shape_model 'cubic46', kp6 (n_e, wb) is k6 x P6 and A6 (Pc,) is the rays' degree-6 texture term."""
+    For shape_model 'cubic46', kp6 (n_e, wb) is k6 x P6 and A6 (Pc,) is the rays' degree-6 texture term. For
+    'cubic468' and 'cubic46810' they carry a leading axis over the degrees above 4 (_hi_fac)."""
     # k3 (Pc, n_e, 1) is the third cumulant of the edge's position (edge_step's skew), or None.
     sharp = (off / hf).clamp(0, 1)
     ww = w.clamp_min(1e-12 * hf)
@@ -851,7 +905,7 @@ def _window_terms(off, w, hf, t, ee, h, valid, kp4, A, k3=None, kp6=None, A6=Non
     if kp4 is not None and kp6 is None:
         shape = shape * (1 + kp4[None] * A[:, None, None]).clamp_min(CUBIC4_FLOOR)
     elif kp4 is not None:
-        shape = shape * (1 + kp4[None] * A[:, None, None] + kp6[None] * A6[:, None, None]).clamp_min(CUBIC4_FLOOR)
+        shape = shape * (1 + kp4[None] * A[:, None, None] + _hi_fac(kp6, A6)).clamp_min(CUBIC4_FLOOR)
     return h[None, :, None] * step * shape * valid[None]
 
 
@@ -865,7 +919,7 @@ def _assemble_spectrum(C0, Bq, q, C1, BqA, A, off, w, hf, t, ee, h, valid, kp4, 
     if A is not None:
         out = out + A[:, None] * C1[None, :] + (A[:, None] * q) @ BqA
     if A6 is not None:
-        out = out + A6[:, None] * C6[None, :] + (A6[:, None] * q) @ BqA6
+        out = out + _hi_lin(A6, C6) + _hi_q(A6, q, BqA6)
     win = _window_terms(off, w, hf, t, ee, h, valid, kp4, A, k3, kp6, A6)
     out = out.index_add(1, idx, win.reshape(win.shape[0], -1).to(out.dtype))
     return x2[None, :] * out + smooth[None, :]
@@ -1354,10 +1408,11 @@ class Hybrid2:
     def _texture_term(self, g, r, views):
         """Returns each ray's cubic4 texture term A (Pc,) in float64 for material r. The term is the sum over the
         degree-4 harmonics of the ray's view times the ray's mean coefficients. It is None without a view-dependent
-        texture or without views, and with shape_model 'cubic468' or 'cubic46810', whose spectra sum every bin."""
+        texture or without views. Shape models 'cubic46', 'cubic468' and 'cubic46810' give one term per degree (Pc,
+        degrees)."""
         sl = self.slices[r]
         if self.shape_model in HIGH_TEXTURES:
-            return None
+            return None if views is None else self._texture_terms_high(g, r, views)
         if self.shape_model == "cubic46" and views is not None:
             return self._texture_terms46(g, r, views)
         if isinstance(views, RayTexture):
@@ -1394,6 +1449,21 @@ class Hybrid2:
         Y = self._harmonics_views(); c = beta[:, 0]
         return torch.stack([Y[:, a:b] @ c[a:b] for a, b in blocks], 1)[views]
 
+    def _hi_parts(self, r, st):
+        """Returns material r's crystal-side values and Legendre curves of the degrees above 4: (k6 (n_e,), P6(st)
+        (n_e, Kf)) for 'cubic46', or (k_l (D, n_e), P_l(st) (D, n_e, Kf)) for 'cubic468' and 'cubic46810'. With st None
+        the curves are None."""
+        if self.shape_model in HIGH_TEXTURES:
+            kh = self.mats[r]["k_deg"][1:]
+            return kh, None if st is None else torch.stack([legendre_l(st, l) for l in TEXTURE_DEGREES[self.shape_model][1:]])
+        return self.mats[r]["k6"], None if st is None else legendre_p6(st)
+
+    def _hi_slope(self, st):
+        """Returns the derivatives of the Legendre curves of _hi_parts at st."""
+        if self.shape_model in HIGH_TEXTURES:
+            return torch.stack([legendre_l_slope(st, l) for l in TEXTURE_DEGREES[self.shape_model][1:]])
+        return legendre_p6_slope(st)
+
     def _factor_high(self, r, st, A):
         """Returns material r's texture factor (rows, edges, Kf) under shape_model 'cubic468' or 'cubic46810' in the
         model's dtype: 1 + the sum over degrees l of k_l(hkl) P_l(sin theta) A_l, held at CUBIC4_FLOOR or above. st
@@ -1407,6 +1477,13 @@ class Hybrid2:
     def floor_rays(self, r, A):
         """Returns a bool tensor (Pc,) for the texture terms A (Pc,) of material r. It is True for each ray whose cubic4
         factor could reach CUBIC4_FLOOR at some wavelength."""
+        if A.dim() == 2 and self.shape_model in HIGH_TEXTURES:
+            # degrees 4 to 10: the factor's smallest value on a grid of sin(theta), less a margin for its slope between
+            # grid points (rays near the floor take the sum over every bin, which is exact)
+            xs = torch.linspace(0, 1, FLOOR_GRID, dtype=torch.float64, device=A.device)
+            P = torch.stack([legendre_l(xs, l) for l in TEXTURE_DEGREES[self.shape_model]])        # (degrees, grid)
+            kA = self.mats[r]["k_deg"].T[None] * A.detach()[:, None, :]                         # (Pc, edges, degrees)
+            return ((1 + kA @ P).amin(-1) <= CUBIC4_FLOOR + FLOOR_GRID_MARGIN).any(1)
         if A.dim() == 2:                       # cubic46: the degree-4 and degree-6 terms (Pc, 2)
             a = (self.mats[r]["k4"][None, :] * A[:, :1]).detach(); b = (self.mats[r]["k6"][None, :] * A[:, 1:]).detach()
             return (cubic46_min(a, b) <= CUBIC4_FLOOR).any(1)
@@ -1460,7 +1537,7 @@ class Hybrid2:
         (FitB.lean_syncs), or None. A window wider than the rays' own gives the same sums, because its extra bins are
         masked. with_de=True also returns the spectra's derivatives with respect to each ray's strain along the beam and
         its mean trace, in closed form (_strain_slopes)."""
-        if self.shape_model in ("extinction", "texture") + HIGH_TEXTURES:
+        if self.shape_model in ("extinction", "texture") or (self.shape_model in HIGH_TEXTURES and not HIGH_WINDOWED):
             return None
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
@@ -1477,10 +1554,10 @@ class Hybrid2:
                     return None
             elif bool(self.floor_rays(r, A).any()):
                 return None
-        A6 = p6 = None
-        if A is not None and A.dim() == 2:                         # cubic46: the degree-4 and degree-6 terms
-            A, A6 = A[:, 0], A[:, 1]
-            p6 = legendre_p6(st)                                                           # (n_e, Kf)
+        A6 = p6 = kh = None
+        if A is not None and A.dim() == 2:                         # cubic46 (and higher): the degree-4 and higher terms
+            A, A6 = A[:, 0], (A[:, 1:] if self.shape_model in HIGH_TEXTURES else A[:, 1])
+            kh, p6 = self._hi_parts(r, st)                                                 # (n_e, Kf), or (D, n_e, Kf)
         shared = (plan is not None and plan.start is not None and plan.width is not None and not with_da
                   and not torch.is_grad_enabled() and not _functorch_wrapped(g) and not _functorch_wrapped(eps))
         if shared:
@@ -1514,11 +1591,10 @@ class Hybrid2:
                 BqA = ((t * h * k4)[:, None] * lam[None, :] * below * p4).to(dt)
                 kp4 = (k4[:, None] * p4.gather(1, idx)).to(dt)
             extra = ()
-            if A6 is not None:                                     # cubic46: the degree-6 parts
-                k6 = m["k6"]
-                extra = ((((1 - t) * h * k6) @ (below * p6)).to(dt),
-                         ((t * h * k6)[:, None] * lam[None, :] * below * p6).to(dt), A6.to(dt),
-                         (k6[:, None] * p6.gather(1, idx)).to(dt))
+            if A6 is not None:                                     # cubic46 (and higher): the degree-6 and higher parts
+                extra = (_hi_C((1 - t) * h * kh, below, p6).to(dt),
+                         ((t * h * kh)[..., None] * lam[None, :] * below * p6).to(dt), A6.to(dt),
+                         (kh[..., None] * _hi_gather(p6, idx)).to(dt))
             lw = lam[idx]
             off = (e[:, None] - lw + 0.5 * self.hf).to(dt)[None] + (e[None, :] * e_r.double()).to(dt)[:, :, None]
             w3 = torch.zeros_like(off[..., :1]) if width is None else width[:, :, None].to(dt)
@@ -1536,12 +1612,11 @@ class Hybrid2:
             Ad = A.to(dt)
             out = out + Ad[:, None] * C1.to(dt)[None, :] + (Ad[:, None] * q) @ BqA.to(dt)
         BqA6 = None
-        if A6 is not None:                                         # cubic46: the degree-6 parts
-            k6 = m["k6"]
-            C6 = ((1 - t) * h * k6) @ (below * p6)
-            BqA6 = ((t * h * k6)[:, None] * lam[None, :] * below * p6)
+        if A6 is not None:                                         # cubic46 (and higher): the degree-6 and higher parts
+            C6 = _hi_C((1 - t) * h * kh, below, p6)
+            BqA6 = ((t * h * kh)[..., None] * lam[None, :] * below * p6)
             A6d = A6.to(dt)
-            out = out + A6d[:, None] * C6.to(dt)[None, :] + (A6d[:, None] * q) @ BqA6.to(dt)
+            out = out + _hi_lin(A6d, C6.to(dt)) + _hi_q(A6d, q, BqA6.to(dt))
         # the windows, bin by bin as in spectra
         lw = lam[idx]                                                                    # (n_e, wb)
         off = (e[:, None] - lw + 0.5 * self.hf).to(dt)[None] + (e[None, :] * e_r.double()).to(dt)[:, :, None]
@@ -1552,7 +1627,7 @@ class Hybrid2:
         if A is not None:
             fac_raw = 1 + (m["k4"][:, None] * p4.gather(1, idx)).to(dt)[None] * A.to(dt)[:, None, None]
             if A6 is not None:
-                fac_raw = fac_raw + (m["k6"][:, None] * p6.gather(1, idx)).to(dt)[None] * A6.to(dt)[:, None, None]
+                fac_raw = fac_raw + _hi_fac((kh[..., None] * _hi_gather(p6, idx)).to(dt), A6.to(dt))
             fac = fac_raw.clamp_min(CUBIC4_FLOOR)
             shape = shape0 * fac
         win = (h.to(dt)[None, :, None] * step * shape) * valid.to(dt)[None]
@@ -1577,13 +1652,13 @@ class Hybrid2:
                 dBqA = ((td * hd * k4)[:, None] * lam[None, :] * below * dp4)
                 dout = dout + Ad[:, None] * dC1.to(dt)[None, :] + (Ad[:, None] * qa) @ BqA.detach().to(dt) \
                     + (Ad[:, None] * q.detach()) @ dBqA.to(dt)
-            if A6 is not None:                                     # cubic46: the degree-6 parts
-                k6 = m["k6"]; A6d = A6.detach().to(dt)
-                dp6 = legendre_p6_slope(st) * (-st / a) * inside                             # d P6(lambda / e) / da
-                dC6 = ((1 - td) * hd * k6) @ (below * dp6)
-                dBqA6 = ((td * hd * k6)[:, None] * lam[None, :] * below * dp6)
-                dout = dout + A6d[:, None] * dC6.to(dt)[None, :] + (A6d[:, None] * qa) @ BqA6.detach().to(dt) \
-                    + (A6d[:, None] * q.detach()) @ dBqA6.to(dt)
+            if A6 is not None:                                     # cubic46 (and higher): the degree-6 and higher parts
+                A6d = A6.detach().to(dt)
+                dp6 = self._hi_slope(st) * (-st / a) * inside                                # d P_l(lambda / e) / da
+                dC6 = _hi_C((1 - td) * hd * kh, below, dp6)
+                dBqA6 = ((td * hd * kh)[..., None] * lam[None, :] * below * dp6)
+                dout = dout + _hi_lin(A6d, dC6.to(dt)) + _hi_q(A6d, qa, BqA6.detach().to(dt)) \
+                    + _hi_q(A6d, q.detach(), dBqA6.to(dt))
             s_off, s_w, *s_k = edge_step_slopes(off.detach(), self.hf, None if w3 is None else w3.detach(),
                                                 where=plan is not None, skew=None if k3 is None else k3.detach())
             ad = a.to(dt)
@@ -1598,7 +1673,7 @@ class Hybrid2:
                 dp4w = dp4.gather(1, idx).to(dt)
                 dfac = (m["k4"][:, None].to(dt) * dp4w)[None] * Ad[:, None, None] * (fac_raw.detach() > CUBIC4_FLOOR).to(dt)
                 if A6 is not None:
-                    dfac = dfac + (m["k6"][:, None].to(dt) * dp6.gather(1, idx).to(dt))[None] * A6d[:, None, None] \
+                    dfac = dfac + _hi_fac((kh[..., None] * _hi_gather(dp6, idx)).to(dt), A6d) \
                         * (fac_raw.detach() > CUBIC4_FLOOR).to(dt)
                 dwin = dwin * fac.detach() + step.detach() * shape0.detach() * dfac
             dwin = (hd.to(dt)[None, :, None] * dwin) * valid.to(dt)[None]
@@ -1638,10 +1713,10 @@ class Hybrid2:
             parts["BqA"] = ((t * h * k4)[:, None] * lam[None, :] * below * p4)
             parts["kp4"] = (k4[:, None] * p4.gather(1, idx)).to(dt)
         if A6 is not None:
-            k6 = m["k6"]
-            parts["C6"] = (((1 - t) * h * k6) @ (below * p6)).to(dt)
-            parts["BqA6"] = ((t * h * k6)[:, None] * lam[None, :] * below * p6)
-            parts["kp6"] = (k6[:, None] * p6.gather(1, idx)).to(dt)
+            kh = self._hi_parts(r, None)[0]
+            parts["C6"] = _hi_C((1 - t) * h * kh, below, p6).to(dt)
+            parts["BqA6"] = ((t * h * kh)[..., None] * lam[None, :] * below * p6)
+            parts["kp6"] = (kh[..., None] * _hi_gather(p6, idx)).to(dt)
         memo[1][key] = parts
         return parts
 
@@ -1672,7 +1747,7 @@ class Hybrid2:
             out = out + Ad[:, None] * S["C1"][None, :] + (Ad[:, None] * q) @ S["BqA"].to(dt)
         if A6 is not None:
             A6d = A6.to(dt)
-            out = out + A6d[:, None] * S["C6"][None, :] + (A6d[:, None] * q) @ S["BqA6"].to(dt)
+            out = out + _hi_lin(A6d, S["C6"]) + _hi_q(A6d, q, S["BqA6"].to(dt))
         w3 = None if width is None else width[:, :, None].to(dt)
         step = edge_step(off, self.hf, w3, where=True, skew=k3)
         shape0 = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
@@ -1680,7 +1755,7 @@ class Hybrid2:
         if A is not None:
             fac_raw = 1 + S["kp4"][None] * A.to(dt)[:, None, None]
             if A6 is not None:
-                fac_raw = fac_raw + S["kp6"][None] * A6.to(dt)[:, None, None]
+                fac_raw = fac_raw + _hi_fac(S["kp6"], A6.to(dt))
             fac = fac_raw.clamp_min(CUBIC4_FLOOR)
             shape = shape0 * fac
         win = (h.to(dt)[None, :, None] * step * shape) * valid.to(dt)[None]
@@ -1760,7 +1835,7 @@ class Hybrid2:
                 if Ad is not None:
                     d = d + (Ad[:, None] * dqc) @ BqAd
                 if A6 is not None:
-                    d = d + (A6.detach().to(dt)[:, None] * dqc) @ BqA6.detach().to(dt)
+                    d = d + _hi_q(A6.detach().to(dt), dqc, BqA6.detach().to(dt))
                 win = dwin * cd[None, :, None]
                 d = d.index_add(1, idx.reshape(-1), win.reshape(win.shape[0], -1))
                 out.append((x * x).to(dt)[None, :] * d)
@@ -2455,7 +2530,8 @@ class FitB:
         the widest over all rays, so one width serves every chunk of a pass. With eps_all None, each chunk finds its
         own width."""
         M = self.M
-        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture") + HIGH_TEXTURES:
+        if not getattr(self, "lean_syncs", False) or M.dense_spectra or M.shape_model in ("extinction", "texture") or (
+                M.shape_model in HIGH_TEXTURES and not HIGH_WINDOWED):
             return None
         widths = None if eps_all is None else self._window_widths(g, eps_all)
         starts = getattr(self, "_window_starts", None) if widths is not None and self._shared_window() else None
