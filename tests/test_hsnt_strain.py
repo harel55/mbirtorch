@@ -4822,3 +4822,43 @@ def test_volume_step_with_spread_lowers_refreshed_loss():
     tf.E = 2.0 * tf.E                                                              # the maps are not synced
     tf.refresh_spread()
     assert fit.recall_data_loss() is None
+
+
+def test_spread_check_rejects_move_that_only_held_spread_accepts():
+    """TomoFit._spread_check turns down a volume-step move that lowers the loss with the rays' strain spread held at the
+    step's start but raises it once the spread is refreshed, and the move it returns lowers the refreshed loss."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    inside = (V[..., None] > 0).float()
+    i, j, k = torch.meshgrid(*(torch.arange(N),) * 3, indexing='ij')
+    checker = (((i + j + k) % 2) * 2 - 1).float().to(dev)[..., None, None] * inside   # large spread, small ray means
+    E_data = 1e-3 * inside
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_data.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data, uniform strain
+    tf.prior = lambda V_, E_, mask=None: 0.0                                       # the data loss alone decides
+    E0 = E_data + 1e-3 * inside
+    tf.E = E0; tf.sync(); tf.refresh_spread()
+    l0 = tf.loss(V, E0)
+    En = E_data + 1e-2 * checker
+    assert tf.data_loss(V, En) < l0                                                # accepted with the spread held
+    l1, _, Vc, Ec, f_ = tf._spread_check(V, E0, V.clone(), En, l0, None)
+    assert f_ != 1.0                                                               # the full move is turned down
+    tf.refresh_spread()
+    assert tf.loss(tf.V, tf.E) <= l0
+    if f_ is not None:
+        assert l1 < l0 and torch.equal(tf.E, Ec)

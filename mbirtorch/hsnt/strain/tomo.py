@@ -2484,8 +2484,7 @@ class TomoFit:
 
     def _spread_check(self, V, E, Vn, En, l0, mask):
         """The volume step's line search holds the rays' strain spread (edge_spread) at the step's start, so a move that
-        lowers the loss there can raise it once the spread follows the new strain (the Fe cube's continuations rose by
-        up to 0.3M per iteration that way). This checks the move from (V, E) to (Vn, En), and then its halves, up to
+        lowers the loss there can raise it once the spread follows the new strain. This checks the move from (V, E) to (Vn, En), and then its halves, up to
         SPREAD_CHECK_TRIES moves, with the spread refreshed at each, and returns (loss, data loss, V, E, fraction) of
         the first that lowers the loss below l0. When none does, the volumes and the spread return to (V, E), and the
         loss is infinite and the fraction None."""
