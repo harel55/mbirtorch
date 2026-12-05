@@ -4903,3 +4903,31 @@ def test_spread_check_rejects_move_that_only_held_spread_accepts():
     assert tf.loss(tf.V, tf.E) <= l0
     if f_ is not None:
         assert l1 < l0 and torch.equal(tf.E, Ec)
+
+
+SCALE_TARGET_FACTOR = 2.5        # test_set_scale_anchor_targets moves the spectrum to this many times its value
+
+
+def test_set_scale_anchor_targets():
+    """set_scale_anchor with targets (absolute_attenuation) moves each spectrum at the pin onto its target and divides
+    the volume fractions by the same factor: with the ray maps divided too, the data loss is unchanged, and the pin
+    holds the target with a positive stiffness. Without targets it pins the current value and changes nothing."""
+    from mbirtorch.hsnt.strain.tomo import set_scale_anchor
+    fit = _small_fit()
+    M = fit.M
+    k = M.Kf // 2
+    with torch.no_grad():
+        mu0 = M.spectra(fit.g)[:, k].clone()
+        loss0 = float(fit.data_loss())
+    V = torch.rand(3, 3, 3, 1, generator=torch.Generator().manual_seed(2), dtype=torch.float64)
+    V_same = set_scale_anchor(fit, V)
+    assert torch.equal(V_same, V) and torch.equal(fit.scale_anchor[1], mu0)
+    V1 = set_scale_anchor(fit, V, SCALE_TARGET_FACTOR * mu0)
+    with torch.no_grad():
+        mu1 = M.spectra(fit.g)[:, k]
+        assert torch.allclose(mu1, SCALE_TARGET_FACTOR * mu0, rtol=1e-12)
+        assert torch.allclose(V1, V / SCALE_TARGET_FACTOR, rtol=1e-12)
+        fit.W = fit.W / SCALE_TARGET_FACTOR
+        assert abs(float(fit.data_loss()) - loss0) < 1e-10 * abs(loss0)
+    k_, targets, weight = fit.scale_anchor
+    assert k_ == k and torch.allclose(targets, mu1, rtol=1e-12) and float(weight) > 0

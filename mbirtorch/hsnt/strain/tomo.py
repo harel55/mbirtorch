@@ -4448,6 +4448,36 @@ UNTYPED_PAIR_COST = 1.0          # warmup: the pairing cost of a material with n
 INIT_SPECTRA_RESOLUTION = (0.005, 0.0)   # warmup with init_spectra: the kernel's starting relative width (the Ti rods' 0.02 A at 4 A)
 
 
+def set_scale_anchor(fit, V, targets=None):
+    """Pins each material's spectrum at the fine grid's middle (index Kf // 2) with a stiff quadratic term (FitB's
+    scale_anchor), which removes the scale that volume fractions and spectra otherwise trade. Its stiffness is
+    ANCHOR_STIFFNESS times the largest diagonal entry of the spectrum parameters' Fisher information. targets (R,)
+    gives the pinned values. None keeps each spectrum's current value. With targets, each material's spectrum is first
+    moved onto its target and its volume fractions in V (n, n, n, R) are divided by the same factor
+    (FitB.rescale_material), so the predicted data are unchanged. Returns the rescaled V. The fit's ray maps are not
+    changed: the caller projects V again (TomoFit does when it is made)."""
+    M = fit.M
+    k = M.Kf // 2
+    with torch.no_grad():
+        now = M.spectra(fit.g)[:, k].clone()
+        if targets is not None:
+            V = V.clone()
+            for r in range(M.R):
+                t = float(targets[r])
+                if not (t > 0 and float(now[r]) > 0):
+                    raise ValueError(f'set_scale_anchor: material {r} needs a positive spectrum and target at the pin '
+                                     f'(spectrum {float(now[r])}, target {t})')
+                factor = t / float(now[r])
+                fit.rescale_material(r, factor)
+                V[..., r] = V[..., r] / factor
+            now = M.spectra(fit.g)[:, k].clone()
+    fit.scale_anchor = (k, now, 0.0)
+    idx = [i for i in range(M.n_global) if float(M.ub[i]) > float(M.lb[i]) and not (M.res_sl[0] <= i < M.res_sl[1])]
+    _, F0 = fit.global_system(idx)
+    fit.scale_anchor = (k, now, ANCHOR_STIFFNESS * float(torch.diagonal(F0).max()))
+    return V
+
+
 def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_DEGREE, n_contam=2, chunk=1024, a_range=0.01,
            d0_from_data=False, anchor_scale=False, inflation=1.0, density_smooth=False, weights=None, elastic=None,
            eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, kappa_prior=None, support=False, ray_mask=None, precond='fft',
@@ -4458,7 +4488,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
-           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None, texture_block=TEXTURE_BLOCK):
+           t_prefetch=True, fit_options=None, ray_index=None, wave_rebin=None, texture_block=TEXTURE_BLOCK,
+           absolute_attenuation=None):
     """The pipeline's start: returns a TomoFit. Each material (an entry of lattices and a0) is one of three kinds. With a
     starting spectrum (a row of init_spectra, e.g. a known material's table), it starts from that spectrum at its a0.
     With a lattice type and a0 only, warm_start searches its lattice parameter within a0 * (1 +- a_range). With
@@ -4467,6 +4498,11 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     out. init_spectra may be None or hold None for the materials to search. The lattice parameters are then fixed: at a0 (a known stress-free reference), or with
     d0_from_data at warm_start's values (strain relative to the sample's mean lattice). With anchor_scale, each
     spectrum is pinned at one wavelength to its warm-up value, which removes the density-spectrum scale trade-off.
+    absolute_attenuation (with anchor_scale; off by default): per material None or (wavelengths, attenuation), the
+    material's tabulated attenuation per unit of ray length (number density x total cross-section x the length of one
+    unit, a detector pixel at the data's binning). The pin's value is then that attenuation at the pin's wavelength
+    instead of the warm-up's (set_scale_anchor), so a voxel full of the material has volume fraction 1 by physics, and
+    the fitted full level is a check on the table, the pixel size and the data.
     normalize=True (the default) removes it instead by the volume fractions: each material's full level (full_level) is
     set to 1 at the start and after every volume step (normalize_fractions), without fraction's bound at 1; use it
     without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit); smooth_order: its differences, first (1) or second (2) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
@@ -4716,16 +4752,21 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     if kappa_prior is not None:
         # the standard deviation as a multiple of the warm-up spectra's mean attenuation (kappa's own units)
         fit.kappa_prior = kappa_prior * float(np.abs(targets).mean())
+    if absolute_attenuation is not None and (not anchor_scale or normalize or fraction):
+        raise ValueError('absolute_attenuation needs anchor_scale=True and normalize=False, fraction=False (those set '
+                         'the volume fractions\' level from the volumes instead)')
     if anchor_scale:
-        # pin each spectrum at the fine grid's middle to its warm-up value: the stiffness is ANCHOR_STIFFNESS times
-        # the largest diagonal entry of the spectrum parameters' Fisher information, so the pin dominates the data
-        # along the scale (the resolution kernel is left out: its derivatives are costly and it does not set the scale)
-        with torch.no_grad():
-            k = M.Kf // 2; targets = M.spectra(g)[:, k].clone()
-        fit.scale_anchor = (k, targets, 0.0)
-        idx = [i for i in range(M.n_global) if float(M.ub[i]) > float(M.lb[i]) and not (M.res_sl[0] <= i < M.res_sl[1])]
-        _, F0 = fit.global_system(idx)
-        fit.scale_anchor = (k, targets, ANCHOR_STIFFNESS * float(torch.diagonal(F0).max()))
+        # pin each spectrum at the fine grid's middle: to its warm-up value, or to its absolute attenuation
+        k = M.Kf // 2
+        targets = None
+        if absolute_attenuation is not None:
+            with torch.no_grad():
+                targets = M.spectra(g)[:, k].clone()
+            lam_k = float(M.lamf[k])
+            for r, tab in enumerate(absolute_attenuation):
+                if tab is not None:
+                    targets[r] = float(np.interp(lam_k, np.asarray(tab[0], np.float64), np.asarray(tab[1], np.float64)))
+        V = set_scale_anchor(fit, V, targets)
     if fraction or normalize:
         with torch.no_grad():
             for r in range(R):
