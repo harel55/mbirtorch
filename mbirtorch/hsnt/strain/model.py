@@ -423,6 +423,7 @@ GLOBAL_SUBSET_GRAD_TOL = 0.3
 # With lean_syncs, one window width serves a whole pass only while it is at most this many times the widest chunk's own
 # width.
 WINDOW_PLAN_MAX_RATIO = 3.0
+DENSE_ROWS = 4096         # Hybrid2.spectra's exact dense sum takes this many rays at a time (memory: rays x edges x fine bins)
 # FitB.window_split (with lean_syncs; on by default): the window width serves the bulk of the rays, and the few rays
 # whose edges reach beyond it are summed in a separate evaluation with their own window. The results are the same up to
 # rounding. The bulk is each edge's range between the WINDOW_BULK_QUANTILE and 1 - WINDOW_BULK_QUANTILE quantiles of
@@ -826,6 +827,18 @@ def _skew_g3(u, w):
     """Returns the third derivative of edge_step's G at u for the spread w: -(u / w^3) phi(u / w), with phi the standard
     normal density. edge_step uses it for the skew term."""
     return -u * torch.exp(-0.5 * (u / w) ** 2) / (math.sqrt(2 * math.pi) * w ** 3)
+
+
+def _row_part(x, i, j):
+    """Rows i to j of a per-ray argument of Hybrid2.spectra: None, a tensor of per-ray values, a RayTexture or a pair of
+    tensors (a spread and its third cumulant)."""
+    if x is None:
+        return None
+    if isinstance(x, RayTexture):
+        return RayTexture(x.views[i:j], [None if q is None else q[i:j] for q in x.Q])
+    if isinstance(x, tuple):
+        return tuple(_row_part(v, i, j) for v in x)
+    return x[i:j]
 
 
 def _spread_parts(sd):
@@ -1405,21 +1418,33 @@ class Hybrid2:
                 if fast is not None:
                     out.append(fast)
                     continue
-                dt = self.dt
-                e_r, af = self._lattice_strain(r, eps)
-                off, ee = self._edge_offsets(e, e_r)
-                width, skew = self._edge_spread(r, ee, af, sd)
-                step = edge_step(off, self.hf, None if width is None else width[:, :, None],
-                                 skew=None if skew is None else skew[:, :, None])
-                shape = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]       # 1 + t (lam - ee) / ee
-                shape = shape * self.linked_shape(self.lamf.to(dt)[None, None, :], ee[:, :, None], h.to(dt)[None, :, None],
-                                                  m["mult"].to(dt)[None, :, None], xp).to(dt)
-                if isinstance(views, RayTexture):                                 # a texture field: per ray
-                    shape = shape * self.texture_factor_rays(g, r, views.views, views.Q[r])
-                elif self.shape_model in VIEW_TEXTURES and views is not None:
-                    shape = shape * (self.texture_factor(g, r) if tex is None else tex[r])[views]
-                out.append((x * x).to(dt) * torch.einsum('pek,e->pk', step * shape, h.to(dt)) + smooth.to(dt))
+                # the exact dense sum, DENSE_ROWS rays at a time (its arrays are rays x edges x fine bins)
+                P = eps.shape[0]
+                out.append(torch.cat([self._dense_spectrum(g, r, e, t, h, xp, x, smooth, eps[i:i + DENSE_ROWS],
+                                                           _row_part(views, i, i + DENSE_ROWS),
+                                                           _row_part(sd, i, i + DENSE_ROWS), tex)
+                                      for i in range(0, P, DENSE_ROWS)], 0) if P > DENSE_ROWS else
+                           self._dense_spectrum(g, r, e, t, h, xp, x, smooth, eps, views, sd, tex))
         return torch.stack(out, 0) if eps is None else torch.stack(out, 1)
+
+    def _dense_spectrum(self, g, r, e, t, h, xp, x, smooth, eps, views, sd, tex):
+        """Material r's spectra (rays, Kf) under per-ray dilations eps by the exact dense sum over every edge and fine
+        bin (spectra's path when the windowed sum does not apply). The other arguments are spectra's parts."""
+        m = self.mats[r]
+        dt = self.dt
+        e_r, af = self._lattice_strain(r, eps)
+        off, ee = self._edge_offsets(e, e_r)
+        width, skew = self._edge_spread(r, ee, af, sd)
+        step = edge_step(off, self.hf, None if width is None else width[:, :, None],
+                         skew=None if skew is None else skew[:, :, None])
+        shape = 1 - t.to(dt)[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]       # 1 + t (lam - ee) / ee
+        shape = shape * self.linked_shape(self.lamf.to(dt)[None, None, :], ee[:, :, None], h.to(dt)[None, :, None],
+                                          m["mult"].to(dt)[None, :, None], xp).to(dt)
+        if isinstance(views, RayTexture):                                 # a texture field: per ray
+            shape = shape * self.texture_factor_rays(g, r, views.views, views.Q[r])
+        elif self.shape_model in VIEW_TEXTURES and views is not None:
+            shape = shape * (self.texture_factor(g, r) if tex is None else tex[r])[views]
+        return (x * x).to(dt) * torch.einsum('pek,e->pk', step * shape, h.to(dt)) + smooth.to(dt)
 
     def _ray_edges(self, g, r, eps, sd):
         """Returns material r's unstrained edges e (n_e,) in float64. It also returns, under the per-ray dilations eps

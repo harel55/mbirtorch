@@ -2462,8 +2462,11 @@ class TomoFit:
         bGW, bGU = self._back(G[:, :R], G[:, R:2 * R], gT)
         self._wts = wts = self._dens_wts(V)
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
-        swts = self._strain_wts(E); cwts = self._strain_wts(E, curvature=True)          # gradient; curvature
+        swts = self._strain_wts(E)                                                     # the prior's gradient weights
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
+        if not (getattr(self, 'prior_scaling', 'fixed') == 'fisher' and self.prior_scale is None):
+            swts = None                          # needed again only for the first fisher prior scale (volume-sized)
+        cwts = self._strain_wts(E, curvature=True)                                     # the curvature's weights
         free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
         fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared)
@@ -2479,6 +2482,7 @@ class TomoFit:
         eq_diag = 12.0 * self.eq_w if self.elastic is not None else 0.0          # rough scale of the equilibrium curvature
         dV_ = bWW + (E * E * bUU).sum(-1) + 2 * (E * bWU).sum(-1) + self.dens_diag(wts)
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
+        del bGW, bGU, bWW, bUU, bWU, swts        # the back projections and gradient weights are not needed in the solve
         # AndersonMixing's scale needs the diagonal; without it, it is not kept (two volume-sized arrays)
         self.last_diagonal = (dV_, dE_) if getattr(self, 'keep_diagonal', False) else None
 

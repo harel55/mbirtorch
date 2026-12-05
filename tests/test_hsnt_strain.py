@@ -5016,3 +5016,31 @@ def test_volume_step_keeps_only_used_copies():
     AndersonMixing(tf)
     tf.volume_step()
     assert tf._prev_step is not None and tf.last_diagonal is not None
+
+
+DENSE_TEST_ROWS = 7              # test_dense_spectrum_in_row_blocks: rays per block (the fit has 40)
+
+
+@pytest.mark.parametrize('case', ['powder', 'views', 'field'])
+def test_dense_spectrum_in_row_blocks(case, monkeypatch):
+    """The exact dense spectrum (dense_spectra) taken DENSE_ROWS rays at a time equals it taken all at once, with a
+    global texture, a texture field and their strain spreads, and its forward-mode derivative too."""
+    from mbirtorch.hsnt.strain import model
+    from mbirtorch.hsnt.strain.model import RayTexture
+    fit = _lean_fit(case, torch.float64)
+    M = fit.M
+    M.dense_spectra = True
+    views = fit.ray_view if case != 'field' else RayTexture(fit.ray_view, fit.tex_Q)
+    sd = fit.eps_sd
+
+    def spec():
+        return M.spectra(fit.g, fit.eps, views, sd=sd)
+
+    def jvp():
+        return torch.func.jvp(lambda e_: M.spectra(fit.g, e_, views, sd=sd), (fit.eps,), (torch.ones_like(fit.eps),))[1]
+
+    whole, d_whole = spec(), jvp()
+    monkeypatch.setattr(model, 'DENSE_ROWS', DENSE_TEST_ROWS)
+    blocks, d_blocks = spec(), jvp()
+    assert torch.equal(blocks, whole) or torch.allclose(blocks, whole, rtol=1e-14, atol=0)
+    assert torch.allclose(d_blocks, d_whole, rtol=1e-12, atol=1e-14 * float(d_whole.abs().max()))
