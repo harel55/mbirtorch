@@ -423,11 +423,11 @@ GLOBAL_SUBSET_GRAD_TOL = 0.3
 # With lean_syncs, one window width serves a whole pass only while it is at most this many times the widest chunk's own
 # width.
 WINDOW_PLAN_MAX_RATIO = 3.0
-# FitB.window_split (with lean_syncs; off by default): the window width serves the bulk of the rays, and the few rays
+# FitB.window_split (with lean_syncs; on by default): the window width serves the bulk of the rays, and the few rays
 # whose edges reach beyond it are summed in a separate evaluation with their own window. The results are the same up to
 # rounding. The bulk is each edge's range between the WINDOW_BULK_QUANTILE and 1 - WINDOW_BULK_QUANTILE quantiles of
 # the rays' edge positions, widened by the same quantile of the rays' edge spreads (as _window_bins widens an extent).
-WINDOW_SPLIT = False
+WINDOW_SPLIT = True
 WINDOW_BULK_QUANTILE = 1e-3
 WINDOW_BULK_SAMPLE = 1_000_000   # the bulk's quantiles are taken over at most about this many rays (evenly spaced)
 CGROUP_ROOT = "/sys/fs/cgroup"   # host_free_bytes reads the memory limits of the process's control groups below this.

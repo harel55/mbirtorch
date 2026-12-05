@@ -937,6 +937,7 @@ def _speedups_off(obj):
         obj.eigen_map_dtype = 'float64'
     fit.lean_syncs = False
     fit.shared_window = False
+    fit.window_split = False
     fit.deviance_compile = False
     fit.global_settle = False
     fit.closed_form_strain = False
@@ -4970,6 +4971,7 @@ def test_window_split(case, dtype, shared, monkeypatch):
     fit.eps, fit.eps_sd = eps, sd
     fit.lean_syncs = True
     fit.shared_window = shared
+    fit.window_split = False
     wide = fit._window_widths(fit.g, fit.eps)[0]
     ref = _lean_outputs(fit)
     fit.window_split = True
