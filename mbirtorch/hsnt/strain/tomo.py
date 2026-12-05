@@ -9,8 +9,8 @@ by the density-weighted mean strain along the ray (exact to first order in the s
 Steps: the volume step is a Gauss-Newton step on (V, E) through the projector, solved by preconditioned conjugate
 gradients with V's active bound held, then a projected backtracking line search on the deviance. The global and
 contamination steps are those of hybrid2.FitB on the rays. A weak Gaussian prior on the strain (standard deviation
-STRAIN_PRIOR_SD) fixes E in voxels without material, and a quadratic smoothness prior on the strain differences between
-the six neighbours of each voxel (standard deviation STRAIN_SMOOTH_SD) pools the strain over nearby voxels, as MBIR
+STRAIN_PRIOR_SD) fixes E in voxels without material, and a smoothness prior on the strain differences between
+the neighbours of each voxel (by default second differences, standard deviation STRAIN_SMOOTH2_SD) pools the strain over nearby voxels, as MBIR
 does for densities.
 
 Warm-up (the pipeline's, with the lattice types given): the package's bilinear factorization of the transmission
@@ -142,6 +142,8 @@ TRACTION_CURV_REL = 0.45        # traction_sd='curvature': the standard deviatio
                                 # (|k1| + |k2|, per voxel), as the same fraction (cylinder and torus test shapes, 2026-11-26)
 TRACTION_OFFSET = 0.5           # traction_sd='grid': the traction's standard deviation is this many voxels (a face's
                                 # distance from the true surface) times the strain smoothness prior's standard deviation
+TRACTION_MODEL = 'planefit'     # TomoFit.traction_model's default (user 2026-12-04: the setting of every record fit since 11-25)
+TRACTION_SD = 1e-4              # TomoFit.traction_sd's default: the traction's standard deviation (units of Young's modulus)
 ANDERSON_DEPTH = 5              # AndersonMixing: the past iterations it combines
 ANDERSON_RIDGE = 1e-8           # AndersonMixing: the least-squares ridge, relative to the mean squared residual change
 INIT_CG_ITERS = 40              # conjugate-gradient iterations of the warm-up reconstruction
@@ -820,14 +822,16 @@ class TomoFit:
     material, with standard deviation EQUILIBRIUM_SD of the divergence of stress / Young's modulus per voxel."""
     _EQ_COMPILED = {}                   # the compiled equilibrium operators (_compiled_eq), one per fit
 
-    def __init__(self, fit, proj, V, E, weights=None, smooth_sd=STRAIN_SMOOTH_SD, density_smooth=False, elastic=None,
+    def __init__(self, fit, proj, V, E, weights=None, smooth_sd=STRAIN_SMOOTH2_SD, density_smooth=False, elastic=None,
                  eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, support=False, precond='fft', density_prior='qggmrf',
-                 voxel_scale=1.0, traction=False, mask_method='median', mask_freeze=True, fraction=False,
-                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=1):
-        """traction=True adds traction-free faces to the equilibrium prior: on the voxels at the sample's
-        free faces, the traction sigma . n / Young's modulus (n the outward normal) has the equilibrium prior's standard
-        deviation; a face against another material is bonded and carries no condition. It is off by default: on curved,
-        voxelized faces it biased the strain.
+                 voxel_scale=1.0, traction=True, mask_method='median', mask_freeze=True, fraction=False,
+                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=2):
+        """traction=True (the default) adds traction-free faces to the equilibrium prior: on the voxels at the sample's
+        free faces, the traction sigma . n / Young's modulus (n the outward normal) has standard deviation traction_sd;
+        a face against another material is bonded and carries no condition. It needs elastic constants. The default
+        model is TRACTION_MODEL ('planefit') with TRACTION_SD; see traction_model below for the others.
+        smooth_order and smooth_sd: the strain smoothness prior's differences and their standard deviation. The default
+        is second differences with STRAIN_SMOOTH2_SD. Give STRAIN_SMOOTH_SD with smooth_order=1.
         density_prior: 'qggmrf' (the default; edge-preserving: Gaussian for small neighbour differences, much weaker
         for large jumps, so sharp interfaces are kept) or 'quadratic' (a Gaussian prior on neighbour differences). voxel_scale: the voxel
         size relative to the grid the prior strengths are set for; the smoothness and equilibrium weights scale with it
@@ -960,8 +964,8 @@ class TomoFit:
         # number, or 'curvature' (per surface voxel: the stress RMS on the material's surface voxels times TRACTION_FLAT_REL
         # plus TRACTION_CURV_REL times the surface's curvature there, never below the equilibrium prior's; with the
         # 'normal', 'planefit' and 'cutcell' models). Use 'grid' or 'normal' when the surfaces are not on the voxel faces
-        # (curved or oblique faces).
-        self.traction_model, self.traction_sd = 'axis', None
+        # (curved or oblique faces). The defaults are TRACTION_MODEL and TRACTION_SD.
+        self.traction_model, self.traction_sd = TRACTION_MODEL, TRACTION_SD
         # hard_equilibrium=True keeps the strain exactly in equilibrium (and, with traction, free of traction on the free
         # faces): each volume step's strain update is projected onto the null space of the equilibrium residual. Use it
         # when the data leave strain components undetermined that the soft equilibrium prior cannot pin. Set it after
@@ -4485,9 +4489,9 @@ def set_scale_anchor(fit, V, targets=None):
 def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_DEGREE, n_contam=2, chunk=1024, a_range=0.01,
            d0_from_data=False, anchor_scale=False, inflation=1.0, density_smooth=False, weights=None, elastic=None,
            eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, kappa_prior=None, support=False, ray_mask=None, precond='fft',
-           density_prior='qggmrf', voxel_scale=1.0, kernel_values=None, traction=False,
-           smooth_sd=STRAIN_SMOOTH_SD, mask_method='median', mask_freeze=True, fraction=False, normalize=True, free_lattice=True,
-           strain_prior='qggmrf', smooth_order=1,
+           density_prior='qggmrf', voxel_scale=1.0, kernel_values=None, traction=True,
+           smooth_sd=STRAIN_SMOOTH2_SD, mask_method='median', mask_freeze=True, fraction=False, normalize=True, free_lattice=True,
+           strain_prior='qggmrf', smooth_order=2,
            eq_stencil='corner',
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
@@ -4509,7 +4513,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     the fitted full level is a check on the table, the pixel size and the data.
     normalize=True (the default) removes it instead by the volume fractions: each material's full level (full_level) is
     set to 1 at the start and after every volume step (normalize_fractions), without fraction's bound at 1; use it
-    without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit); smooth_order: its differences, first (1) or second (2) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
+    without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit); smooth_order: its differences, second (2, the default) or first (1) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
     (TomoFit.free_lattice), as the default zero_mean_step='full' needs.
     inflation is the variance inflation of the counts (count correlation; it scales the contamination thresholds);
     density_smooth adds the density smoothness prior. weights (views, C) select the strain model (None: a scalar
@@ -4517,7 +4521,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     ray_mask (rays,) bool leaves the rays where it is False out of the reconstruction and the likelihood (FitB).
     kernel_values: the Ikeda-Carpenter resolution kernel's 8 parameters (model.Hybrid2) from a calibration (for
     example on a Ni cylinder), held fixed; None fits the kernel from the warm start's estimate. traction: traction-free faces in the
-    equilibrium prior (TomoFit; off by default); smooth_sd: the strain smoothness prior's standard deviation (None: no smoothness prior);
+    equilibrium prior (TomoFit; on by default); smooth_sd: the strain smoothness prior's standard deviation (None: no smoothness prior);
     mask_method, mask_freeze: how the material's own voxels are found (TomoFit). eq_stencil: the equilibrium prior's
     stencil (TomoFit). fraction: densities as volume
     fractions (TomoFit): each material's warm-start density is divided by its full density (the median over its own

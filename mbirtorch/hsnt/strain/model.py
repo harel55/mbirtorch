@@ -345,7 +345,7 @@ CUBIC6_COEFFS = 13               # the number of degree-6 texture coefficients p
 CUBIC6_BOUND = 1.0               # cubic46: the bound on each degree-6 texture coefficient
 # the number of texture coefficients per material and basis function for each view-dependent shape model
 TEXTURE_COEFFS = {"cubic4": CUBIC4_COEFFS, "cubic46": CUBIC4_COEFFS + CUBIC6_COEFFS}
-# Shape models 'cubic468' and 'cubic46810' (options, off by default) add the degree-8 and then the degree-10 cubic
+# Shape models 'cubic468' (TEXTURE_DEFAULT) and 'cubic46810' add the degree-8 and then the degree-10 cubic
 # harmonics, 17 and 21 more coefficients. Cubic symmetry admits one crystal-side function at each of these degrees
 # (cubic_kl).
 TEXTURE_DEGREES = {"cubic4": (4,), "cubic46": (4, 6), "cubic468": (4, 6, 8), "cubic46810": (4, 6, 8, 10)}

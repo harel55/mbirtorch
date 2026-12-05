@@ -53,7 +53,8 @@ def _fit(materials, seed=0):
         V[BLOCKS[r] + (k,)] = FILL
     E = STRAIN_SD * torch.randn(N, N, N, R, 6, generator=gen, **kw)
     w = 2 * torch.rand(pr.V, 6, generator=gen, **kw) - 1
-    tf = TomoFit(fit, pr, V, E, weights=w, elastic=[ELASTIC[r] for r in materials])
+    # No traction prior: _objective below has none (traction is on by default since 2026-12-04).
+    tf = TomoFit(fit, pr, V, E, weights=w, elastic=[ELASTIC[r] for r in materials], traction=False)
     tf.eigen_init_cg_iters = INIT_CG_ITERS
     return tf
 
