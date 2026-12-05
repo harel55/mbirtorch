@@ -64,6 +64,7 @@ CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
 TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
+WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
 RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
@@ -520,11 +521,15 @@ class MultiProjector:
         K = torch.tensor([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]], dtype=torch.float64)
         R = (torch.eye(3, dtype=torch.float64) + math.sin(th) * K + (1 - math.cos(th)) * K @ K).to(v.device, torch.float32)
         ax = torch.arange(n, device=v.device, dtype=torch.float32) - c
-        P = torch.stack(torch.meshgrid(ax, ax, ax, indexing='ij'), -1)
-        q = P @ R.T + c - torch.tensor(shift, device=v.device, dtype=torch.float32)
-        g = (2 * q / (n - 1) - 1).flip(-1)
-        return torch.nn.functional.grid_sample(v.permute(3, 0, 1, 2)[None], g[None], mode='bilinear', padding_mode='zeros',
-                                               align_corners=True)[0].permute(1, 2, 3, 0)
+        sh = torch.tensor(shift, device=v.device, dtype=torch.float32)
+        src = v.permute(3, 0, 1, 2)[None]
+        parts = []
+        for i0 in range(0, n, WARP_SLAB):                 # the sampling grid a slab of planes at a time (memory)
+            P = torch.stack(torch.meshgrid(ax[i0:i0 + WARP_SLAB], ax, ax, indexing='ij'), -1)
+            g = (2 * (P @ R.T + c - sh) / (n - 1) - 1).flip(-1)
+            parts.append(torch.nn.functional.grid_sample(src, g[None], mode='bilinear', padding_mode='zeros',
+                                                         align_corners=True)[0])
+        return torch.cat(parts, 1).permute(1, 2, 3, 0)
 
     @staticmethod
     def _to_series(vols, tr):

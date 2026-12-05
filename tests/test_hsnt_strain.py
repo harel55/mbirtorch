@@ -5091,3 +5091,20 @@ def test_dense_spectrum_in_row_blocks(case, monkeypatch):
     blocks, d_blocks = spec(), jvp()
     assert torch.equal(blocks, whole) or torch.allclose(blocks, whole, rtol=1e-14, atol=0)
     assert torch.allclose(d_blocks, d_whole, rtol=1e-12, atol=1e-14 * float(d_whole.abs().max()))
+
+
+WARP_TEST_SLAB = 3               # test_warp_in_slabs: planes per slab (the volume has 10)
+
+
+def test_warp_in_slabs(monkeypatch):
+    """MultiProjector._warp built a slab of planes at a time equals it built at once, and so does the adjoint that
+    _from_series takes by automatic differentiation."""
+    from mbirtorch.hsnt.strain import tomo
+    gen = torch.Generator().manual_seed(12)
+    v = torch.rand(10, 10, 10, 2, generator=gen)
+    rot, shift = (2.0, -1.5, 0.7), (0.2, -0.3, 0.1)
+    tr = ((1, 2, 0), (1, -1, 1), (0.0, 0.0, 0.0), rot)
+    whole, back = tomo.MultiProjector._warp(v, shift, rot), tomo.MultiProjector._from_series(v, tr)
+    monkeypatch.setattr(tomo, 'WARP_SLAB', WARP_TEST_SLAB)
+    assert torch.allclose(tomo.MultiProjector._warp(v, shift, rot), whole, rtol=1e-6, atol=1e-7)
+    assert torch.allclose(tomo.MultiProjector._from_series(v, tr), back, rtol=1e-6, atol=1e-6)
