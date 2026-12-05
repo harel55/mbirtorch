@@ -5003,3 +5003,16 @@ def test_dehydrate_split_float16_host():
     assert torch.allclose(torch.as_tensor(W16).double(), torch.as_tensor(W32).double(), rtol=1e-6, atol=1e-8)
     bad = T16.clone(); bad[3, 4] = float('nan')
     assert _to_transmission(bad, 'transmission')[0].dtype == torch.float32          # cleaning needs the float32 copy
+
+
+def test_volume_step_keeps_only_used_copies():
+    """The volume step keeps its previous step only for momentum or cg_warm, and its diagonal only for AndersonMixing
+    (each a volume-sized array): with neither, both are None after a step, and with them, both are kept."""
+    from mbirtorch.hsnt.strain.tomo import AndersonMixing
+    tf = _volume_step_fit()
+    tf.volume_step()
+    assert tf._prev_step is None and tf.last_diagonal is None
+    tf.momentum = True
+    AndersonMixing(tf)
+    tf.volume_step()
+    assert tf._prev_step is not None and tf.last_diagonal is not None

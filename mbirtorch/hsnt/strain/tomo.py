@@ -1128,24 +1128,23 @@ class TomoFit:
         projection(V_r); zeros for materials without a cubic texture and where a ray misses the material. Tx is on the
         texture's grid (set_texture_voxels)."""
         nt = len(self.tex_r); P = W.shape[0]; nc = Tx.shape[-1]          # nc: 9 coefficients, or 22 with 'cubic46'
-        Tx = self.texture_fine(Tx)
         out = [torch.zeros(P, nc, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
         if nt == 0:
             return out
         for i, r in enumerate(self.tex_r):
-            U = self._texture_fwd(V[..., r], Tx[..., i, :], fine=True)
+            U = self._texture_fwd(V[..., r], Tx[..., i, :])        # each group of coefficients made fine on its own
             Wr = W[:, r:r + 1]
             out[r] = torch.where(Wr > EPS_W_MIN, U / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
 
-    def _texture_fwd(self, v, X, fine=False):
-        """Returns the projection (P, nc) of v (n, n, n) times each texture coefficient of X (on the texture's grid, or
-        on the volume's grid with fine=True), TEXTURE_PROJ_CHANNELS coefficients at a time, so that no array of all
-        coefficients on the volume's grid is made."""
+    def _texture_fwd(self, v, X):
+        """Returns the projection (P, nc) of v (n, n, n) times each texture coefficient of X (on the texture's grid),
+        TEXTURE_PROJ_CHANNELS coefficients at a time, so that no array of all coefficients on the volume's grid is
+        made."""
         nc = X.shape[-1]; cols = []
         for j0 in range(0, nc, TEXTURE_PROJ_CHANNELS):
             Xj = X[..., j0:j0 + TEXTURE_PROJ_CHANNELS]
-            cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * (Xj if fine else self.texture_fine(Xj))))
+            cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * self.texture_fine(Xj)))
         return torch.cat(cols, 1)
 
     def _texture_back(self, v, Y):
@@ -2480,7 +2479,8 @@ class TomoFit:
         eq_diag = 12.0 * self.eq_w if self.elastic is not None else 0.0          # rough scale of the equilibrium curvature
         dV_ = bWW + (E * E * bUU).sum(-1) + 2 * (E * bWU).sum(-1) + self.dens_diag(wts)
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
-        self.last_diagonal = (dV_, dE_)                                            # for AndersonMixing's scale
+        # AndersonMixing's scale needs the diagonal; without it, it is not kept (two volume-sized arrays)
+        self.last_diagonal = (dV_, dE_) if getattr(self, 'keep_diagonal', False) else None
 
         def H_data(xV, xE):                                                        # the data's curvature alone
             # With the rays split, each process projects the vector onto its own rays, and the back-projection sums
@@ -2661,7 +2661,8 @@ class TomoFit:
             if l_best < l0:
                 self.last_line['alpha'] = alpha; self.last_line['beta'] = beta
                 self.last_step_se = self._step_se(alpha * alpha * dec)
-                self._prev_step = (Vn - V, En - E)
+                # the previous step serves momentum and cg_warm only; without them it is not kept (volume-sized)
+                self._prev_step = (Vn - V, En - E) if (self.momentum or self.cg_warm) else None
                 self._last_rel_step = float((En - E).norm() / E.norm().clamp_min(1e-30))   # the strain's relative move
                 if not lean:
                     self.V, self.E = Vn, En; self.sync(); fit.remember_data_loss(d1)
@@ -4906,6 +4907,7 @@ class AndersonMixing:
 
     def __init__(self, tf, depth=ANDERSON_DEPTH):
         self.tf, self.depth = tf, depth
+        tf.keep_diagonal = True                          # the volume step keeps its diagonal for _scale
         self.dF, self.dG, self.prev, self.x0, self.w, self.idx = [], [], None, None, None, []
 
     def _idx(self):
