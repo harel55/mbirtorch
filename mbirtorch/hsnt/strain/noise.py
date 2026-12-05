@@ -31,6 +31,8 @@ GAIN_AIR_PER_TERM = 20  # ... and holds at least this many air pixels per polyno
 GAIN_PASSES = 2         # ... the air rays are found again on the corrected transmission this many times
 GAIN_AIR_START = 0.9    # ... in the first pass, a ray is air when its mean transmission is above this share of its image's
                         #     bright level (AIR_QUANTILE), at AIR_MARGIN pixels from any ray below it
+GAIN_AIR_TOL = 0.02     # ... in the later passes, when its corrected mean transmission is within this of 1, at AIR_MARGIN
+                        #     pixels from any ray outside it
 
 
 def _device(T, device):
@@ -272,35 +274,34 @@ def view_gains(mt, air, shape, degree=GAIN_DEGREE):
     return g.reshape(n, R, C), few
 
 
-def correct_view_gains(T, shape, excluded=None, degree=GAIN_DEGREE, tiles=(1, 1), device=None):
+def correct_view_gains(T, shape, excluded=None, degree=GAIN_DEGREE, device=None):
     """Divide each view's transmission by a smooth detector gain map fitted to its air rays, in place. Use it when the
     detector's (or the beam's) response across the detector changes during an experiment, so that the open beam no
     longer matches each view's: the air around the sample is then not at one level, and the sample rays carry the same
     error. The map is the same at every wavelength (view_gains: a polynomial of total degree degree in the detector
     coordinates, (degree + 1)(degree + 2) / 2 terms). It includes the view's exposure. It needs only the transmission:
     the air rays should read 1. They are first the rays above GAIN_AIR_START of their image's bright level, and then,
-    GAIN_PASSES times, air_rays (shape, excluded and tiles as there) on the corrected transmission. A view
-    with too little air keeps a constant gain, with a warning. device is as for air_rays. Returns the gains (images,
-    rows, channels) and the indices of the views with too little air."""
+    GAIN_PASSES times, the rays within GAIN_AIR_TOL of 1 after the correction, each at AIR_MARGIN pixels from the
+    others and outside excluded (rays, bool). A view with too little air keeps a constant gain, with a warning. device
+    is as for air_rays. Returns the gains (images, rows, channels) and the indices of the views with too little air."""
     from .model import _warn_once
     dev = _device(T, device)
-    P, K = T.shape
-    mt = torch.empty(P, dtype=torch.float64, device=dev); se = torch.empty_like(mt)
+    P = T.shape[0]
+    mt = torch.empty(P, dtype=torch.float64, device=dev)
     for s in range(0, P, CHUNK):
-        x = T[s:s + CHUNK].to(dev).double()
-        mt[s:s + CHUNK] = x.mean(1)
-        se[s:s + CHUNK] = torch.sqrt((x.diff(dim=1) ** 2).sum(1) / 2) / K
-    mt, se = mt.cpu().numpy(), se.cpu().numpy()
+        mt[s:s + CHUNK] = T[s:s + CHUNK].to(dev).double().mean(1)
+    mt = mt.cpu().numpy()
     from scipy import ndimage as nd
     m3 = mt.reshape(shape)
     bright = np.quantile(m3.reshape(shape[0], -1), AIR_QUANTILE, axis=1)[:, None, None]
-    low = nd.binary_dilation(m3 < GAIN_AIR_START * bright, structure=np.ones((1, 3, 3), bool), iterations=AIR_MARGIN)
-    air = ~low.reshape(-1)
-    if excluded is not None:
-        air &= ~np.asarray(excluded.cpu() if torch.is_tensor(excluded) else excluded, bool)
+    off = m3 < GAIN_AIR_START * bright                         # the first pass: the rays well below the bright level
+    excl = None if excluded is None else np.asarray(excluded.cpu() if torch.is_tensor(excluded) else excluded, bool)
     for p_ in range(GAIN_PASSES + 1):
         if p_:
-            air = air_rays_from_means(mt / g, se / g, shape, excluded, tiles)
+            off = np.abs(m3 / g.reshape(shape) - 1) > GAIN_AIR_TOL     # then: the rays not at 1 after the correction
+        air = ~nd.binary_dilation(off, structure=np.ones((1, 3, 3), bool), iterations=AIR_MARGIN).reshape(-1)
+        if excl is not None:
+            air &= ~excl
         gains, few = view_gains(mt, air, shape, degree)
         g = gains.reshape(-1)
     if few:
