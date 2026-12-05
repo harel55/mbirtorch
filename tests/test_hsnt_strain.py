@@ -4790,3 +4790,116 @@ def test_fft_single_preconditioner(storage, monkeypatch):
     assert tf._prior_symbol_half().dtype in (torch.float32, torch.complex64)
     rel = float((z1 - z0).norm() / z0.norm())
     assert rel < FFT_SINGLE_TOL, (rel, tf.fft_compact_storage)
+
+
+def test_volume_block_keeps_volumes_coarse():
+    """With volume_block=2 on a FineProjector (factor 2), a volume step leaves the volume fractions constant on 2^3
+    blocks (the detector's grid), lowers the objective, and still moves the strain voxel by voxel."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit, FineProjector
+    C, nd, f = 6, N // 2, 2
+    pr = FineProjector(nd, MOUNTS[:2], 2, channel_offsets=[0.0, 0.3], ror_mask=False, factor=f)
+    n = f * nd
+    dev = pr.fwd(torch.zeros(n, n, n, 2)).device
+    lam = np.linspace(2.0, 4.4, 60)
+    M = Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev)
+    sl = M.slices[0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3; g[sl['c'][0]] = 0.2
+    P = pr.fwd(torch.zeros(n, n, n, 2)).shape[0]
+    kw = dict(device=dev)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    gen = torch.Generator().manual_seed(0)
+    V = torch.zeros(n, n, n, 1); V[3:9, 3:9, 3:9] = 0.05                      # not aligned with the 2^3 blocks
+    E = 1e-4 * torch.randn(n, n, n, 1, C, generator=gen)
+    w = 2 * torch.rand(pr.V, C, generator=gen) - 1
+    tf = TomoFit(fit, pr, V.to(dev), E.to(dev), weights=w.to(dev), elastic=[(211e9, 0.29)])
+    tf.volume_block = f
+    E0 = tf.E.clone()
+    _, dec = tf.volume_step()
+    Vb = tf.V[..., 0].reshape(nd, f, nd, f, nd, f)
+    assert dec > 0 and float((Vb - Vb.mean((1, 3, 5), keepdim=True)).abs().max()) < 1e-6
+    dE = (tf.E - E0)[..., 0, 0].reshape(nd, f, nd, f, nd, f)
+    assert float((dE - dE.mean((1, 3, 5), keepdim=True)).abs().max()) > 1e-3 * float(dE.abs().max())
+
+
+def test_volume_step_with_spread_lowers_refreshed_loss():
+    """With edge_spread, each volume step lowers the loss as it stands once the rays' strain spread is refreshed at the
+    new state (the line search holds the spread fixed, and TomoFit._spread_check checks the chosen move with it
+    refreshed), and a remembered data loss is stale once the spread changes."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    E_true = 3e-3 * torch.randn(N, N, N, 1, 1, generator=torch.Generator().manual_seed(11)).to(dev) * (V[..., None] > 0)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_true.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data at the truth
+    tf.E = 0.2 * E_true; tf.sync(); tf.refresh_spread()
+    before = tf.loss(tf.V, tf.E)
+    for _ in range(4):
+        tf.volume_step()
+        tf.refresh_spread()
+        after = tf.loss(tf.V, tf.E)                                               # the data loss recomputed
+        assert after <= before
+        before = after
+    # a remembered data loss does not survive a change of the spread alone
+    fit.remember_data_loss(1.0)
+    assert fit.recall_data_loss() == 1.0
+    tf.E = 2.0 * tf.E                                                              # the maps are not synced
+    tf.refresh_spread()
+    assert fit.recall_data_loss() is None
+
+
+def test_spread_check_rejects_move_that_only_held_spread_accepts():
+    """TomoFit._spread_check turns down a volume-step move that lowers the loss with the rays' strain spread held at the
+    step's start but raises it once the spread is refreshed, and the move it returns lowers the refreshed loss."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    inside = (V[..., None] > 0).float()
+    i, j, k = torch.meshgrid(*(torch.arange(N),) * 3, indexing='ij')
+    checker = (((i + j + k) % 2) * 2 - 1).float().to(dev)[..., None, None] * inside   # large spread, small ray means
+    E_data = 1e-3 * inside
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_data.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data, uniform strain
+    tf.prior = lambda V_, E_, mask=None: 0.0                                       # the data loss alone decides
+    E0 = E_data + 1e-3 * inside
+    tf.E = E0; tf.sync(); tf.refresh_spread()
+    l0 = tf.loss(V, E0)
+    En = E_data + 1e-2 * checker
+    assert tf.data_loss(V, En) < l0                                                # accepted with the spread held
+    l1, _, Vc, Ec, f_ = tf._spread_check(V, E0, V.clone(), En, l0, None)
+    assert f_ != 1.0                                                               # the full move is turned down
+    tf.refresh_spread()
+    assert tf.loss(tf.V, tf.E) <= l0
+    if f_ is not None:
+        assert l1 < l0 and torch.equal(tf.E, Ec)

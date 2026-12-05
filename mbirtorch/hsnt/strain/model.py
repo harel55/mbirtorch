@@ -2128,13 +2128,27 @@ class FitB:
         self.shared_open_beam = dict(O=O, pix=pix, s=s_, S_sum=S_sum, b=O.clone())
         self.refresh_open_beam()
 
+    def set_ray_mask(self, ray_mask):
+        """Change the rays in the likelihood during a fit to those where ray_mask (rays,) bool is True (None: every
+        ray). Use it to add rays that were left out, for example to finish a fit on every view after its prior was
+        chosen from held-out views. With a shared open beam, its sums over the views are taken again over the new rays."""
+        self.ray_weight = None if ray_mask is None else ray_mask.to(self.device, self._t_cdt)
+        self.n_points = int(all_sum_float((self.P if ray_mask is None else int(ray_mask.sum())) * self.T.shape[1], self.device))
+        ob = self.shared_open_beam
+        if ob is not None:                   # set_shared_open_beam needs the measured transmission
+            self._T_ratio = None
+            if self._t_default:
+                self.T = self.T_measured
+            self.set_shared_open_beam(ob["O"], ob["pix"], ob["s"])
+
     def refresh_open_beam(self):
         """Moves the Poisson bound of the shared open beam's likelihood to the current state: the open beam's estimate b
         per pixel and bin, each ray's dose s_v b, and the transmission T O / b. A no-op without a shared open beam.
         With t_storage 'host' or t_dtype T_HALF, T stays the measured transmission, and T_chunk multiplies each chunk by
-        O / b."""
+        O / b. With the attribute hold_open_beam True, it keeps the current estimate (a diagnostic that holds the open
+        beam while the rest of the fit moves)."""
         ob = self.shared_open_beam
-        if ob is None:
+        if ob is None or getattr(self, "hold_open_beam", False):
             return
         key = tuple((t, t._version if torch.is_tensor(t) else None)
                     for t in (self.g, self.W, self.eps, self.f, self.ray_weight) + tuple(self.tex_Q or ()))
@@ -2620,8 +2634,9 @@ class FitB:
     # tied to the state's tensors and their version counters, so any change to them makes it stale.
     def _state_key(self):
         tex = tuple(self.tex_Q) if self.tex_Q is not None else (None,)     # the texture's ray weights change the loss too
+        spread = (getattr(self, "eps_sd", None), getattr(self, "eps_k3", None))  # the rays' strain spread changes it too
         return tuple((t, t._version if torch.is_tensor(t) else None)
-                     for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex)
+                     for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex + spread)
 
     def remember_data_loss(self, value):
         """Record value as the data loss (the deviance, no penalties) at the current state."""

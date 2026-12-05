@@ -63,6 +63,8 @@ DENSITY_SMOOTH_REL = 0.2        # the density smoothness prior's standard deviat
 CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
+SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
+                                # strain spread refreshed at the moved state (the line search holds the spread fixed)
 RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
@@ -576,6 +578,56 @@ class MultiProjector:
         return out.contiguous()
 
 
+def _series_transform(ax):
+    """A series' (perm, signs, shift, rot), from a beam_geometry.PERMS key or a mount tuple as MultiProjector takes."""
+    from .geometry import PERMS
+    if isinstance(ax, str):
+        return tuple(PERMS[ax]), (1, 1, 1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    return (tuple(int(v) for v in ax[0]), tuple(int(v) for v in ax[1]), tuple(float(v) for v in ax[2]),
+            tuple(float(v) for v in ax[3]) if len(ax) > 3 else (0.0, 0.0, 0.0))
+
+
+def frame_displacement(ax, t):
+    """The displacement in a series' frame (its rows, cols, slices, in voxels) of the sample volume's content moved by
+    t (voxels along the sample volume's axes). ax is a series' axis key or mount, as MultiProjector takes."""
+    perm, signs, _, rot = _series_transform(ax)
+    w = np.radians(np.asarray(rot, float)); th = float(np.linalg.norm(w))
+    k = w / max(th, 1e-30)
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    R = np.eye(3) + math.sin(th) * K + (1 - math.cos(th)) * K @ K           # MultiProjector._warp's rotation
+    tf = np.array([signs[i] * float(t[perm[i]]) for i in range(3)])
+    return R.T @ tf
+
+
+def align_rows(series, factor=1):
+    """Move the volume grid by a fraction of a voxel so that every series' detector rows line up with the grid's
+    voxel slabs along its rotation axis. Returns the series with their mount shifts changed accordingly, and the move
+    t (detector pixels along the sample volume's axes; the fitted volume shows the sample moved by -t).
+
+    Use it when a series' mount shift leaves its rows between two voxel slabs (a fractional row offset near half a
+    voxel). The projection then nearly cancels a one-voxel alternation along that series' rotation axis, and least
+    squares fills that direction with ringing at sharp faces. series is a list of (axis, angles) as MultiProjector and
+    FineProjector take, and factor is the volume grid's refinement (FineProjector's factor; rows line up in fine
+    voxels). Rows can be lined up exactly when each series turns about a different sample axis. Otherwise the move is
+    the least-squares best. The channel offsets are not changed."""
+    trs = [_series_transform(ax) for ax, _ in series]
+    A = np.array([[factor * frame_displacement(ax, e)[2] for e in np.eye(3)] for ax, _ in series])
+    b = np.array([factor * tr[2][2] for tr in trs])
+    best = None
+    for ups in np.ndindex(*(2,) * len(trs)):                       # each series' row: the whole number below or above
+        target = np.floor(b) + np.array(ups) - b
+        t, *_ = np.linalg.lstsq(A, target, rcond=None)
+        key = (round(float(np.abs(A @ t - target).max()), 9), float(np.linalg.norm(t)))
+        if best is None or key < best[0]:
+            best = (key, t)
+    t = best[1]
+    out = []
+    for (ax, ang), tr in zip(series, trs):
+        d = frame_displacement(ax, t)
+        out.append(((tr[0], tr[1], tuple(float(s + v) for s, v in zip(tr[2], d)), tr[3]), ang))
+    return out, t
+
+
 class FineProjector:
     """A MultiProjector on a volume grid `factor` times finer than the detector: the volume has side factor * n, it is
     projected onto a detector factor times finer, and each detector pixel averages its factor^2 fine pixels, as a
@@ -824,6 +876,17 @@ class TomoFit:
         # memory (145 of the 256^3 cube fit's bytes per voxel, q1637) and only preconditions, so the step's solution
         # differs by the conjugate gradients' path alone. Off by default.
         self.fft_single = False
+        # mask_refresh: with mask_freeze, volume_step replaces a frozen mask that no longer matches the volume
+        # (refresh_mask). False keeps the first mask for the whole fit.
+        self.mask_refresh = True
+        # mask_iou_min: refresh_mask replaces a material's frozen mask when it overlaps the current mask (intersection
+        # over union) less than this. A lower value replaces only masks that are far off.
+        self.mask_iou_min = MASK_IOU_MIN
+        # volume_block: the volume fractions are fitted on a grid this many times coarser than the strain's (constant
+        # on blocks of volume_block^3 voxels; 1: on the strain's grid). Use it with a fine grid (FineProjector), so
+        # that the volume fractions keep the detector's resolution while the strain gets the finer grid. The grid
+        # side must be a multiple of it. Only volume_step honours it. Off (1) by default.
+        self.volume_block = 1
         # support=True: MONSTR's support prior in place of the weak strain ridge (strain held at 0 outside the sample)
         self.support = support
         self.R = fit.M.R
@@ -871,12 +934,16 @@ class TomoFit:
         # voxels above half the material's maximum
         self.smooth_V = torch.zeros(self.R, device=V.device, dtype=V.dtype)
         self.sigma_V = torch.full((self.R,), float('inf'), device=V.device, dtype=V.dtype)
+        self.density_typ, self.density_rel = None, None     # each material's median density, and the relative SD
         if density_smooth:
             own = self.material_voxels(V)
+            self.density_typ = []
             for r in range(self.R):
                 v = V[..., r]; typ = v[own[..., r]].median() if bool(own[..., r].any()) else torch.ones(())
+                self.density_typ.append(typ)
                 self.sigma_V[r] = float(DENSITY_SMOOTH_REL * typ)
                 self.smooth_V[r] = vs / float(DENSITY_SMOOTH_REL * typ) ** 2
+            self.density_rel = DENSITY_SMOOTH_REL
         self.elastic = elastic if (elastic is not None and self.C == 6) else None
         self.traction = bool(traction) and self.elastic is not None
         self.eq_w = vs / eq_sd ** 2
@@ -1717,6 +1784,25 @@ class TomoFit:
                 tot += float(per(self._qggmrf_rho(diff[s0:s0 + CURVATURE_SLAB].double(), sx, q, T)))
         return self._smooth_vs() * tot
 
+    def set_smooth_sd(self, smooth_sd):
+        """Set the strain smoothness prior's standard deviation to smooth_sd (None: no smoothness prior) during a fit.
+        The prior's weight scales with the grid as it does at construction. Use it to change the prior's strength
+        between iterations, as PriorPath does."""
+        self.smooth_sd = smooth_sd
+        self.smooth_E = 0.0 if smooth_sd is None else self._smooth_vs() / smooth_sd ** 2
+
+    def set_density_rel(self, rel):
+        """Set the volume-fraction smoothness prior's standard deviation to rel times each material's median volume
+        fraction (as DENSITY_SMOOTH_REL does at construction, with the same median and the same scaling with the grid)
+        during a fit. A smaller rel is a stronger prior. The fit must have been built with density_smooth=True. Use it
+        to change the prior's strength between iterations, as PriorPath does."""
+        assert self.density_typ is not None, 'set_density_rel needs a fit built with density_smooth=True'
+        vs = self.voxel_scale
+        for r, typ in enumerate(self.density_typ):
+            self.sigma_V[r] = float(rel * typ)
+            self.smooth_V[r] = vs / float(rel * typ) ** 2
+        self.density_rel = rel
+
     def _dens_wts(self, V):
         """Per-axis neighbour weights of the q-GGMRF density prior at V (its surrogate curvature rho'(d) / d per
         neighbour pair), or None for the quadratic prior."""
@@ -2198,6 +2284,19 @@ class TomoFit:
         V = self.V if V is None else V; E = self.E if E is None else E
         return self._loss_and_rays(V, E)[0]
 
+    def heldout_deviance(self, held_out):
+        """The deviance (no priors) of the rays where held_out (rays,) bool is True, at the current volumes and global
+        parameters. Use it to score a fit on rays left out of its likelihood (held-out views). The rays in the fit's
+        likelihood are the same afterwards."""
+        fit = self.fit
+        w0 = fit.ray_weight
+        fit.ray_weight = held_out.to(fit.device, w0.dtype if w0 is not None else fit._t_cdt)
+        try:
+            with torch.no_grad():
+                return self.data_loss(self.V, self.E)
+        finally:
+            fit.ray_weight = w0
+
     def _loss_and_rays(self, V, E):
         """Returns data_loss(V, E) and the ray maps (W, eps) that it projected from V and E."""
         W, eps = self.rays(V, E)
@@ -2221,6 +2320,10 @@ class TomoFit:
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         fit, R, C = self.fit, self.R, self.C
+        vb = int(getattr(self, 'volume_block', 1))
+        bm = (lambda X: block_mean(X, vb)) if vb > 1 else (lambda X: X)
+        if vb > 1 and not getattr(self, '_volume_blocked', False):
+            self.V = bm(self.V); self._volume_blocked = True       # the start on the coarse grid (the rays follow)
         self._sync_if_needed()
         cache = fit._state(fit.g)
         P = fit.P
@@ -2243,7 +2346,7 @@ class TomoFit:
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
         swts = self._strain_wts(E); cwts = self._strain_wts(E, curvature=True)          # gradient; curvature
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
-        free = self._free_density(V, gV) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
+        free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
         fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared)
         dWW = torch.diagonal(F[:, :R, :R], dim1=1, dim2=2); dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
@@ -2290,6 +2393,8 @@ class TomoFit:
                 prec = self._fft_preconditioner(F, lam_, pV, dE_, free, fE)
             else:
                 prec = lambda rV, rE: (rV / pV, rE / pE)
+            if vb > 1:              # the volume part of the solve stays in the block-constant volumes
+                prec = lambda rV, rE, p0=prec: (lambda z: (bm(z[0]), z[1]))(p0(bm(rV), rE))
             proj_E = self._mean_projector(V, fE, full=self.zero_mean_step == 'full') if self.zero_mean_step else (lambda X: X)
             H = H_full
             if self.zero_mean_step:                                                  # CG within the constraint's subspace
@@ -2429,6 +2534,11 @@ class TomoFit:
                 # the same key, so the trial is made again.
                 chosen = at(alpha, beta)
             l_best, d1, Vn, En = chosen[:4]
+            if l_best < l0 and getattr(self, 'edge_spread', False) and SPREAD_CHECK_TRIES > 0:
+                l_best, d1, Vn, En, f_ = self._spread_check(V, E, Vn, En, l0, mask)
+                chosen = (l_best, d1, Vn, En, None)
+                self.last_line['spread_check'] = f_
+                alpha, beta = alpha * (f_ or 0.0), beta * (f_ or 0.0)
             if l_best < l0:
                 self.last_line['alpha'] = alpha; self.last_line['beta'] = beta
                 self.last_step_se = self._step_se(alpha * alpha * dec)
@@ -2439,17 +2549,36 @@ class TomoFit:
                 elif getattr(self, 'normalize', False):
                     self.V, self.E = Vn, En           # normalize_fractions below projects the maps, so none is made here
                 else:
-                    self.V, self.E = Vn, En; self.sync(rays=chosen[4]); fit.remember_data_loss(d1)
+                    self.V, self.E = Vn, En; self.sync(rays=chosen[4] if len(chosen) > 4 else None); fit.remember_data_loss(d1)
                 self.damp = max(self.damp / 3, 1e-6)
                 if getattr(self, 'normalize', False):
                     self.normalize_fractions()
                 self._volume_steps = getattr(self, '_volume_steps', 0) + 1
-                if getattr(self, 'mask_freeze', False) and self._volume_steps % MASK_CHECK_EVERY == 0:
+                if (getattr(self, 'mask_freeze', False) and getattr(self, 'mask_refresh', True)
+                        and self._volume_steps % MASK_CHECK_EVERY == 0):
                     self.last_line['remask'] = self.refresh_mask()
                 return math.sqrt(max(dec, 0.0) / (V.numel() + E.numel())), l0 - l_best
             self.damp *= 10
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _spread_check(self, V, E, Vn, En, l0, mask):
+        """The volume step's line search holds the rays' strain spread (edge_spread) at the step's start, so a move that
+        lowers the loss there can raise it once the spread follows the new strain. This checks the move from (V, E) to (Vn, En), and then its halves, up to
+        SPREAD_CHECK_TRIES moves, with the spread refreshed at each, and returns (loss, data loss, V, E, fraction) of
+        the first that lowers the loss below l0. When none does, the volumes and the spread return to (V, E), and the
+        loss is infinite and the fraction None."""
+        dV, dE = Vn - V, En - E
+        for k in range(SPREAD_CHECK_TRIES):
+            f_ = 0.5 ** k
+            Vt, Et = (V + f_ * dV).clamp(0, self.v_max), E + f_ * dE
+            self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
+            d1 = self.data_loss(Vt, Et)
+            l1 = d1 + self.prior(Vt, Et, mask)
+            if l1 < l0:
+                return l1, d1, Vt, Et, f_
+        self.V, self.E = V, E; self.sync(); self.refresh_spread()
+        return math.inf, None, V, E, None
 
     def free_lattice(self, rel=FREE_LATTICE_RANGE):
         """Let the global step fit each material's lattice parameter, within rel of its current value either way. Use
@@ -2463,8 +2592,8 @@ class TomoFit:
 
     def refresh_mask(self):
         """With mask_freeze: recompute each material's mask from the current volume fractions, and replace the frozen
-        one where the two overlap (intersection over union) less than MASK_IOU_MIN. Returns [(material, overlap)] for
-        the masks replaced. volume_step calls it every MASK_CHECK_EVERY steps."""
+        one where the two overlap (intersection over union) less than mask_iou_min (MASK_IOU_MIN by default). Returns
+        [(material, overlap)] for the masks replaced. volume_step calls it every MASK_CHECK_EVERY steps."""
         frozen = getattr(self, '_mask', None)
         if not getattr(self, 'mask_freeze', False) or frozen is None:
             return []
@@ -2477,7 +2606,7 @@ class TomoFit:
         for r in range(now.shape[-1]):
             inter = float((frozen[..., r] & now[..., r]).sum()); union = float((frozen[..., r] | now[..., r]).sum())
             iou = inter / union if union > 0 else 1.0
-            if iou < MASK_IOU_MIN:
+            if iou < getattr(self, 'mask_iou_min', MASK_IOU_MIN):
                 frozen[..., r] = now[..., r]; out.append((r, iou))
         return out
 
@@ -4680,6 +4809,17 @@ class AndersonMixing:
         return dict(used=0, rejected=True, loss=l_x - l_G)
 
 
+def block_mean(x, factor):
+    """Return x (n0, n1, n2, ...) with each block of factor^3 voxels replaced by its mean, on the same grid. The
+    sides must be multiples of factor. TomoFit.volume_step uses it to keep the volume fractions on a coarser grid
+    (volume_block)."""
+    n0, n1, n2 = x.shape[:3]
+    if n0 % factor or n1 % factor or n2 % factor:
+        raise ValueError(f'block_mean: the grid {tuple(x.shape[:3])} is not a multiple of {factor}')
+    c = x.reshape(n0 // factor, factor, n1 // factor, factor, n2 // factor, factor, *x.shape[3:]).mean((1, 3, 5))
+    return prolong(c, factor, mode='constant')
+
+
 PROLONG_MODES = ('constant', 'trilinear')    # prolong: block copies, or trilinear interpolation between voxel centres
 PROLONG_WEIGHT_MIN = 1e-8                    # prolong: a fine voxel whose interpolated weight is at or below this holds
                                              # no material, and it takes the unweighted interpolation
@@ -4731,3 +4871,151 @@ def prolong(x, factor, mode='trilinear', weight=None):
             val[empty] = up(xs[..., c])[empty].to(val.dtype)
         outs[..., c] = val
     return out
+
+
+PATH_FACTOR = 2.0               # PriorPath: each step multiplies the SD by this factor (> 1: a weaker prior)
+PATH_STAGE_ITERS = 10           # PriorPath: the iterations of a stage (with rule 'paired', of each branch)
+PATH_STAGE_GROWTH = 1.0         # PriorPath: each stage's iterations over the stage's before it (rounded up)
+PATH_PATIENCE = 2               # PriorPath, rule 'sequential': it stops after this many stages without a new lowest deviance
+PATH_STAGE_MAX_FACTOR = 3       # PriorPath with stage_tol: a stage ends by this many times its iterations at the latest
+PATH_SD_RTOL = 1e-9             # PriorPath: an SD within this relative rounding of limit counts as limit
+PATH_RULES = ('paired', 'sequential')   # PriorPath: the rules that compare the SDs (the first is the default)
+
+
+class PriorPath:
+    """Chooses a prior's strength during one fit from rays left out of its likelihood (held-out
+    views): a continuation path from one strength to the next. Use it in place of a sweep of separate fits. The path
+    walks over a standard deviation (SD): factor > 1 weakens the prior step by step, and factor < 1 strengthens it.
+    The SD can be the strain smoothness SD (TomoFit.set_smooth_sd) or the relative SD of the volume-fraction prior
+    (TomoFit.set_density_rel); the caller applies each SD that the path returns.
+
+    The fit starts at the SD start_sd. Its first stage has first_iters iterations (default stage_iters),
+    which lets the rest of the fit settle from its start. After each stage the caller scores the fit on the held-out
+    rays (TomoFit.heldout_deviance). Two rules compare the SDs.
+    rule 'paired' (the default): from the state after the first stage, the fit runs stage_iters iterations at the
+    current SD, and then, from the same state again, stage_iters iterations at the SD times factor (the next SD). The
+    next SD is accepted when its held-out deviance is the lower one, and its state is the start of the next pair. The
+    path stops at the first next SD that is not accepted, and the chosen state is the current SD's branch. Both SDs
+    are scored after the same number of iterations from the same state, so a held-out deviance that changes with the
+    iterations for other reasons (other unknowns that keep fitting the training rays) does not decide. Each pair costs
+    two stages.
+    rule 'sequential': each stage continues from the stage before it with the SD times factor, and the path stops after
+    patience stages in a row without a new lowest held-out deviance. The chosen state is that of the lowest stage.
+    With both rules, each stage after the first has growth times the iterations of the one before it (a pair's two
+    branches have the same length), and the path stops when the next SD would pass limit (above it for factor > 1,
+    below it for factor < 1). With stage_tol (micro-strain), a stage goes on after its iterations until the strain's
+    RMS change in one iteration is below stage_tol, for at most PATH_STAGE_MAX_FACTOR times its iterations.
+
+    Use: path = PriorPath(start_sd); tf.set_smooth_sd(path.sd); after each iteration it (counted from 1), when
+    path.stage_over(it, step_ue), call sd = path.end_stage(it, tf.heldout_deviance(held_out), state), where state is
+    the list of the fit's state tensors. When path.restored is then True, end_stage has copied an earlier state into
+    them, and the caller syncs the fit (TomoFit.sync). When sd is None, the path has ended: call path.restore(state),
+    sync the fit and call tf.set_smooth_sd(path.chosen_sd). Otherwise call tf.set_smooth_sd(sd). path.stages holds each
+    stage's SD, branch, held-out deviance and iterations."""
+
+    def __init__(self, start_sd, factor=PATH_FACTOR, stage_iters=PATH_STAGE_ITERS, growth=PATH_STAGE_GROWTH,
+                 patience=PATH_PATIENCE, limit=None, stage_tol=None, first_iters=None, rule=PATH_RULES[0],
+                 keep_device='cpu'):
+        assert start_sd > 0 and factor > 0 and factor != 1 and stage_iters >= 1 and growth >= 1 and patience >= 1, \
+            (start_sd, factor, stage_iters, growth, patience)
+        assert rule in PATH_RULES, rule
+        self.sd, self.factor, self.growth, self.patience = float(start_sd), float(factor), float(growth), int(patience)
+        self.limit, self.stage_tol, self.keep_device, self.rule = limit, stage_tol, keep_device, rule
+        self.first_iters, self.base_len = first_iters, int(stage_iters)
+        self.stage_len, self.stage_start = int(stage_iters if first_iters is None else first_iters), 0
+        self.stages, self.best, self.best_state, self.since_best, self.done = [], None, None, 0, False
+        self.branch, self.restored = 'first', False
+        self._base = self._same = None              # rule 'paired': the pair's starting state and its current-SD branch
+
+    def stage_over(self, it, step_ue=None):
+        """Whether iteration it ends the current stage. step_ue is that iteration's RMS strain change (micro-strain),
+        which only stage_tol uses."""
+        ran = it - self.stage_start
+        if self.done or ran < self.stage_len:
+            return False
+        if self.stage_tol is None or ran >= PATH_STAGE_MAX_FACTOR * self.stage_len:
+            return True
+        return step_ue is not None and step_ue < self.stage_tol
+
+    def _copy(self, state):
+        return [t.detach().to(self.keep_device, copy=True) for t in state]
+
+    @torch.no_grad()
+    def _put(self, state, saved):
+        for t, c in zip(state, saved):
+            t.copy_(c.to(t.device))
+
+    def _over_cap(self, sd):
+        if self.limit is None:
+            return False
+        if self.factor > 1:
+            return sd > self.limit * (1 + PATH_SD_RTOL)
+        return sd < self.limit * (1 - PATH_SD_RTOL)
+
+    def _next_len(self, rec):
+        """The next stage's length: stage_iters after the first stage, then growth times the stage before."""
+        if rec['stage'] == 0 and self.first_iters is not None:
+            return self.base_len
+        return int(math.ceil(self.stage_len * self.growth))
+
+    def end_stage(self, it, deviance, state, **extra):
+        """Record the stage that iteration it ends, with its held-out deviance and any extra values for its record.
+        Returns the next stage's SD, or None when the path has ended. With rule 'paired' it may copy the pair's
+        starting state into state (path.restored is then True)."""
+        self.restored = False
+        rec = dict(stage=len(self.stages), sd=self.sd, branch=self.branch, heldout_deviance=float(deviance),
+                   it=int(it), iters=int(it - self.stage_start), **extra)
+        self.stages.append(rec)
+        if self.rule == 'sequential':
+            return self._end_sequential(it, rec, state)
+        return self._end_paired(it, rec, state)
+
+    def _end_sequential(self, it, rec, state):
+        if self.best is None or rec['heldout_deviance'] < self.stages[self.best]['heldout_deviance']:
+            self.best, self.since_best = rec['stage'], 0
+            self.best_state = self._copy(state)
+        else:
+            self.since_best += 1
+        nxt = self.sd * self.factor
+        if self.since_best >= self.patience or self._over_cap(nxt):
+            self.done = True
+            return None
+        self.sd, self.stage_start, self.stage_len, self.branch = nxt, int(it), self._next_len(rec), 'next'
+        return self.sd
+
+    def _end_paired(self, it, rec, state):
+        if self.branch == 'same':                    # the current SD's branch: back to the pair's start, then the next SD
+            self._same = (rec['stage'], self._copy(state))
+            self._put(state, self._base); self.restored = True
+            self.sd, self.stage_start, self.branch = self.sd * self.factor, int(it), 'next'
+            return self.sd
+        if self.branch == 'next' and rec['heldout_deviance'] >= self.stages[self._same[0]]['heldout_deviance']:
+            self.best, self.best_state = self._same[0], self._same[1]       # not accepted: the current SD's branch
+            self.done = True
+            return None
+        # the first stage, or an accepted next SD: its state starts the next pair
+        self._base = self._copy(state)
+        self.best, self.best_state = rec['stage'], self._base
+        if self._over_cap(self.sd * self.factor):
+            self.done = True
+            return None
+        self.stage_start, self.stage_len, self.branch = int(it), self._next_len(rec), 'same'
+        return self.sd
+
+    @property
+    def chosen_sd(self):
+        """The SD of the chosen stage (None before the first stage ends)."""
+        return None if self.best is None else self.stages[self.best]['sd']
+
+    def restore(self, state):
+        """End the path, and copy the chosen stage's state into state (the same tensors, in the same order as
+        end_stage got them). Returns that stage's record. The caller then syncs the fit (TomoFit.sync)."""
+        self.done = True
+        self._put(state, self.best_state)
+        return self.stages[self.best]
+
+    def record(self):
+        """The path for a log: its settings, its stages and the chosen stage."""
+        return dict(rule=self.rule, factor=self.factor, growth=self.growth, patience=self.patience, limit=self.limit,
+                    stage_tol=self.stage_tol, first_iters=self.first_iters, stage_iters=self.base_len,
+                    stages=self.stages, chosen_stage=self.best, chosen_sd=self.chosen_sd)
