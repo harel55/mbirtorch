@@ -750,6 +750,59 @@ class FineProjector:
         return self.inner.back(self._unpool(rays))
 
 
+class DetectorSubRays(FineProjector):
+    """A MultiProjector's volume grid (side n, the detector grid) whose rays are each detector pixel's factor^2 sub-pixel
+    rays: the rays through the native pixels that the data's binning joined (factor = the binning), through the same
+    voxels. TomoFit.set_transmission_average(factor) uses it on the detector grid, so that the model averages the
+    transmission over the native pixels as the binned data do. It is a FineProjector on the volume made block-constant
+    on a grid factor times finer, which is the same volume, so its rays are exactly the fine projector's. Mount shifts,
+    channel offsets and view offsets are given as for a MultiProjector of side n. sub_rays=False gives each detector
+    pixel's mean path. The projections cost about factor^3 as much as the MultiProjector's."""
+
+    def __init__(self, n, series, Q, channel_offsets=None, ror_mask=True, factor=2, view_extra=None,
+                 view_angle_extra=None, one_model_views=True, sub_rays=True):
+        super().__init__(n, series, Q, channel_offsets, ror_mask, factor, view_extra, view_angle_extra,
+                         one_model_views, sub_rays)
+        self.n = n                                           # the volume's side: the detector grid's
+
+    @classmethod
+    def from_multi(cls, proj, factor):
+        """Returns the DetectorSubRays of a MultiProjector proj (its mounts, offsets and view offsets) for the binning
+        factor."""
+        return cls(proj.n, proj.series, proj.Q, proj.offsets, proj.ror_mask, factor, proj.view_extra,
+                   proj.view_angle_extra, proj.one_model_views, True)
+
+    def with_q(self, Q):
+        return self if Q == self.Q else DetectorSubRays(self.n_det, self.series, Q, self.offsets, self.ror_mask,
+                                                        self.factor, self.view_extra, self.view_angle_extra,
+                                                        self.one_model_views, self.sub_rays)
+
+    def with_sub_rays(self, on):
+        if bool(on) == self.sub_rays:
+            return self
+        return DetectorSubRays(self.n_det, self.series, self.Q, self.offsets, self.ror_mask, self.factor,
+                               self.view_extra, self.view_angle_extra, self.one_model_views, bool(on))
+
+    def _up(self, vols):
+        """The volumes (n, n, n, Q) made block-constant on the grid factor times finer."""
+        f = self.factor
+        return vols.repeat_interleave(f, 0).repeat_interleave(f, 1).repeat_interleave(f, 2)
+
+    def _down(self, x):
+        """The adjoint of _up: each block of factor^3 fine voxels summed."""
+        n, f = self.n_det, self.factor
+        return x.reshape(n, f, n, f, n, f, *x.shape[3:]).sum((1, 3, 5))
+
+    def project_series(self, s, vols):
+        return super().project_series(s, self._up(vols))
+
+    def fwd(self, vols):
+        return super().fwd(self._up(vols))
+
+    def back(self, rays):
+        return self._down(super().back(rays))
+
+
 def _geometry_key(proj):
     """Returns a value that describes the geometry of proj, a Projector, MultiProjector or FineProjector. The value
     covers the view angles, the detector offsets and the mounts. Two projectors with equal values give equal
@@ -767,6 +820,9 @@ def _single_view_ops(proj, v, Q):
     FineProjector, with Q stacked volumes. The first projects volumes (n, n, n, Q) to that view's rays (rays per view,
     Q), as proj.fwd's rows of view v would be. The second is its adjoint. TomoFit.edge_levels uses them, because each
     view projects volumes of its own."""
+    if isinstance(proj, DetectorSubRays):                                         # the detector grid's sub-rays
+        fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
+        return (lambda vols: proj._pool(fwd_i(proj._up(vols)))), (lambda rays: proj._down(back_i(proj._unpool(rays))))
     if hasattr(proj, 'inner'):                                                    # a FineProjector
         fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
         return (lambda vols: proj._pool(fwd_i(vols))), (lambda rays: back_i(proj._unpool(rays)))
@@ -1529,7 +1585,7 @@ class TomoFit:
         eps = torch.where(W > EPS_W_MIN, U / W.clamp_min(EPS_W_MIN), torch.zeros_like(U))
         return W.clamp_min(0), eps
 
-    def set_transmission_average(self):
+    def set_transmission_average(self, factor=None):
         """Average each detector pixel's model transmission over its fine pixels, as a detector does over its area,
         instead of taking the transmission of the pixel's mean path. Use it on a fine grid (a FineProjector of factor
         f): the fit then has f^2 rays per detector pixel (FineProjector sub_rays, FitB.set_group), and the likelihood
@@ -1537,12 +1593,18 @@ class TomoFit:
         transmission of the mean path is too low, and the fit otherwise absorbs the difference in the fine grid's
         volume fractions. The ray model costs about f^2 times as much. Call it once, after the warm-up; the maps and
         the strain spread are made again. It works with rays split over processes and with the mount and per-view
-        steps, but not with edge levels or a shared open beam."""
+        steps, but not with edge levels or a shared open beam. On the detector grid (a MultiProjector), factor gives the
+        data's binning: each binned pixel's model is then the mean over its factor^2 native pixels' transmissions,
+        through the same voxels (DetectorSubRays).
+        On a fine grid, factor is ignored."""
         proj, fit = self.proj, self.fit
         if getattr(proj, 'sub_rays', False):
             return
         if not hasattr(proj, 'inner'):
-            raise ValueError('set_transmission_average needs a fine grid (a FineProjector)')
+            if factor is None or int(factor) < 2 or not hasattr(proj, 'parts'):
+                raise ValueError('set_transmission_average needs a fine grid (a FineProjector), or a MultiProjector '
+                                 'and the binning factor (2 or more)')
+            proj = DetectorSubRays.from_multi(proj, int(factor))
         G = proj.factor ** 2
         fit.set_group(G)
         self.proj = proj.with_sub_rays(True)
