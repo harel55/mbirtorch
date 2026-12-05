@@ -42,7 +42,7 @@ from scipy.stats import norm
 
 from ..._memory_estimate import device_budget_bytes
 from .bragg import legendre_columns, reflections
-from ._dist import active, all_gather_objects, all_sum, all_sum_float, rank
+from ._dist import all_gather_objects, all_sum, all_sum_float, rank
 
 
 class RayTexture:
@@ -2380,8 +2380,8 @@ class FitB:
     def set_group(self, G):
         """Give each detector pixel G rays (TomoFit.set_transmission_average). The per-ray arrays that do not come from
         the volumes (ray_view, ray_weight) are spread to the rays. The maps (W, eps, eps_sd, eps_k3, tex_Q) must be made
-        again by the caller (TomoFit.sync, refresh_spread). Only from group 1, and not with a shared open beam or rays
-        split over processes."""
+        again by the caller (TomoFit.sync, refresh_spread). ray_index, with the rays split over processes, keeps one
+        global index per detector pixel. Only from group 1, and not with a shared open beam."""
         G = int(G)
         if G == getattr(self, "group", 1):
             return
@@ -2389,8 +2389,6 @@ class FitB:
             raise ValueError("set_group changes a fit's group only from 1")
         if self.shared_open_beam is not None:
             raise NotImplementedError("transmission averaging (group > 1) does not support a shared open beam")
-        if getattr(self, "ray_index", None) is not None or active():
-            raise NotImplementedError("transmission averaging (group > 1) does not support rays split over processes")
         w = self._ray_weight
         self.group = G
         if self.ray_view is not None:
@@ -4142,32 +4140,56 @@ class FitB:
         return chunks
 
     def _fisher_pixels(self, asked, gch):
-        """fisher_subset with group > 1 on one process: the strata and the draws are made over the detector pixels in
-        the likelihood, as fisher_subset makes them over rays, and each drawn pixel brings all its rays. A ray's count is
-        its pixel's."""
+        """fisher_subset with group > 1: the strata and the draws are made over the detector pixels in the likelihood,
+        as fisher_subset makes them over rays, and each drawn pixel brings all its rays, which count for its pixel's
+        stratum. With the rays split over processes the draws use the pixels' global indices (ray_index), so the subset
+        does not depend on the split."""
         G, dev = self.group, self.device
         Pn, gpx = self.P // G, max(1, gch // G)
         w = self.ray_weight
         pix = None if w is None else torch.nonzero(w[::G] > 0).flatten()
         n_kept = Pn if pix is None else int(pix.numel())
-        n = n_kept if asked >= n_kept else max(1, asked)
+        total = int(all_sum_float(n_kept, dev))
         ar = torch.arange(G, device=dev)
-        if n >= n_kept:
-            if pix is None:
-                chunks = [(slice(i * G, min(i + gpx, Pn) * G), None) for i in range(0, Pn, gpx)]
-            else:
-                chunks = [((pix[i:i + gpx, None] * G + ar).reshape(-1), None) for i in range(0, n_kept, gpx)]
-        else:
-            gen = torch.Generator().manual_seed(FISHER_RAYS_SEED + rank())
-            edge = torch.arange(n + 1, dtype=torch.int64) * n_kept // n         # the strata's boundaries
+        expand = lambda p: (p[:, None] * G + ar).reshape(-1)
+        index = getattr(self, "ray_index", None)
+        if index is not None and asked < total:
+            mine = np.asarray(index, dtype=np.int64)
+            mine = mine if pix is None else mine[pix.cpu().numpy()]
+            every = np.sort(np.concatenate(all_gather_objects(mine)))
+            gen = torch.Generator().manual_seed(FISHER_RAYS_SEED)
+            edge = torch.arange(asked + 1, dtype=torch.int64) * total // asked
             size = edge[1:] - edge[:-1]
-            pos = edge[:-1] + (torch.rand(n, generator=gen, dtype=torch.float64) * size).long()
-            pos = torch.minimum(pos, edge[1:] - 1).to(dev)
-            pick = pos if pix is None else pix[pos]
-            count = size.to(dev, self.M.dt)
-            chunks = [((pick[i:i + gpx, None] * G + ar).reshape(-1), count[i:i + gpx].repeat_interleave(G))
-                      for i in range(0, n, gpx)]
-        self.fisher_subset_info = dict(rays=n * G, asked=asked, kept=n_kept * G, pixels=n)
+            pos = edge[:-1] + (torch.rand(asked, generator=gen, dtype=torch.float64) * size).long()
+            pos = torch.minimum(pos, edge[1:] - 1).numpy()
+            picked = every[pos]
+            hit = np.nonzero(np.isin(mine, picked))[0]
+            n = int(hit.size)
+            local = torch.as_tensor(hit, device=dev)
+            pick = local if pix is None else pix[local]
+            count = size[np.searchsorted(picked, mine[hit])].to(dev, self.M.dt)
+            chunks = [(expand(pick[i:i + gpx]), count[i:i + gpx].repeat_interleave(G)) for i in range(0, n, gpx)]
+        else:
+            if asked >= total or not n_kept:
+                n = n_kept
+            else:                                     # This process's share of the subset, at least one pixel.
+                n = min(n_kept, max(1, round(asked * n_kept / total)))
+            if n >= n_kept:
+                if pix is None:
+                    chunks = [(slice(i * G, min(i + gpx, Pn) * G), None) for i in range(0, Pn, gpx)]
+                else:
+                    chunks = [(expand(pix[i:i + gpx]), None) for i in range(0, n_kept, gpx)]
+            else:
+                gen = torch.Generator().manual_seed(FISHER_RAYS_SEED + rank())
+                edge = torch.arange(n + 1, dtype=torch.int64) * n_kept // n         # the strata's boundaries
+                size = edge[1:] - edge[:-1]
+                pos = edge[:-1] + (torch.rand(n, generator=gen, dtype=torch.float64) * size).long()
+                pos = torch.minimum(pos, edge[1:] - 1).to(dev)
+                pick = pos if pix is None else pix[pos]
+                count = size.to(dev, self.M.dt)
+                chunks = [(expand(pick[i:i + gpx]), count[i:i + gpx].repeat_interleave(G)) for i in range(0, n, gpx)]
+        n_all = int(all_sum_float(n, dev))
+        self.fisher_subset_info = dict(rays=n_all * G, asked=asked, kept=total * G, pixels=n_all)
         return chunks
 
     def _fisher_sums(self, Jg, res, w, F, count=None, rows=False):

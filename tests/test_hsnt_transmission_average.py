@@ -1,8 +1,13 @@
 """Transmission averaging (TomoFit.set_transmission_average, FitB.set_group, FineProjector sub_rays): each detector
 pixel's model is the mean of its fine pixels' transmissions, not the transmission of their mean path."""
+import os
+import tempfile
+
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
 from mbirtorch.hsnt.strain.tomo import FineProjector, MultiProjector, TomoFit
@@ -16,6 +21,17 @@ FD_TOL = 1e-5             # relative tolerance of the gradients against the fini
 PROJ_TOL = 1e-5          # the projector computes in single precision
 N_DET = 6                 # the TomoFit test's detector side (fine grid 12)
 MOUNTS = [('x', np.linspace(0, np.pi, 5, endpoint=False)), ('y', np.linspace(0, np.pi, 5, endpoint=False))]
+ANGLES = np.linspace(0, np.pi, 6, endpoint=False)
+# two series given as mounts (perm, signs, shift in voxels of the detector grid, rotation in degrees), for the mount and
+# split tests
+MOUNTED = [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), ANGLES),
+           (((1, 2, 0), (1, 1, 1), (0.3, -0.2, 0.4), (0.8, -0.5, 0.3)), ANGLES)]
+GEOM_TOL = 3e-2           # the mount and view-offset gradients against finite differences of the loss (single precision)
+SPLIT_TOL = 1e-5          # split against unsplit sums (single-precision rays summed in another order)
+SPLIT_GRAD_TOL = 1e-4     # ... for the global gradient, relative to its largest component: without averaging the split
+                          # already moves the lattice parameter's component by 4e-5 of it (single-precision model)
+WORLD = 2                 # processes in the split test
+FISHER_PIXELS = 30        # the global step's Fisher subset in the split test, in detector pixels
 
 
 def _model(dtype=torch.float64):
@@ -176,16 +192,151 @@ def test_tomofit_set_transmission_average():
 
 
 def test_unsupported_steps_refuse():
-    """Steps that do not support transmission averaging refuse it with an error instead of mixing pixels and rays, and
-    a grid without a FineProjector cannot turn it on."""
+    """Edge levels refuse transmission averaging, and a grid without a FineProjector cannot turn it on."""
     n = 2 * N_DET
     V = torch.zeros(n, n, n, 1); V[3:9, 3:9, 3:9] = 0.08
     tf = _tomo(FineProjector(N_DET, MOUNTS, 2, ror_mask=False, factor=2), V)
     tf.set_transmission_average()
     with pytest.raises(NotImplementedError):
-        tf.mount_step()
+        tf._no_transmission_average('edge_levels')
     with pytest.raises(NotImplementedError):
         tf.fit.pixel_step()
     plain = _tomo(MultiProjector(n, MOUNTS, 2, ror_mask=False), V)
     with pytest.raises(ValueError):
         plain.set_transmission_average()
+
+
+def _mounted_fit(series=MOUNTED, rows=None, seed=6):
+    """A TomoFit with transmission averaging on the mounted series, with Poisson data from a nearby volume (the same
+    data for any rows: rows picks this process's detector pixels of the full data)."""
+    gen = torch.Generator().manual_seed(seed)
+    n = 2 * N_DET
+    V = torch.zeros(n, n, n, 1); V[3:9, 2:10, 3:8] = 0.08; V[5:7, 4:6, 4:6] = 0.0
+    E = 1e-4 * torch.randn(n, n, n, 1, 6, generator=gen) * V[..., None]
+    full = _tomo(FineProjector(N_DET, MOUNTED, 2, ror_mask=False, factor=2), V * 1.05, E)
+    full.set_transmission_average()
+    fit = full.fit; P = fit.P // G
+    m = torch.cat([fit.mean(s_)[0] for s_ in fit.chunks()]).reshape(P, G, -1).mean(1)
+    T = (torch.poisson(DOSE * m.double(), generator=gen) / DOSE).clamp_min(1.0 / DOSE).float()
+    if rows is None:
+        tf = _tomo(FineProjector(N_DET, series, 2, ror_mask=False, factor=2), V, E)
+        tf.fit.T = T
+    else:
+        tf = _tomo(FineProjector(N_DET, series, 2, ror_mask=False, factor=2), V, E)
+        tf.fit.T = T[torch.as_tensor(rows)]
+        tf.fit.ray_index = np.asarray(rows)
+    tf.set_transmission_average()
+    return tf
+
+
+def _geometry_gradient(tf, s_, put, h):
+    """The loss's derivative for one geometry parameter of series s_ as the mount and per-view steps form it: the rays'
+    exact gradient for (W, U) times the central difference of the series' projections. put(x) sets the parameter."""
+    fit, R, C = tf.fit, tf.R, tf.C
+    cache = fit._state(fit.g)
+    Gr = torch.cat([fit.ray_system(sl, cache)[0] for sl in fit.chunks()])[:, :2 * R]
+    n = tf.V.shape[0]
+    vols = torch.cat([tf.V, (tf.V[..., None] * tf.E).reshape(n, n, n, R * C)], -1)
+    b = np.cumsum([0] + tf.proj.counts); sl = slice(int(b[s_]), int(b[s_ + 1])); w = tf.w_ray[sl]
+    put(h); a_ = tf.proj.project_series(s_, vols)
+    put(-h); b_ = tf.proj.project_series(s_, vols)
+    put(0.0)
+    d = (a_ - b_) / (2 * h)
+    J = torch.cat([d[:, :R], (d[:, R:].reshape(-1, R, C) * w[:, None, :]).sum(-1)], 1).double()
+    return float((Gr[sl] * J).sum())
+
+
+def _loss_at(tf, put, x):
+    put(x); tf.sync()
+    v = tf.fit.data_loss()
+    put(0.0); tf.sync()
+    return v
+
+
+def test_mount_and_view_offset_gradients():
+    """With transmission averaging, the gradient the mount and per-view steps use (the rays' gradient times the
+    projections' derivative) matches finite differences of the averaged loss for a mount shift, a rotation, the
+    centre-of-rotation offset and one view's channel offset; and the loss after a mount change equals the sub-ray
+    reference."""
+    tf = _mounted_fit()
+    proj = tf.proj
+    (_, _, sh0, ro0), _ = proj.parts[1]
+    off0 = proj.offsets[1]
+    cases = [
+        ('shift', lambda x: proj.set_mount(1, shift=[sh0[0] + x, sh0[1], sh0[2]]), 0.05),
+        ('rotation', lambda x: proj.set_mount(1, rot=[ro0[0], ro0[1] + x, ro0[2]]), 0.2),
+        ('offset', lambda x: proj.set_mount(1, offset=off0 + x), 0.05)]
+    e0 = np.asarray(proj.view_extra[1], float).copy()
+
+    def view(x):
+        e = e0.copy(); e[2] += x
+        proj.set_view_offsets(1, e)
+    cases.append(('view offset', view, 0.05))
+    for name, put, h in cases:
+        g = _geometry_gradient(tf, 1, put, h)
+        fd = (_loss_at(tf, put, h) - _loss_at(tf, put, -h)) / (2 * h)
+        assert abs(g - fd) <= GEOM_TOL * max(abs(fd), 1e-3 * abs(tf.fit.data_loss())), (name, g, fd)
+    put = cases[0][1]; put(0.1); tf.sync()
+    fit, M = tf.fit, tf.fit.M
+    P = fit.P // G
+    ref = FitB(M, fit.T.repeat_interleave(G, 0), fit.g, fit.W, fit.f, eps=fit.eps, chunk=64)
+    mr = torch.cat([ref.mean(s_)[0] for s_ in ref.chunks()]).reshape(P, G, -1).mean(1)
+    from mbirtorch.hsnt.strain.model import deviance_terms
+    want = float(deviance_terms(mr.double(), fit.T.double(), M.d.double(), None).sum())
+    assert abs(fit.data_loss() - want) <= 1e-5 * abs(want)
+
+
+def test_mount_and_view_steps_lower_the_loss():
+    """mount_step and view_offset_step run with transmission averaging and do not raise the loss."""
+    tf = _mounted_fit()
+    l0 = tf.loss()
+    tf.mount_step()
+    l1 = tf.loss()
+    tf.view_offset_step()
+    l2 = tf.loss()
+    assert l1 <= l0 and l2 <= l1, (l0, l1, l2)
+
+
+def _split_rows(rank, world):
+    """This process's views (every world-th of each series) and their detector pixels in the full data's rows."""
+    rpv = N_DET * N_DET
+    views = np.arange(rank, len(ANGLES), world)
+    rows = [s_ * len(ANGLES) * rpv + v * rpv + np.arange(rpv) for s_ in range(len(MOUNTED)) for v in views]
+    return views, np.concatenate(rows)
+
+
+def _split_numbers(tf):
+    """The numbers the split test compares: the data loss, the global gradient and the global Fisher information from
+    a subset of detector pixels."""
+    fit, M = tf.fit, tf.fit.M
+    idx = [M.slices[0]['a'], M.slices[0]['h'][0], M.kap_sl[0]]
+    fit.fisher_rays = FISHER_PIXELS
+    F = fit.subset_fisher(idx)
+    return dict(loss=fit.data_loss(), grad=fit.global_grad(idx).numpy(), fisher=F.numpy(),
+                pixels=fit.fisher_subset_info['pixels'])
+
+
+def _split_worker(rank, world, init_file, out_file):
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world)
+    try:
+        views, rows = _split_rows(rank, world)
+        series = [(tr, ANGLES[views]) for tr, _ in MOUNTED]
+        out = _split_numbers(_mounted_fit(series, rows))
+        if rank == 0:
+            np.savez(out_file, **out)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_split_matches_unsplit():
+    """With transmission averaging and the rays split over processes by views, the data loss, the global gradient and
+    the Fisher information from the pixel subset equal the unsplit fit's."""
+    one = _split_numbers(_mounted_fit())
+    with tempfile.TemporaryDirectory() as d:
+        init_file, out_file = os.path.join(d, 'init'), os.path.join(d, 'out.npz')
+        mp.spawn(_split_worker, args=(WORLD, init_file, out_file), nprocs=WORLD, join=True)
+        two = dict(np.load(out_file))
+    assert int(two['pixels']) == one['pixels']
+    assert abs(float(two['loss']) - one['loss']) <= SPLIT_TOL * abs(one['loss'])
+    np.testing.assert_allclose(two['grad'], one['grad'], rtol=SPLIT_TOL, atol=SPLIT_GRAD_TOL * np.abs(one['grad']).max())
+    np.testing.assert_allclose(two['fisher'], one['fisher'], rtol=SPLIT_TOL, atol=SPLIT_TOL * np.abs(one['fisher']).max())

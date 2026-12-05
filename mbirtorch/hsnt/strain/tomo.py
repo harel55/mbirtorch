@@ -1537,8 +1537,8 @@ class TomoFit:
         compares the mean of their transmissions with the pixel's data. Near faces that split a detector pixel, the
         transmission of the mean path is too low, and the fit otherwise absorbs the difference in the fine grid's
         volume fractions. The ray model costs about f^2 times as much. Call it once, after the warm-up; the maps and
-        the strain spread are made again. Not with mount or per-view steps, edge levels, a shared open beam or rays
-        split over processes."""
+        the strain spread are made again. It works with rays split over processes and with the mount and per-view
+        steps, but not with edge levels or a shared open beam."""
         proj, fit = self.proj, self.fit
         if getattr(proj, 'sub_rays', False):
             return
@@ -3001,7 +3001,6 @@ class TomoFit:
         the sample frame); every series' offset moves. Derivatives by central differences of the series' projections
         (MOUNT_FD), steps capped at MOUNT_MAX_STEP, then a backtracking line search on the loss. Returns the accepted
         changes per series."""
-        self._no_transmission_average('mount_step')
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         proj, fit, R, C = self.proj, self.fit, self.R, self.C
         refine_rigid = list(range(1, len(proj.parts))) if refine_rigid is None else list(refine_rigid)
@@ -3081,7 +3080,6 @@ class TomoFit:
         (default: all). The projector must support set_view_offsets (and set_view_angles), and each view's rays must be
         on one process. The strain's beam-direction weights keep the nominal angles. offsets=False refines the angles
         alone. Returns the accepted offsets and angles per series."""
-        self._no_transmission_average('view_offset_step')
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         proj, fit, R, C = self.proj, self.fit, self.R, self.C
         series = list(range(len(proj.parts))) if series is None else list(series)
