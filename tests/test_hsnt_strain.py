@@ -4931,3 +4931,41 @@ def test_set_scale_anchor_targets():
         assert abs(float(fit.data_loss()) - loss0) < 1e-10 * abs(loss0)
     k_, targets, weight = fit.scale_anchor
     assert k_ == k and torch.allclose(targets, mu1, rtol=1e-12) and float(weight) > 0
+
+
+SPLIT_OUTLIER_RAYS = (3, 21, 22, 38)   # test_window_split: rays given a far strain and a wide spread (chunks 0, 1, 2)
+SPLIT_OUTLIER_SPREAD = 5e-3            # their strain spread along the beam
+SPLIT_TEST_QUANTILE = 0.12             # the bulk's quantile in that test (40 rays: the four are beyond it)
+
+
+@pytest.mark.parametrize('case', ['powder', 'views', 'field', 'anisotropic', 'floor'])
+@pytest.mark.parametrize('dtype', [torch.float64, torch.float32])
+@pytest.mark.parametrize('shared', [False, True])
+def test_window_split(case, dtype, shared, monkeypatch):
+    """FitB.window_split (the bulk of the rays with one window, the rays beyond it with their own) gives lean_syncs'
+    spectra, losses, ray systems, global systems, global gradient and lattice search, to rounding, with and without
+    shared_window. The rays beyond the bulk include those given far strains and wide spreads, and the bulk's window is
+    narrower than the one that holds them."""
+    from mbirtorch.hsnt.strain import model
+    monkeypatch.setattr(model, 'WINDOW_PLAN_MAX_RATIO', math.inf)
+    monkeypatch.setattr(model, 'WINDOW_BULK_QUANTILE', SPLIT_TEST_QUANTILE)
+    fit = _lean_fit(case, dtype)
+    eps, sd = fit.eps.clone(), fit.eps_sd.clone()
+    for i, k in enumerate(SPLIT_OUTLIER_RAYS):
+        eps[k, 0] = OUTLIER_STRAIN * (-1) ** i
+        sd[k] = SPLIT_OUTLIER_SPREAD
+    fit.eps, fit.eps_sd = eps, sd
+    fit.lean_syncs = True
+    fit.shared_window = shared
+    wide = fit._window_widths(fit.g, fit.eps)[0]
+    ref = _lean_outputs(fit)
+    fit.window_split = True
+    fit._width_memo = None
+    narrow = fit._window_widths(fit.g, fit.eps)[0]
+    assert set(SPLIT_OUTLIER_RAYS) <= set(fit._window_outliers[0].tolist())
+    assert narrow < wide, (narrow, wide)
+    got = _lean_outputs(fit)
+    tol = 1e-10 if dtype == torch.float64 else 1e-5
+    for k in ref:
+        a, b = ref[k].double(), got[k].double()
+        assert torch.allclose(a, b, rtol=tol, atol=tol * float(a.abs().max())), k

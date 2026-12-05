@@ -420,6 +420,13 @@ GLOBAL_SUBSET_GRAD_TOL = 0.3
 # With lean_syncs, one window width serves a whole pass only while it is at most this many times the widest chunk's own
 # width.
 WINDOW_PLAN_MAX_RATIO = 3.0
+# FitB.window_split (with lean_syncs; off by default): the window width serves the bulk of the rays, and the few rays
+# whose edges reach beyond it are summed in a separate evaluation with their own window. The results are the same up to
+# rounding. The bulk is each edge's range between the WINDOW_BULK_QUANTILE and 1 - WINDOW_BULK_QUANTILE quantiles of
+# the rays' edge positions, widened by the same quantile of the rays' edge spreads (as _window_bins widens an extent).
+WINDOW_SPLIT = False
+WINDOW_BULK_QUANTILE = 1e-3
+WINDOW_BULK_SAMPLE = 1_000_000   # the bulk's quantiles are taken over at most about this many rays (evenly spaced)
 CGROUP_ROOT = "/sys/fs/cgroup"   # host_free_bytes reads the memory limits of the process's control groups below this.
 PROC_SELF_CGROUP = "/proc/self/cgroup"   # This file names the process's control groups.
 
@@ -1150,11 +1157,36 @@ class WindowPlan:
     and it is at least the chunk's own width. With width None, the chunk's own width is read from the GPU. floor is True
     when a ray of the chunk could reach CUBIC4_FLOOR. With floor None, the chunk's rays are checked on the GPU. Any plan
     also makes the window's edge steps use torch.where. start (shared_window) is each edge's first window bin over all
-    rays of the pass, (n_e,), or None; with it, every chunk of the pass uses the same window bins."""
-    __slots__ = ("width", "floor", "start")
+    rays of the pass, (n_e,), or None; with it, every chunk of the pass uses the same window bins. rows_out (FitB's
+    window_split) holds the chunk's rays whose edges reach beyond the window, as a long tensor of row indices, or None.
+    rows_in holds the other rows, and order puts the rows of the two evaluations (rows_in first) back in place."""
+    __slots__ = ("width", "floor", "start", "rows_in", "rows_out", "order")
 
-    def __init__(self, width=None, floor=None, start=None):
+    def __init__(self, width=None, floor=None, start=None, rows_in=None, rows_out=None, order=None):
         self.width, self.floor, self.start = width, floor, start
+        self.rows_in, self.rows_out, self.order = rows_in, rows_out, order
+
+
+def _rows(x, idx):
+    """Returns the rows idx of a per-ray argument of Hybrid2._ray_spectrum: None, a tensor, a RayTexture or a pair of
+    tensors (a spread and its third cumulant)."""
+    if x is None:
+        return None
+    if isinstance(x, RayTexture):
+        return RayTexture(x.views[idx], [None if q is None else q[idx] for q in x.Q])
+    if isinstance(x, tuple):
+        return tuple(_rows(v, idx) for v in x)
+    return x[idx]
+
+
+def _join_rows(a, b, order):
+    """Joins the results a (rows_in) and b (rows_out) of two _ray_spectrum evaluations, tensors or tuples of tensors
+    (or None entries), into the chunk's row order."""
+    if isinstance(a, tuple):
+        return tuple(_join_rows(u, v, order) for u, v in zip(a, b))
+    if a is None:
+        return None
+    return torch.cat([a, b], 0).index_select(0, order)
 
 
 def _functorch_wrapped(t):
@@ -1542,6 +1574,13 @@ class Hybrid2:
         its mean trace, in closed form (_strain_slopes)."""
         if self.shape_model in ("extinction", "texture") or (self.shape_model in HIGH_TEXTURES and not HIGH_WINDOWED):
             return None
+        if plan is not None and plan.rows_out is not None:
+            # FitB.window_split: the bulk's rows with the plan's window, the rows beyond it with their own
+            a = self._ray_spectrum(g, r, eps[plan.rows_in], _rows(views, plan.rows_in), _rows(sd, plan.rows_in), x,
+                                   smooth, with_da, WindowPlan(plan.width, plan.floor, plan.start), with_de)
+            b = self._ray_spectrum(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out), x,
+                                   smooth, with_da, WindowPlan(None, plan.floor, None), with_de)
+            return None if a is None or b is None else _join_rows(a, b, plan.order)
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
         e, e_r, ee, width, skew = self._ray_edges(g, r, eps, sd)
@@ -2538,6 +2577,7 @@ class FitB:
             return None
         widths = None if eps_all is None else self._window_widths(g, eps_all)
         starts = getattr(self, "_window_starts", None) if widths is not None and self._shared_window() else None
+        outs = getattr(self, "_window_outliers", None) if widths is not None else None
         hits = self._floor_hits(g)
         plan = []
         # A tensor of ray indices (fisher_subset) has no span, so each of its chunks checks its own rays for the floor.
@@ -2550,9 +2590,33 @@ class FitB:
                 h = hits[r]; floor = bool(np.searchsorted(h, start) < np.searchsorted(h, stop))
             elif hits[r] is not None and hits[r].size == 0:
                 floor = False
-            plan.append(WindowPlan(None if widths is None else widths[r], floor,
-                                   None if starts is None or widths[r] is None else starts[r]))
+            w_, st_ = None if widths is None else widths[r], None if starts is None or widths is None or widths[r] is None else starts[r]
+            rows = None
+            if outs is not None and outs[r] is not None and outs[r].size and w_ is not None:
+                if not span:                       # a tensor of ray indices: its rays find their own window
+                    w_, st_ = None, None
+                else:
+                    rows = self._split_rows(r, start, stop, outs[r])
+                    if rows is not None and rows[0].numel() == 0:   # every ray of the chunk is beyond the bulk
+                        w_, st_, rows = None, None, None
+            plan.append(WindowPlan(w_, floor, st_) if rows is None else WindowPlan(w_, floor, st_, *rows))
         return plan
+
+    def _split_rows(self, r, start, stop, out):
+        """Returns (rows_in, rows_out, order) for the chunk of rays start..stop of material r (window_split), or None when
+        none of its rays is among the sorted outlier indices out. The tensors are kept while the widths are kept."""
+        a, b = np.searchsorted(out, start), np.searchsorted(out, stop)
+        if a == b:
+            return None
+        memo = self._split_memo
+        key = (r, start, stop)
+        if key not in memo:
+            n = stop - start
+            mask = np.zeros(n, dtype=bool); mask[out[a:b] - start] = True
+            rows_in, rows_out = np.flatnonzero(~mask), np.flatnonzero(mask)
+            order = np.empty(n, dtype=np.int64); order[np.concatenate([rows_in, rows_out])] = np.arange(n)
+            memo[key] = tuple(torch.as_tensor(v, device=self.device) for v in (rows_in, rows_out, order))
+        return memo[key]
 
     def _window_widths(self, g, eps_all):
         """Returns, per material, a window width in fine bins that holds the window of any chunk of the rays with
@@ -2566,6 +2630,9 @@ class FitB:
         if kept is not None and kept[0] is M and kept[1].match(key):
             return kept[2]
         gd = g.detach()
+        self._window_outliers = None; self._split_memo = {}
+        if getattr(self, "window_split", WINDOW_SPLIT):
+            return self._window_widths_split(M, key, gd, eps_all, sd)
         if self._shared_window():
             return self._window_widths_batched(M, key, gd, eps_all, sd)
         with torch.no_grad():
@@ -2582,6 +2649,61 @@ class FitB:
                 wide.append(M.window_width(lo, hi, wd))
                 own.append(ow)
             wide, own = torch.stack([torch.stack(wide), torch.stack(own)]).tolist()   # The plan waits for the GPU here.
+        return self._set_widths(M, key, wide, own)
+
+    def _window_widths_split(self, M, key, gd, eps_all, sd):
+        """This is _window_widths with window_split: per material, the bulk window (WINDOW_BULK_QUANTILE) from a sample
+        of the rays, the rays whose own window reaches beyond it (kept in _window_outliers as sorted numpy indices), and
+        the widths and first bins (_window_starts) from the other rays only. It waits for the GPU once per material."""
+        P = self.P
+        stride = max(1, -(-P // WINDOW_BULK_SAMPLE))
+        q = torch.tensor([WINDOW_BULK_QUANTILE, 1 - WINDOW_BULK_QUANTILE], dtype=torch.float64, device=gd.device)
+        wide, own, starts, outs = [], [], [], []
+        with torch.no_grad():
+            for r in range(M.R):
+                ee_s, wd_s = [], []
+                for s in self.chunks():                     # the sample: every stride-th ray of the pass
+                    i0 = (-s.start) % stride
+                    sub = slice(s.start + i0, s.stop, stride)
+                    if sub.start >= sub.stop:
+                        continue
+                    _, _, ee, width, _ = M._ray_edges(gd, r, eps_all[sub], None if sd is None else _rows(sd, sub))
+                    ee_s.append(ee.detach().double())
+                    wd_s.append(torch.zeros_like(ee_s[-1]) if width is None else width.detach().double())
+                ee_s, wd_s = torch.cat(ee_s), torch.cat(wd_s)
+                # one edge at a time (torch.quantile takes at most 2^24 values)
+                lo_b, hi_b = (torch.stack([torch.quantile(ee_s[:, j], q[i]) for j in range(ee_s.shape[1])]) for i in (0, 1))
+                wd_b = torch.stack([torch.quantile(wd_s[:, j], q[1]) for j in range(wd_s.shape[1])])
+                k0_b, k1_b = M._window_bins(lo_b, hi_b, wd_b, M.f0)
+                del ee_s, wd_s
+                lo = hi = wd = ow = None
+                flags = []
+                for s in self.chunks():
+                    _, _, ee, width, _ = M._ray_edges(gd, r, eps_all[s], None if sd is None else _rows(sd, s))
+                    eed = ee.detach().double()
+                    wdt = torch.zeros_like(eed) if width is None else width.detach().double()
+                    k0, k1 = M._window_bins(eed, eed, wdt, M.f0)                       # each ray's own window
+                    out = ((k0 < k0_b) | (k1 > k1_b)).any(1)
+                    flags.append(out)
+                    keep = ~out[:, None]
+                    big = torch.tensor(float('inf'), dtype=eed.dtype, device=eed.device)
+                    l_ = torch.where(keep, eed, big).amin(0); h_ = torch.where(keep, eed, -big).amax(0)
+                    w_ = torch.where(keep, wdt, torch.zeros_like(wdt)).amax(0)
+                    # a chunk whose rays are all beyond the bulk has an empty extent: its width counts as 0
+                    l_ = torch.where(torch.isfinite(l_), l_, lo_b); h_ = torch.where(torch.isfinite(h_), h_, lo_b)
+                    lo = l_ if lo is None else torch.minimum(lo, l_)
+                    hi = h_ if hi is None else torch.maximum(hi, h_)
+                    wd = w_ if wd is None else torch.maximum(wd, w_)
+                    w_own = M.window_width(l_, h_, w_)
+                    ow = w_own if ow is None else torch.maximum(ow, w_own)
+                wide.append(M.window_width(lo, hi, wd))
+                own.append(ow)
+                starts.append(M._window_bins(lo, hi, wd, M.f0)[0])
+                outs.append(torch.cat(flags).nonzero().flatten().cpu().numpy())   # The plan waits for the GPU here.
+            wide, own = torch.stack([torch.stack(wide), torch.stack(own)]).tolist()
+        self._window_starts = starts
+        self._window_outliers = outs
+        self.window_outlier_share = [float(o.size) / max(P, 1) for o in outs]
         return self._set_widths(M, key, wide, own)
 
     def _shared_window(self):
