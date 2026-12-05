@@ -78,6 +78,8 @@ def _subset_fit(chunks, num_materials, warmup_pixels, device, compile_mode, size
         T_sub = gather_rows(np.concatenate(ids) if ids else np.empty(0, np.int64), mine_T)[0].to(device)
     else:
         T_sub = torch.cat(parts, 0).to(device)
+    if T_sub.dtype == torch.float16:                 # float16 data are fitted in float32
+        T_sub = T_sub.float()
     W_sub, H, _ = _nnal_factorization(T_sub, num_materials, max_steps=_START_MAX_STEPS, rel_tol=_START_REL_TOL,
                                       compile_mode=compile_mode, weights=weights)
     if split:                       # The first process's spectra start every process, so all hold the same H.
@@ -159,7 +161,7 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
             c = c.pin_memory().to(device, non_blocking=True)
         else:
             c = c.to(device)
-        return c
+        return c.float() if c.dtype == torch.float16 else c      # float16 data are fitted in float32
 
     def polish(solve_chunk, passes_max):
         """This function runs the passes over the data and returns the number of passes made.

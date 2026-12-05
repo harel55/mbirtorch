@@ -4984,3 +4984,22 @@ def test_window_split(case, dtype, shared, monkeypatch):
     for k in ref:
         a, b = ref[k].double(), got[k].double()
         assert torch.allclose(a, b, rtol=tol, atol=tol * float(a.abs().max())), k
+
+
+def test_dehydrate_split_float16_host():
+    """_dehydrate_split given float16 transmission in host memory keeps it without a float32 copy (_to_transmission
+    returns the same tensor) and gives the spectra and maps of the same data given in float32, to rounding."""
+    from mbirtorch.hsnt.denoise import _dehydrate_split, _to_transmission
+    gen = torch.Generator().manual_seed(8)
+    P, K, R = 600, 40, 2
+    W = torch.rand(P, R, generator=gen, dtype=torch.float64)
+    H = torch.rand(R, K, generator=gen, dtype=torch.float64) + 0.2
+    T16 = (torch.poisson(200.0 * torch.exp(-W @ H), generator=gen) / 200.0).to(torch.float16)
+    assert _to_transmission(T16, 'transmission')[0] is T16
+    idx = np.arange(P)
+    W16, H16 = _dehydrate_split(T16, R, idx, device='cpu')
+    W32, H32 = _dehydrate_split(T16.float(), R, idx, device='cpu')
+    assert torch.allclose(torch.as_tensor(H16).double(), torch.as_tensor(H32).double(), rtol=1e-6, atol=1e-8)
+    assert torch.allclose(torch.as_tensor(W16).double(), torch.as_tensor(W32).double(), rtol=1e-6, atol=1e-8)
+    bad = T16.clone(); bad[3, 4] = float('nan')
+    assert _to_transmission(bad, 'transmission')[0].dtype == torch.float32          # cleaning needs the float32 copy

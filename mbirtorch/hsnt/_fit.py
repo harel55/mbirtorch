@@ -102,7 +102,7 @@ def _pooled(T, spatial_shape, block):
     V, rows, cols = spatial_shape
     r, c = rows // block * block, cols // block * block
     X = T.detach().reshape(V, rows, cols, -1)
-    views = [X[v, :r, :c].reshape(r // block, block, c // block, block, -1).mean(dim=(1, 3)).reshape(-1, X.shape[-1])
+    views = [X[v, :r, :c].float().reshape(r // block, block, c // block, block, -1).mean(dim=(1, 3)).reshape(-1, X.shape[-1])
              for v in range(V)]
     return torch.cat(views).float()
 
@@ -203,6 +203,7 @@ def _report_zero_counts(rep, W, H, T, device, chunk):
     for i in range(0, T.shape[0], chunk):
         Tc = _rows(T, i, i + chunk)
         Wc, Tc = W[i:i + chunk].to(device), Tc.to(device)
+        Tc = Tc.float() if Tc.dtype == torch.float16 else Tc         # float16 data are fitted in float32
         m, n = _zero_count_divergence(Wc, Hd, Tc)
         x_max, n_above = max(x_max, m), n_above + n
         on_zero += _zero_count_mass(Wc, Hd, Tc)
@@ -317,6 +318,7 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
     wd = _weights_tensor(weights, device)
     if mode == "full":
         Td = _rows(T, 0, P).to(device)
+        Td = Td.float() if Td.dtype == torch.float16 else Td         # float16 data are fitted in float32
         H0 = None
         if spatial_shape is not None and start == "averaged":   # The pixels are pooled on the device.
             H0, rep["start"] = _averaged_start([Td], Td if pool_T is None else pool_T, spatial_shape, rank,

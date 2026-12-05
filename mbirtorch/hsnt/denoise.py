@@ -58,6 +58,25 @@ def _clean_transmission_tensor(T):
     return T, info
 
 
+HALF_CHECK_ROWS = 65536   # _clean_half_blocks and _any_positive_blocks read a float16 array this many rows at a time
+
+
+def _clean_half_blocks(T):
+    """This function returns True when the float16 host tensor T (pixels, bins) has no NaN, infinite or negative
+    entry, so that ``_to_transmission`` needs no cleaned copy. It reads T a block of rows at a time."""
+    import torch
+    for i in range(0, T.shape[0], HALF_CHECK_ROWS):
+        b = T[i:i + HALF_CHECK_ROWS]
+        if not bool(torch.isfinite(b).all()) or bool((b < 0).any()):
+            return False
+    return True
+
+
+def _any_positive_blocks(T):
+    """This function returns True when the tensor T has a positive entry. It reads T a block of rows at a time."""
+    return any(bool((T[i:i + HALF_CHECK_ROWS] > 0).any()) for i in range(0, T.shape[0], HALF_CHECK_ROWS))
+
+
 def _warn_cleaning(info):
     if info.get("nonfinite_frac"):
         warnings.warn(f"{100 * info['nonfinite_frac']:.3g}% of the entries are NaN or have an infinite transmission; "
@@ -76,6 +95,13 @@ def _to_transmission(data, dataset_type):
     import torch
     if dataset_type not in ("attenuation", "transmission"):
         raise ValueError("'dataset_type' must be either 'attenuation' or 'transmission'.")
+    if (dataset_type == "transmission" and torch.is_tensor(data) and data.dtype == torch.float16
+            and data.device.type == "cpu" and data.ndim == 2 and _clean_half_blocks(data)):
+        # A clean float16 transmission in host memory is kept as it is (no float32 copy of the whole array): the
+        # streamed fit converts each chunk to float32 on its device, which gives the same values.
+        if not bool(_any_positive_blocks(data)):
+            raise ValueError("the data hold no counts: the transmission is zero everywhere")
+        return data, tuple(data.shape)
     on_device = torch.is_tensor(data)
     a = data.detach() if on_device else _to_host(data)
     if a.ndim < 2:
