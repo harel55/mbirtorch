@@ -641,11 +641,16 @@ class FineProjector:
     set_mount and in parts, so TomoFit.mount_step works on it. view_extra and view_angle_extra: per series, each view's
     own channel offset (detector pixels) and angle offset (radians), as for a MultiProjector. one_model_views is passed
     to each series' Projector, and it is on by default. It applies only to views with their own channel
-    offsets."""
+    offsets.
+    sub_rays=True returns the rays of every fine detector pixel instead of each detector pixel's mean: factor^2 rays
+    per detector pixel, stored one after the other (view, row, column, then the fine row and column inside the pixel),
+    in detector pixels. TomoFit.set_transmission_average uses it, so that the model can average each detector pixel's
+    transmission over its fine pixels. It is off by default."""
 
     def __init__(self, n, series, Q, channel_offsets=None, ror_mask=True, factor=2, view_extra=None, view_angle_extra=None,
-                 one_model_views=True):
+                 one_model_views=True, sub_rays=False):
         self.one_model_views = bool(one_model_views)
+        self.sub_rays = bool(sub_rays)
         self.n_det, self.factor, self.Q = n, int(factor), Q
         self.series, self.ror_mask = list(series), ror_mask
         self.offsets = [float(o) for o in (channel_offsets or [0.0] * len(self.series))]
@@ -665,12 +670,41 @@ class FineProjector:
                                     [e * f for e in self.view_extra], self.view_angle_extra, self.one_model_views)
         self.n = f * n                                       # the volume's side
         self.V = self.inner.V
-        self.rays_per_view = n * n
-        self.counts = [c // f ** 2 for c in self.inner.counts]
+        g = f * f if self.sub_rays else 1                    # the rays per detector pixel
+        self.rays_per_view = n * n * g
+        self.counts = [c // f ** 2 * g for c in self.inner.counts]
 
     def with_q(self, Q):
         return self if Q == self.Q else FineProjector(self.n_det, self.series, Q, self.offsets, self.ror_mask, self.factor,
-                                                      self.view_extra, self.view_angle_extra, self.one_model_views)
+                                                      self.view_extra, self.view_angle_extra, self.one_model_views,
+                                                      self.sub_rays)
+
+    def with_sub_rays(self, on):
+        """Returns this projector with sub_rays set to on. It returns the projector itself when sub_rays is already on."""
+        if bool(on) == self.sub_rays:
+            return self
+        return FineProjector(self.n_det, self.series, self.Q, self.offsets, self.ror_mask, self.factor, self.view_extra,
+                             self.view_angle_extra, self.one_model_views, bool(on))
+
+    def _pool(self, rays):
+        """Returns the fine detector's rays (views x (f n)^2, Q), given in fine-voxel lengths, as this projector returns
+        them, in detector pixels. By default each detector pixel gets the mean of its fine pixels. With sub_rays each
+        fine pixel is kept, in pixel order."""
+        n, f, q = self.n_det, self.factor, rays.shape[-1]
+        r = rays.reshape(-1, n, f, n, f, q)
+        if self.sub_rays:
+            return r.permute(0, 1, 3, 2, 4, 5).reshape(-1, q) / f
+        return r.mean((2, 4)).reshape(-1, q) / f
+
+    def _unpool(self, rays):
+        """Returns the adjoint of _pool: it spreads rays, as this projector returns them, back over the fine detector's
+        rays."""
+        n, f, q = self.n_det, self.factor, rays.shape[-1]
+        if self.sub_rays:
+            r = rays.reshape(-1, n, n, f, f, q).permute(0, 1, 3, 2, 4, 5) / f
+        else:
+            r = rays.reshape(-1, n, 1, n, 1, q).expand(-1, n, f, n, f, q) / f ** 3
+        return r.reshape(-1, q).contiguous()
 
     def set_view_angles(self, s, extra):
         """Set each view's own angle offset in series s (radians)."""
@@ -701,19 +735,13 @@ class FineProjector:
 
     def project_series(self, s, vols):
         """Returns series s's rays (detector pixels) for the sample volumes on the fine grid."""
-        n, f = self.n_det, self.factor
-        rays = self.inner.project_series(s, vols)
-        return rays.reshape(-1, n, f, n, f, rays.shape[-1]).mean((2, 4)).reshape(-1, rays.shape[-1]) / f
+        return self._pool(self.inner.project_series(s, vols))
 
     def fwd(self, vols):
-        n, f = self.n_det, self.factor
-        rays = self.inner.fwd(vols)                                                   # (views N N, Q)
-        return rays.reshape(self.V, n, f, n, f, -1).mean((2, 4)).reshape(self.V * n * n, -1) / f
+        return self._pool(self.inner.fwd(vols))                                       # inner: (views N N, Q)
 
     def back(self, rays):
-        n, f = self.n_det, self.factor
-        r = rays.reshape(self.V, n, 1, n, 1, -1).expand(self.V, n, f, n, f, rays.shape[-1]) / f ** 3
-        return self.inner.back(r.reshape(self.V * f * n * f * n, -1).contiguous())
+        return self.inner.back(self._unpool(rays))
 
 
 def _geometry_key(proj):
@@ -721,7 +749,7 @@ def _geometry_key(proj):
     covers the view angles, the detector offsets and the mounts. Two projectors with equal values give equal
     projections. TomoFit.refresh_spread uses it to tell whether the geometry has changed."""
     if hasattr(proj, 'inner'):                                                    # a FineProjector
-        return ('fine', proj.factor, _geometry_key(proj.inner))
+        return ('fine', proj.factor, getattr(proj, 'sub_rays', False), _geometry_key(proj.inner))
     if hasattr(proj, 'parts'):                                                    # a MultiProjector
         return tuple((tr, _geometry_key(p)) for tr, p in proj.parts)
     vo = None if proj.view_offsets is None else proj.view_offsets.tobytes()
@@ -734,16 +762,8 @@ def _single_view_ops(proj, v, Q):
     Q), as proj.fwd's rows of view v would be. The second is its adjoint. TomoFit.edge_levels uses them, because each
     view projects volumes of its own."""
     if hasattr(proj, 'inner'):                                                    # a FineProjector
-        f, nd = proj.factor, proj.n_det
         fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
-
-        def fwd(vols):
-            return fwd_i(vols).reshape(nd, f, nd, f, -1).mean((1, 3)).reshape(nd * nd, -1) / f
-
-        def back(rays):
-            r = rays.reshape(nd, 1, nd, 1, -1).expand(nd, f, nd, f, rays.shape[-1]) / f ** 3
-            return back_i(r.reshape(nd * f * nd * f, -1).contiguous())
-        return fwd, back
+        return (lambda vols: proj._pool(fwd_i(vols))), (lambda rays: back_i(proj._unpool(rays)))
     if hasattr(proj, 'parts'):                                                    # a MultiProjector
         for tr, p in proj.parts:
             if v < p.V:
@@ -1485,6 +1505,33 @@ class TomoFit:
         W, U = self._fwd(V, V[..., None] * E)
         eps = torch.where(W > EPS_W_MIN, U / W.clamp_min(EPS_W_MIN), torch.zeros_like(U))
         return W.clamp_min(0), eps
+
+    def set_transmission_average(self):
+        """Average each detector pixel's model transmission over its fine pixels, as a detector does over its area,
+        instead of taking the transmission of the pixel's mean path. Use it on a fine grid (a FineProjector of factor
+        f): the fit then has f^2 rays per detector pixel (FineProjector sub_rays, FitB.set_group), and the likelihood
+        compares the mean of their transmissions with the pixel's data. Near faces that split a detector pixel, the
+        transmission of the mean path is too low, and the fit otherwise absorbs the difference in the fine grid's
+        volume fractions. The ray model costs about f^2 times as much. Call it once, after the warm-up; the maps and
+        the strain spread are made again. Not with mount or per-view steps, edge levels, a shared open beam or rays
+        split over processes."""
+        proj, fit = self.proj, self.fit
+        if getattr(proj, 'sub_rays', False):
+            return
+        if not hasattr(proj, 'inner'):
+            raise ValueError('set_transmission_average needs a fine grid (a FineProjector)')
+        G = proj.factor ** 2
+        fit.set_group(G)
+        self.proj = proj.with_sub_rays(True)
+        self.w_ray = self.w_ray.repeat_interleave(G, 0)
+        self._spread_state = None
+        self.sync()
+        self.refresh_spread()
+
+    def _no_transmission_average(self, what):
+        """Raises an error when transmission averaging is on, for a step that does not support it."""
+        if getattr(self.proj, 'sub_rays', False):
+            raise NotImplementedError(f'{what} does not support transmission averaging (set_transmission_average)')
 
     def sync(self, rays=None):
         """Projects the current volumes to the fit's ray maps: fit.W, fit.eps and the texture's ray weights fit.tex_Q.
@@ -2930,6 +2977,7 @@ class TomoFit:
         the sample frame); every series' offset moves. Derivatives by central differences of the series' projections
         (MOUNT_FD), steps capped at MOUNT_MAX_STEP, then a backtracking line search on the loss. Returns the accepted
         changes per series."""
+        self._no_transmission_average('mount_step')
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         proj, fit, R, C = self.proj, self.fit, self.R, self.C
         refine_rigid = list(range(1, len(proj.parts))) if refine_rigid is None else list(refine_rigid)
@@ -3009,6 +3057,7 @@ class TomoFit:
         (default: all). The projector must support set_view_offsets (and set_view_angles), and each view's rays must be
         on one process. The strain's beam-direction weights keep the nominal angles. offsets=False refines the angles
         alone. Returns the accepted offsets and angles per series."""
+        self._no_transmission_average('view_offset_step')
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         proj, fit, R, C = self.proj, self.fit, self.R, self.C
         series = list(range(len(proj.parts))) if series is None else list(series)
@@ -3177,6 +3226,7 @@ class TomoFit:
             raise NotImplementedError('edge_levels needs all rays in one process')
         if self.level_count() < 2:
             raise ValueError('edge_levels needs at least 2 levels')
+        self._no_transmission_average('edge_levels')
 
     def _rays_per_view(self):
         return getattr(self.proj, 'rays_per_view', self.V.shape[0] ** 2)

@@ -42,7 +42,7 @@ from scipy.stats import norm
 
 from ..._memory_estimate import device_budget_bytes
 from .bragg import legendre_columns, reflections
-from ._dist import all_gather_objects, all_sum, all_sum_float, rank
+from ._dist import active, all_gather_objects, all_sum, all_sum_float, rank
 
 
 class RayTexture:
@@ -2129,6 +2129,11 @@ class FitB:
         self.t_half_info = None          # This holds half_rounding's statistics when T is converted to float16.
         self._t_prefetch_asked = bool(t_prefetch)   # The T setter turns t_prefetch on only with pinned host storage.
         self._pending = None             # _fetch keeps the prefetched rows, their copy, its event and T's version here.
+        # group: the rays per detector pixel. 1 (the default) is one ray per pixel. With group G > 1
+        # (set_transmission_average), the ray maps (W, eps, eps_sd, eps_k3, tex_Q, ray_view, ray_weight) hold G rays
+        # per pixel, one after the other, and T keeps one row per pixel. The model of a pixel is the mean of its rays'
+        # models, the mean of their transmissions, and the likelihood compares that mean with the pixel's T.
+        self.group = 1
         self.T = T; self.g = g.clone(); self.W = W.clone(); self.f = f.clone()
         self.ray_weight = None if ray_mask is None else ray_mask.to(self.device, self._t_cdt)
         self.n_points = int(all_sum_float((self.P if ray_mask is None else int(ray_mask.sum())) * T.shape[1], self.device))
@@ -2279,7 +2284,9 @@ class FitB:
         return value
 
     def T_chunk(self, sl):
-        """T_chunk returns the transmission of the rays sl on the device where the fit computes."""
+        """T_chunk returns the transmission of the rays sl on the device where the fit computes: one row per detector
+        pixel, so (rays / group, bins)."""
+        sl = self._pixels(sl)
         if self._t_default:
             return self._T[sl]
         ts = sl if isinstance(sl, slice) else sl.to(self._T.device)      # ray indices on T's own device
@@ -2299,7 +2306,8 @@ class FitB:
         if not isinstance(sl, slice):                      # The indices go to T's own device first.
             return self._T[sl.to(self._T.device)].to(self._device, non_blocking=True)
         main = torch.cuda.current_stream(self._device)
-        start, stop, step = sl.indices(self.P)
+        rows = self._T.shape[0]
+        start, stop, step = sl.indices(rows)
         pending, self._pending = self._pending, None
         if pending is not None and step == 1 and pending[0] == (start, stop) and pending[3] == self._T._version:
             x, done = pending[1], pending[2]
@@ -2309,7 +2317,8 @@ class FitB:
             x = self._T[sl].to(self._device, non_blocking=True)
         if step != 1:
             return x
-        nxt = (stop, min(2 * stop - start, self.P)) if stop < self.P else (0, min(self.chunk, self.P))
+        first = max(1, self.chunk // getattr(self, "group", 1))        # the rows of the first chunk of a pass
+        nxt = (stop, min(2 * stop - start, rows)) if stop < rows else (0, min(first, rows))
         side = _copy_stream(self._device)
         with torch.cuda.stream(side):
             y = self._T[nxt[0]:nxt[1]].to(self._device, non_blocking=True)
@@ -2320,8 +2329,75 @@ class FitB:
 
     @property
     def P(self):
-        """P returns the number of rays."""
-        return self._T.shape[0]
+        """P returns the number of rays: the rows of T times group."""
+        return self._T.shape[0] * getattr(self, "group", 1)
+
+    @property
+    def ray_weight(self):
+        """Each ray's weight in the likelihood (rays,), or None for every ray. A mask given per detector pixel (one
+        entry per row of T) is spread to the pixel's rays when group > 1."""
+        return getattr(self, "_ray_weight", None)
+
+    @ray_weight.setter
+    def ray_weight(self, value):
+        G = getattr(self, "group", 1)
+        if value is not None and G > 1 and value.shape[0] * G == self.P:
+            value = value.repeat_interleave(G, 0)
+        self._ray_weight = value
+
+    def _pixels(self, sl):
+        """Returns the rows of T (detector pixels) of the rays sl. sl is a slice or an index tensor that holds whole
+        pixels."""
+        G = getattr(self, "group", 1)
+        if G == 1:
+            return sl
+        if isinstance(sl, slice):
+            a, b, step = sl.indices(self.P)
+            if step != 1 or a % G or b % G:
+                raise ValueError(f"rays {sl} do not hold whole detector pixels of {G} rays")
+            return slice(a // G, b // G)
+        idx = sl.reshape(-1, G)
+        if not bool((idx == idx[:, :1] + torch.arange(G, device=idx.device)).all()) or bool((idx[:, 0] % G).any()):
+            raise ValueError(f"ray indices do not hold whole detector pixels of {G} rays")
+        return idx[:, 0] // G
+
+    def group_mean(self, x):
+        """Returns x (rays, ...) averaged over each detector pixel's group of rays, as (pixels, ...). With group 1 it
+        returns x itself."""
+        G = getattr(self, "group", 1)
+        return x if G == 1 else x.reshape(-1, G, *x.shape[1:]).mean(1)
+
+    def _spread(self, x):
+        """Returns x (pixels, ...) shared equally by each pixel's group of rays, as (rays, ...). Each ray gets x / group."""
+        G = getattr(self, "group", 1)
+        return x if G == 1 else (x / G).repeat_interleave(G, 0)
+
+    def _pixel_count(self):
+        """Returns the number of detector pixels (rows of T) in the likelihood."""
+        w, G = self.ray_weight, getattr(self, "group", 1)
+        return self._T.shape[0] if w is None else int((w[::G] > 0).sum()) if G > 1 else int(w.sum())
+
+    def set_group(self, G):
+        """Give each detector pixel G rays (TomoFit.set_transmission_average). The per-ray arrays that do not come from
+        the volumes (ray_view, ray_weight) are spread to the rays. The maps (W, eps, eps_sd, eps_k3, tex_Q) must be made
+        again by the caller (TomoFit.sync, refresh_spread). Only from group 1, and not with a shared open beam or rays
+        split over processes."""
+        G = int(G)
+        if G == getattr(self, "group", 1):
+            return
+        if getattr(self, "group", 1) != 1:
+            raise ValueError("set_group changes a fit's group only from 1")
+        if self.shared_open_beam is not None:
+            raise NotImplementedError("transmission averaging (group > 1) does not support a shared open beam")
+        if getattr(self, "ray_index", None) is not None or active():
+            raise NotImplementedError("transmission averaging (group > 1) does not support rays split over processes")
+        w = self._ray_weight
+        self.group = G
+        if self.ray_view is not None:
+            self.ray_view = self.ray_view.repeat_interleave(G, 0)
+        self._ray_weight = None if w is None else w.repeat_interleave(G, 0)
+        self.eps_sd = None; self.eps_k3 = None; self.tex_Q = None
+        self._fisher_sel = None; self._kept = None; self._pending = None; self._data_memo = None
 
     @property
     def device(self):
@@ -2355,6 +2431,8 @@ class FitB:
         (divided by the counts' dispersion, like the dose); pixel (rays,) long: each ray's detector pixel; exposure
         (rays,): each ray's view exposure relative to the open beam. self.T must be the measured transmission, the
         sample counts over exposure x open beam."""
+        if getattr(self, "group", 1) > 1:
+            raise NotImplementedError("a shared open beam is not supported with transmission averaging (group > 1)")
         dev = self.device
         O = torch.as_tensor(open_beam, device=dev, dtype=torch.float64)
         pix = torch.as_tensor(pixel, device=dev, dtype=torch.long)
@@ -2375,7 +2453,7 @@ class FitB:
         ray). Use it to add rays that were left out, for example to finish a fit on every view after its prior was
         chosen from held-out views. With a shared open beam, its sums over the views are taken again over the new rays."""
         self.ray_weight = None if ray_mask is None else ray_mask.to(self.device, self._t_cdt)
-        self.n_points = int(all_sum_float((self.P if ray_mask is None else int(ray_mask.sum())) * self.T.shape[1], self.device))
+        self.n_points = int(all_sum_float(self._pixel_count() * self.T.shape[1], self.device))
         ob = self.shared_open_beam
         if ob is not None:                   # set_shared_open_beam needs the measured transmission
             self._T_ratio = None
@@ -2443,31 +2521,60 @@ class FitB:
         n = getattr(self, "open_beam_obs", None)
         return None if n is None else n / (mm + n)
 
+    def _pixel_dose(self, sl):
+        """Returns the counts per bin of the detector pixels of the rays sl, as dose gives them per ray."""
+        d = self.dose(sl)
+        G = getattr(self, "group", 1)
+        return d if G == 1 or d.dim() == 1 else d[::G]
+
     def deviance_terms(self, sl, m, T):
-        """Each ray and bin's share of the negative log-likelihood of the rays sl at the model m."""
-        return deviance_terms(m, T, self.dose(sl), getattr(self, "open_beam_obs", None))
+        """Each ray and bin's share of the negative log-likelihood of the rays sl at the model m. With group > 1 each
+        pixel's term (at its rays' mean model) is shared equally by its rays."""
+        if getattr(self, "group", 1) == 1:
+            return deviance_terms(m, T, self.dose(sl), getattr(self, "open_beam_obs", None))
+        t = deviance_terms(self.group_mean(m), T, self._pixel_dose(sl), getattr(self, "open_beam_obs", None))
+        return self._spread(t)
 
     def deviance_sum(self, sl, m, T, dim=None):
         """The deviance of the rays sl at the model m, summed in float64 over all rays and bins (dim None) or over the
         bins of each ray (dim 1). With the attribute deviance_compile True (DEVIANCE_COMPILE) on a GPU, the terms and
         their sum are one compiled kernel, and the sum then differs from the uncompiled one at the level of rounding."""
-        d, n = self.dose(sl), getattr(self, "open_beam_obs", None)
+        d, n = self._pixel_dose(sl), getattr(self, "open_beam_obs", None)
+        m = self.group_mean(m)
         if getattr(self, "deviance_compile", DEVIANCE_COMPILE) and m.is_cuda:
-            return _deviance_kernel(dim)(m, T, d, n)
-        t = deviance_terms(m, T, d, n)
-        return t.sum(dtype=torch.float64) if dim is None else t.sum(dim, dtype=torch.float64)
+            out = _deviance_kernel(dim)(m, T, d, n)
+        else:
+            t = deviance_terms(m, T, d, n)
+            out = t.sum(dtype=torch.float64) if dim is None else t.sum(dim, dtype=torch.float64)
+        return out if dim is None else self._spread(out)
 
     def residual(self, sl, T, mm):
-        """The likelihood's derivative with respect to the model mm (clamped away from 0) for the rays sl."""
-        r = self.dose(sl) * (1 - T / mm)
+        """The likelihood's derivative with respect to the model mm (clamped away from 0) for the rays sl. With
+        group > 1, a ray's derivative is its pixel's (at the rays' mean model) over group, which is exact, since the
+        pixel's model is the mean of its rays'."""
+        mm = self.group_mean(mm)
+        r = self._pixel_dose(sl) * (1 - T / mm)
         q = self._open_beam_factor(mm)
-        return r if q is None else r * q
+        return self._spread(r if q is None else r * q)
 
     def weight(self, sl, mm):
-        """The likelihood's Fisher information with respect to the model mm for the rays sl."""
-        w = self.dose(sl) / mm
+        """The likelihood's Fisher information with respect to the model mm for the rays sl. With group > 1, each ray
+        gets its pixel's weight (at the rays' mean model) over group. The Fisher information this gives leaves out the
+        products of different rays of a pixel. It is exact when the pixel's rays are alike, and the steps that use it
+        are accepted only when the exact loss falls."""
+        mm = self.group_mean(mm)
+        w = self._pixel_dose(sl) / mm
         q = self._open_beam_factor(mm)
-        return w if q is None else w * q
+        return self._spread(w if q is None else w * q)
+
+    def pearson_sum(self, sl, T, m, mm):
+        """Returns the Pearson statistic of the rays sl in float64. It is the sum of weight x (T - m)^2 over their
+        pixels and bins, with each pixel's model the mean over its rays."""
+        mm = self.group_mean(mm)
+        w = self._pixel_dose(sl) / mm
+        q = self._open_beam_factor(mm)
+        w = w if q is None else w * q
+        return (w * (T - self.group_mean(m)) ** 2).sum(dtype=torch.float64)
 
     def _sd(self, sl):
         """The strain spread of the rays sl (Pc, R), or None."""
@@ -2478,8 +2585,9 @@ class FitB:
         return self.eps_sd[sl] if k3 is None else (self.eps_sd[sl], k3[sl])
 
     def chunks(self):
-        P = self.P
-        return [slice(i, min(i + self.chunk, P)) for i in range(0, P, self.chunk)]
+        P, G = self.P, getattr(self, "group", 1)
+        c = max(G, self.chunk // G * G)            # whole detector pixels
+        return [slice(i, min(i + c, P)) for i in range(0, P, c)]
 
     def _chunk_total(self, t):
         """Returns one chunk's share of a sum over a pass, given as a 0-dim float64 tensor t. By default the share is
@@ -3017,6 +3125,9 @@ class FitB:
     # -- maps (and strain): per-pixel projected Newton
     def pixel_step(self):
         M = self.M; R = M.R
+        if getattr(self, "group", 1) > 1:
+            raise NotImplementedError("the per-pixel step fits each ray's maps on its own, which transmission averaging "
+                                      "(group > 1) does not allow; use the tomographic steps")
         self.refresh_open_beam()                           # a shared open beam: the bound at the current state
         cache = self._state(self.g); mu, Rb, kap = cache
         # With lean_syncs, the window widths come from a copy of the strains taken before the step. The step writes each
@@ -3345,7 +3456,7 @@ class FitB:
                 # contrast, a fully penetrating contaminant (beta = 1), so a contaminant that imitates the neutrons
                 # (beta near n, a vanishing score variance) is not free
                 Fi0 += (self.weight(sl, n.clamp_min(1e-12)) * (1 - n) ** 2).sum(0).double()[:, None].expand(-1, J)
-                pear += self._chunk_total((self.weight(sl, mm) * (T - m) ** 2).sum(dtype=torch.float64))
+                pear += self._chunk_total(self.pearson_sum(sl, T, m, mm))
         all_sum(grad); all_sum(Fx); all_sum(Fi0); pear = all_sum_float(float(pear), M.dev); dev = all_sum_float(float(dev), M.dev)
         self.remember_data_loss(dev)
         Fd = torch.diagonal(Fx, dim1=1, dim2=2)
@@ -3440,7 +3551,7 @@ class FitB:
                 grad += torch.einsum('pk,pkj->kj', self.residual(sl, T, mm), Dm).double()
                 F += torch.einsum('pk,pka,pkb->kab', self.weight(sl, mm), Dm, Dm).double()
                 Fi0 += torch.einsum('pk,pkj->kj', self.weight(sl, n.clamp_min(1e-12)), Dm * Dm).double()
-                pear += self._chunk_total((self.weight(sl, mm) * (T - m) ** 2).sum(dtype=torch.float64))
+                pear += self._chunk_total(self.pearson_sum(sl, T, m, mm))
         all_sum(grad); all_sum(F); all_sum(Fi0); pear = all_sum_float(float(pear), M.dev)
         self.dispersion = pear / self.n_points
         self.lam1 = _l1_threshold(Fi0, self.dispersion * self.inflation, self.z).T.to(M.dt)
@@ -3829,9 +3940,9 @@ class FitB:
         """Returns the number of rays per chunk of the global step's Fisher passes (global_system, subset_fisher):
         global_chunk_rays when it is set, else chunk / GLOBAL_CHUNK_SHARE and at least GLOBAL_CHUNK_MIN."""
         rays = getattr(self, "global_chunk_rays", None)
-        if rays is not None:
-            return int(rays)
-        return max(GLOBAL_CHUNK_MIN, self.chunk // GLOBAL_CHUNK_SHARE)
+        G = getattr(self, "group", 1)
+        rays = int(rays) if rays is not None else max(GLOBAL_CHUNK_MIN, self.chunk // GLOBAL_CHUNK_SHARE)
+        return max(G, rays // G * G)               # whole detector pixels
 
     def band_grad(self, d_band):
         """Returns the loss's derivative with respect to the resolution kernel's slots (float64), given its derivative
@@ -3972,11 +4083,16 @@ class FitB:
         asked = FISHER_RAYS_PER_PARAMETER * n_params if self.fisher_rays == FISHER_RAYS_AUTO else int(self.fisher_rays)
         if asked < 1:
             raise ValueError(f"fisher_rays must be a positive number of rays or {FISHER_RAYS_AUTO!r}, not {self.fisher_rays!r}")
+        G = getattr(self, "group", 1)
         gch = self.global_chunk()
         key = (asked, self.P, gch)
         kept = self._fisher_sel
         if kept is not None and kept[0] == key and kept[1].match([self.ray_weight]):
             return kept[2]
+        if G > 1:                                    # whole detector pixels are drawn, then given all their rays
+            chunks = self._fisher_pixels(asked, gch)
+            self._fisher_sel = (key, _Keys([self.ray_weight]), chunks)
+            return chunks
         dev = self.device
         rays = None if self.ray_weight is None else torch.nonzero(self.ray_weight > 0).flatten()
         n_kept = self.P if rays is None else int(rays.numel())
@@ -4023,6 +4139,35 @@ class FitB:
             chunks = [(pick[i:i + gch], count[i:i + gch]) for i in range(0, n, gch)]
         self.fisher_subset_info = dict(rays=int(all_sum_float(n, dev)), asked=asked, kept=total)
         self._fisher_sel = (key, _Keys([self.ray_weight]), chunks)
+        return chunks
+
+    def _fisher_pixels(self, asked, gch):
+        """fisher_subset with group > 1 on one process: the strata and the draws are made over the detector pixels in
+        the likelihood, as fisher_subset makes them over rays, and each drawn pixel brings all its rays. A ray's count is
+        its pixel's."""
+        G, dev = self.group, self.device
+        Pn, gpx = self.P // G, max(1, gch // G)
+        w = self.ray_weight
+        pix = None if w is None else torch.nonzero(w[::G] > 0).flatten()
+        n_kept = Pn if pix is None else int(pix.numel())
+        n = n_kept if asked >= n_kept else max(1, asked)
+        ar = torch.arange(G, device=dev)
+        if n >= n_kept:
+            if pix is None:
+                chunks = [(slice(i * G, min(i + gpx, Pn) * G), None) for i in range(0, Pn, gpx)]
+            else:
+                chunks = [((pix[i:i + gpx, None] * G + ar).reshape(-1), None) for i in range(0, n_kept, gpx)]
+        else:
+            gen = torch.Generator().manual_seed(FISHER_RAYS_SEED + rank())
+            edge = torch.arange(n + 1, dtype=torch.int64) * n_kept // n         # the strata's boundaries
+            size = edge[1:] - edge[:-1]
+            pos = edge[:-1] + (torch.rand(n, generator=gen, dtype=torch.float64) * size).long()
+            pos = torch.minimum(pos, edge[1:] - 1).to(dev)
+            pick = pos if pix is None else pix[pos]
+            count = size.to(dev, self.M.dt)
+            chunks = [((pick[i:i + gpx, None] * G + ar).reshape(-1), count[i:i + gpx].repeat_interleave(G))
+                      for i in range(0, n, gpx)]
+        self.fisher_subset_info = dict(rays=n * G, asked=asked, kept=n_kept * G, pixels=n)
         return chunks
 
     def _fisher_sums(self, Jg, res, w, F, count=None, rows=False):
