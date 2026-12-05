@@ -1866,6 +1866,53 @@ def test_normalize_views():
     assert np.abs(lv2 - 1).max() < 3e-4                                         # every view and tile at the median level
 
 
+def _gain_phantom(images, side, K, gain_fn, seed=5, radius=5.0):
+    """A disk of transmission 0.6 in air, seen by a detector with the gain gain_fn(i, u, v) in view i (u, v in
+    [-1, 1]), with noise. Returns T (rays, K), the true gain (images, side, side) and the disk mask."""
+    g = torch.Generator().manual_seed(seed)
+    yy, xx = np.meshgrid(np.arange(side) - side / 2 + 0.5, np.arange(side) - side / 2 + 0.5, indexing='ij')
+    disk = yy ** 2 + xx ** 2 < radius ** 2
+    u, v = np.meshgrid(np.linspace(-1, 1, side), np.linspace(-1, 1, side), indexing='ij')
+    gain = np.stack([gain_fn(i, u, v) for i in range(images)])
+    m = np.where(np.broadcast_to(disk, (images, side, side)), 0.6, 1.0) * gain
+    T = torch.as_tensor(m.reshape(-1), dtype=torch.float64)[:, None].expand(-1, K).clone()
+    T += 0.002 * torch.randn(T.shape, generator=g, dtype=torch.float64)
+    return T, gain, disk
+
+
+def test_correct_view_gains_recovers_gain():
+    """correct_view_gains recovers a smooth gain that differs from view to view (a quadratic in the detector
+    coordinates, about 6% from the centre to the edges) from the air around a disk, and the disk's transmission is then
+    right inside the disk, where no air constrains the gain."""
+    from mbirtorch.hsnt.strain.noise import correct_view_gains
+    images, side, K = 6, 24, 120
+    fn = lambda i, u, v: np.exp(0.01 * i - 0.03 * (1 + 0.2 * i) * (u ** 2 + v ** 2) + 0.01 * u * v + 0.02 * v)
+    T, gain, disk = _gain_phantom(images, side, K, fn)
+    gains, few = correct_view_gains(T, (images, side, side))
+    assert few == []
+    assert np.abs(gains / gain - 1).max() < 2e-3
+    Tm = T.mean(1).reshape(images, side, side).numpy()
+    assert np.abs(Tm[:, disk] / 0.6 - 1).max() < 2e-3 and np.abs(Tm[:, ~disk] - 1).max() < 2e-3
+
+
+def test_correct_view_gains_flat():
+    """With a flat gain, correct_view_gains changes the transmission by no more than the noise allows; a view whose
+    air is masked keeps one level, with a FallbackWarning."""
+    import warnings
+    from mbirtorch.hsnt.strain.model import FallbackWarning
+    from mbirtorch.hsnt.strain.noise import correct_view_gains
+    images, side, K = 4, 24, 120
+    T, _, _ = _gain_phantom(images, side, K, lambda i, u, v: np.ones_like(u))
+    T0 = T.clone()
+    gains, few = correct_view_gains(T, (images, side, side))
+    assert few == [] and np.abs(gains - 1).max() < 5e-4 and float((T - T0).abs().max()) < 1e-3
+    excluded = np.zeros((images, side, side), bool); excluded[2] = True; excluded[2, :2, :2] = False
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        _, few = correct_view_gains(T0.clone(), (images, side, side), excluded=excluded.reshape(-1))
+    assert few == [2] and any(issubclass(x.category, FallbackWarning) for x in w)
+
+
 def test_shape_models_checked():
     """Hybrid2 accepts only the shape models in SHAPE_MODELS; the removed March-Dollase model texture3d is refused."""
     import pytest

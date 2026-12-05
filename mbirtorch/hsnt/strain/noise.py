@@ -25,6 +25,12 @@ CHUNK = 4096            # rays per chunk
 VIEW_OUTLIER = 5.0      # a view's level is flagged when it is this many robust spreads from the median level
 DISPERSION_BLOCK = 64   # adjacent bin pairs averaged for the per-bin dispersion
 SPAN_FACTOR = 4         # _rows copies a block of T whole when the block holds at most this many rays per ray it needs.
+GAIN_DEGREE = 2         # correct_view_gains: the gain map's polynomial degree (total degree in the two detector axes)
+GAIN_MIN_AIR = 0.05     # ... a view's gain is fitted only when air covers at least this share of its pixels
+GAIN_AIR_PER_TERM = 20  # ... and holds at least this many air pixels per polynomial term
+GAIN_PASSES = 2         # ... the air rays are found again on the corrected transmission this many times
+GAIN_AIR_START = 0.9    # ... in the first pass, a ray is air when its mean transmission is above this share of its image's
+                        #     bright level (AIR_QUANTILE), at AIR_MARGIN pixels from any ray below it
 
 
 def _device(T, device):
@@ -235,3 +241,76 @@ def normalize_views(T, shape, excluded=None, tiles=(1, 1), device=None):
                 else:
                     T[rows] = (_rows(T, rows, dev) / float(lv[i, t])).to(T.device)
     return lv, flagged
+
+
+def _gain_basis(rows, cols, degree):
+    """The monomials u^i v^j (i + j <= degree) on a rows x cols detector, with u and v the row and channel coordinates
+    scaled to [-1, 1]; (rows * cols, terms)."""
+    u, v = np.meshgrid(np.linspace(-1, 1, rows), np.linspace(-1, 1, cols), indexing='ij')
+    return np.stack([(u ** i * v ** j).ravel() for i in range(degree + 1) for j in range(degree + 1 - i)], 1)
+
+
+def view_gains(mt, air, shape, degree=GAIN_DEGREE):
+    """Each view's smooth detector gain map from its rays' mean transmissions mt (rays,) over its air rays air (rays,
+    bool): exp of a 2-D polynomial of total degree degree in the detector coordinates, fitted by least squares to
+    log(mt) on the air rays. shape (images, rows, channels). Returns the gains (images, rows, channels) and the indices
+    of the views with too little air (GAIN_MIN_AIR, GAIN_AIR_PER_TERM), whose gain is a constant (their air rays' mean)
+    or 1 without air."""
+    n, R, C = shape
+    X = _gain_basis(R, C, degree)
+    mt = np.asarray(mt, np.float64).reshape(n, R * C); air = np.asarray(air, bool).reshape(n, R * C)
+    g = np.ones((n, R * C)); few = []
+    for i in range(n):
+        a = air[i] & (mt[i] > 0)
+        if a.sum() >= max(GAIN_MIN_AIR * R * C, GAIN_AIR_PER_TERM * X.shape[1]):
+            c, *_ = np.linalg.lstsq(X[a], np.log(mt[i, a]), rcond=None)
+            g[i] = np.exp(X @ c)
+        else:
+            few.append(i)
+            if a.any():
+                g[i] = float(mt[i, a].mean())
+    return g.reshape(n, R, C), few
+
+
+def correct_view_gains(T, shape, excluded=None, degree=GAIN_DEGREE, tiles=(1, 1), device=None):
+    """Divide each view's transmission by a smooth detector gain map fitted to its air rays, in place. Use it when the
+    detector's (or the beam's) response across the detector changes during an experiment, so that the open beam no
+    longer matches each view's: the air around the sample is then not at one level, and the sample rays carry the same
+    error. The map is the same at every wavelength (view_gains: a polynomial of total degree degree in the detector
+    coordinates, (degree + 1)(degree + 2) / 2 terms). It includes the view's exposure. It needs only the transmission:
+    the air rays should read 1. They are first the rays above GAIN_AIR_START of their image's bright level, and then,
+    GAIN_PASSES times, air_rays (shape, excluded and tiles as there) on the corrected transmission. A view
+    with too little air keeps a constant gain, with a warning. device is as for air_rays. Returns the gains (images,
+    rows, channels) and the indices of the views with too little air."""
+    from .model import _warn_once
+    dev = _device(T, device)
+    P, K = T.shape
+    mt = torch.empty(P, dtype=torch.float64, device=dev); se = torch.empty_like(mt)
+    for s in range(0, P, CHUNK):
+        x = T[s:s + CHUNK].to(dev).double()
+        mt[s:s + CHUNK] = x.mean(1)
+        se[s:s + CHUNK] = torch.sqrt((x.diff(dim=1) ** 2).sum(1) / 2) / K
+    mt, se = mt.cpu().numpy(), se.cpu().numpy()
+    from scipy import ndimage as nd
+    m3 = mt.reshape(shape)
+    bright = np.quantile(m3.reshape(shape[0], -1), AIR_QUANTILE, axis=1)[:, None, None]
+    low = nd.binary_dilation(m3 < GAIN_AIR_START * bright, structure=np.ones((1, 3, 3), bool), iterations=AIR_MARGIN)
+    air = ~low.reshape(-1)
+    if excluded is not None:
+        air &= ~np.asarray(excluded.cpu() if torch.is_tensor(excluded) else excluded, bool)
+    for p_ in range(GAIN_PASSES + 1):
+        if p_:
+            air = air_rays_from_means(mt / g, se / g, shape, excluded, tiles)
+        gains, few = view_gains(mt, air, shape, degree)
+        g = gains.reshape(-1)
+    if few:
+        _warn_once(None, ('view_gains', tuple(few)),
+                   f'correct_view_gains: views {few} have too little air for a gain map (fewer than '
+                   f'{GAIN_MIN_AIR:.0%} of their pixels, or {GAIN_AIR_PER_TERM} per term). Each keeps one level, its air '
+                   f'rays\' mean, so a drift of the detector response across those views is not corrected. Use a lower '
+                   f'degree, or mask fewer rows, to fit them.')
+    gt = torch.as_tensor(g, dtype=T.dtype)
+    with torch.no_grad():
+        for s in range(0, P, CHUNK):
+            T[s:s + CHUNK] /= gt[s:s + CHUNK, None].to(T.device)
+    return gains, few
