@@ -82,14 +82,15 @@ IC_FLOOR_TEST_STEPS = 6          # test_ic_soft_floor_releases_tau: global steps
 
 
 def test_ic_soft_floor_unchanged_above_floor(monkeypatch):
-    """The Ikeda-Carpenter kernel with the smooth floor (IC_TAU_SOFT_FLOOR, the default) equals the hard clamp's when
-    the slowing-down time a0 + a1 lambda is well above the floor."""
+    """The Ikeda-Carpenter kernel with the smooth floor (IC_TAU_SOFT_FLOOR True) equals the hard clamp's when the
+    slowing-down time a0 + a1 lambda is well above the floor."""
     from mbirtorch.hsnt.strain import model
     lam = np.linspace(1.9, 4.41, 1400)
     M = model.Hybrid2(lam, np.ones_like(lam), [('fcc', (3.52 * 0.99, 3.52 * 1.01))], smooth_degree=5, n_contam=1,
                       device='cpu')
     g = torch.zeros(M.n_global, dtype=torch.float64)
     g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor([0.0, 0.0012, 0.0004, 0.0006, 0.0, 0.0002], dtype=torch.float64)
+    monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', True)
     soft = M.band(g)
     monkeypatch.setattr(model, 'IC_TAU_SOFT_FLOOR', False)
     assert torch.equal(soft, M.band(g))
@@ -931,7 +932,13 @@ def _speedups_off(obj):
     if fit is not obj:
         obj.fft_compact = False
         obj.spread_grouped = False
+        obj.eq_compile = False
+        obj.cg_device_scalars = False
+        obj.eigen_map_dtype = 'float64'
     fit.lean_syncs = False
+    fit.shared_window = False
+    fit.deviance_compile = False
+    fit.global_settle = False
     fit.closed_form_strain = False
     fit.lean_passes = False
     fit.fisher_rays = 0
@@ -1438,7 +1445,8 @@ def _fisher_distance(a, b):
 
 @pytest.fixture(scope='module')
 def option_default():
-    """The default run of _option_run, with the hard tau floor (see _option_tests_hard_tau_floor)."""
+    """The run of _option_run with every option off (the plain global step, _speedups_off), with the hard tau floor
+    (see _option_tests_hard_tau_floor). The other tests compare each option's run with it."""
     from mbirtorch.hsnt.strain import model
     soft = model.IC_TAU_SOFT_FLOOR
     model.IC_TAU_SOFT_FLOOR = False
@@ -1465,7 +1473,10 @@ def _decreasing(losses):
 
 def test_global_options_off_by_default(option_default):
     """The global step's speed options are off on a new FitB, and setting them to off gives the default steps exactly."""
-    fit = _fisher_fit(OPTION_TEST_RAYS)
+    from mbirtorch.hsnt.strain.model import FitB
+    M = _fisher_fit(OPTION_TEST_RAYS).M
+    fit = FitB(M, torch.ones(1, M.K, dtype=torch.float64), torch.zeros(M.n_global, dtype=torch.float64),
+               torch.ones(1, 1, dtype=torch.float64), torch.zeros(1, M.K, dtype=torch.float64))
     assert (fit.global_settle, fit.global_batched, fit.global_subset_grad, fit.global_cache, fit.fisher_dtype,
             fit.global_chunk_rays) == (False, False, False, False, None, None)
     off, losses, _ = _option_run(global_settle=False, global_batched=False, global_subset_grad=False,
@@ -3059,6 +3070,8 @@ def test_shared_window_matches_lean_syncs(case, dtype, monkeypatch):
     monkeypatch.setattr(model, 'WINDOW_PLAN_MAX_RATIO', math.inf)
     fit = _lean_fit(case, dtype)
     fit.lean_syncs = True
+    fit.shared_window = False
+    fit.deviance_compile = False
     ref = _lean_outputs(fit)
     fit.shared_window = True
     fit.deviance_compile = True

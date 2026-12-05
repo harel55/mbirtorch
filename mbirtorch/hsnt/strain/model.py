@@ -404,6 +404,9 @@ FISHER_RAYS_MAX_SHARE = 0.5
 FISHER_CHECK_TOL = 0.5
 # With lean_passes, the kept model parts take at most this share of the free memory of the fit's device.
 LEAN_KEEP_FREE_SHARE = 0.5
+GLOBAL_SETTLE = False            # FitB.global_settle starts at this value (False: a global step at every call). The speed
+                                 # options stay off: on the measured Fe cube they departed from the default by 2.2x the
+                                 # run-to-run spread of the strain (q1626, 2026-12-02).
 # FitB.global_settle uses the next four values. A global step whose move is below GLOBAL_SETTLED_SE standard errors (root
 # mean square, in the data's Fisher metric) counts as settled. A step whose predicted move is that small is not tried.
 GLOBAL_SETTLED_SE = 0.1
@@ -1138,8 +1141,10 @@ def _projected_newton_rows(V, grad, F, row_loss, cap=None):
 
 # ================================================================================================ stage B
 IC_TAU_FLOOR = 1e-7         # the Ikeda-Carpenter kernel's smallest slowing-down time a0 + a1 lambda (Angstrom)
-IC_TAU_SOFT_FLOOR = True    # apply IC_TAU_FLOOR as a smooth floor (softplus; False: the hard clamp). The hard floor has no
-                            # derivative below it, so a0 = a1 = 0 was a trap that the global step never left (2026-12-01)
+IC_TAU_SOFT_FLOOR = False   # True applies IC_TAU_FLOOR as a smooth floor (softplus), and False as the hard clamp. The hard
+                            # clamp has no derivative below the floor, so a0 = a1 = 0 can trap a fit (2026-12-01). The
+                            # smooth floor did not recover the side-64 weld phantom's kernel from a generic start, and it
+                            # ended with a higher loss there and on the Ni cylinder (q1624, q1625; 2026-12-02)
 IC_OVERSAMPLE = 4          # the Ikeda-Carpenter kernel's offset grid: this many points per fine wavelength bin
 IC_MARGIN = 20             # fine bins of offset grid beyond the band on each side
 
@@ -2188,10 +2193,11 @@ class FitB:
         self._kept = None                 # _keep_start records the kept model parts here.
         # rays_evaluated counts the rays whose model mean has computed since the fit was made (pass_count).
         self.rays_evaluated = 0
-        # The next five options make the global step faster. Each is off by default, and the step is then unchanged.
+        # The next five options make the global step faster. Each is off by default (global_settle: GLOBAL_SETTLE), and
+        # the step is then unchanged.
         # global_settle: the global step skips its calls once its steps have settled (_settle_skip). A step whose
         # predicted move is below GLOBAL_SETTLED_SE standard errors is not tried, so it costs no loss evaluations.
-        self.global_settle = False
+        self.global_settle = GLOBAL_SETTLE
         self._settle = None              # _settle_record keeps the settled count and the rays' maps of the last step.
         self.global_skipped = False      # True when the last call of global_step skipped the step
         # global_batched: each Jacobian pass computes its columns in fewer and larger products, and it sums the gradient
@@ -3566,7 +3572,7 @@ class FitB:
 
     def global_step(self, damping=1e-3, which=None, max_tries=8, system=None):
         """system: (grad, F) already computed at the current state for these indices, to reuse."""
-        settle = getattr(self, "global_settle", False)
+        settle = getattr(self, "global_settle", GLOBAL_SETTLE)
         self.global_skipped = False
         if settle and system is None and self._settle_skip():
             self.refresh_open_beam()

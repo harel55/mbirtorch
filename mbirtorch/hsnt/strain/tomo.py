@@ -133,7 +133,8 @@ HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iteration
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
 CG_DEVICE_SCALARS = False       # volume_step: keep the conjugate gradients' step lengths on the GPU (TomoFit.cg_device_scalars)
 CG_CURVATURE_FLOOR = 1e-30      # volume_step's conjugate gradients: the smallest curvature d . H d a step length divides by
-EQ_COMPILE = False              # volume_step: compile the equilibrium prior's operator by torch.compile (TomoFit.eq_compile)
+EQ_COMPILE = False              # volume_step: compile the equilibrium prior's operator by torch.compile on a GPU
+                                # (TomoFit.eq_compile: unset or None takes this value, True compiles on any device, and False never)
 TRACTION_FLAT_REL = 0.06        # traction_sd='curvature': the traction's standard deviation on a flat face, as a fraction
                                 # of the stress RMS on the material's surface voxels (the plane-fit traction of the weld
                                 # phantom's true strain is 0.065 of it on its flat faces; smooth test fields 0.02-0.05)
@@ -2143,9 +2144,9 @@ class TomoFit:
         """Returns the equilibrium prior's gradient as a function of the strain X, eq_w L^T L X, with L the equilibrium
         residual (_eq_residual) on mask. Use it to apply the prior many times at one state of the volume fractions, as
         the conjugate gradients of a volume step do. The traction's surface geometry is computed once, here, and the
-        results are the same as computing it at each call. With eq_compile True (EQ_COMPILE), the function is
-        compiled by torch.compile, which fuses its many small operations into a few kernels; its results then differ
-        from the uncompiled ones at the level of rounding."""
+        results are the same as computing it at each call. With eq_compile True, or unset on a GPU with EQ_COMPILE
+        True, the function is compiled by torch.compile, which fuses its many small operations into a few kernels; its
+        results then differ from the uncompiled ones at the level of rounding."""
         surface = self._surface_parts() if self.traction and getattr(self, 'traction_model', 'axis') in ('normal', 'planefit') \
             else None
         w = self.eq_w
@@ -2153,7 +2154,10 @@ class TomoFit:
         def apply(X):
             r, back = torch.func.vjp(lambda Y: self._eq_residual(Y, mask, surface), X)
             return w * back(r)[0]
-        if not getattr(self, 'eq_compile', EQ_COMPILE):
+        on = getattr(self, 'eq_compile', None)
+        if on is None:                     # the default: compile on a GPU only (a CPU compile is slow to build)
+            on = EQ_COMPILE and mask.is_cuda
+        if not on:
             return apply
         key = (self._eq_compile_key(mask, surface), w)
         kept = getattr(self, '_eq_compiled', None)
