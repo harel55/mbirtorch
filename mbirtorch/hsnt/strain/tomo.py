@@ -63,6 +63,7 @@ DENSITY_SMOOTH_REL = 0.2        # the density smoothness prior's standard deviat
 CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
+TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
 RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
@@ -336,6 +337,11 @@ class Projector:
             self.models = [MultiAxisModelWithViewOffsets((self.V, Q * h, n), self._view_params(np.zeros(self.V)))]
         else:
             self.models = [mbirtorch.MultiAxisParallelModel((1, Q * h, n), np.array([[a, 0.0]])) for a in angles]
+        if active() and torch.cuda.is_available():
+            # With the rays split, each process projects on its own GPU only: the models' automatic device choice
+            # would otherwise spread a large volume over every visible GPU, the other processes' too.
+            for m in self.models:
+                m.configure_devices(devices=[f'cuda:{torch.cuda.current_device()}'])
         self._set_offsets()
 
     def set_angles(self, angles, channel_offset, view_offsets=None, row_offset=0.0):
@@ -1126,11 +1132,30 @@ class TomoFit:
         out = [torch.zeros(P, nc, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
         if nt == 0:
             return out
-        U = self.proj.with_q(nc * nt).fwd(torch.cat([V[..., r:r + 1] * Tx[..., i, :] for i, r in enumerate(self.tex_r)], -1))
         for i, r in enumerate(self.tex_r):
+            U = self._texture_fwd(V[..., r], Tx[..., i, :], fine=True)
             Wr = W[:, r:r + 1]
-            out[r] = torch.where(Wr > EPS_W_MIN, U[:, nc * i:nc * i + nc] / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
+            out[r] = torch.where(Wr > EPS_W_MIN, U / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
         return out
+
+    def _texture_fwd(self, v, X, fine=False):
+        """Returns the projection (P, nc) of v (n, n, n) times each texture coefficient of X (on the texture's grid, or
+        on the volume's grid with fine=True), TEXTURE_PROJ_CHANNELS coefficients at a time, so that no array of all
+        coefficients on the volume's grid is made."""
+        nc = X.shape[-1]; cols = []
+        for j0 in range(0, nc, TEXTURE_PROJ_CHANNELS):
+            Xj = X[..., j0:j0 + TEXTURE_PROJ_CHANNELS]
+            cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * (Xj if fine else self.texture_fine(Xj))))
+        return torch.cat(cols, 1)
+
+    def _texture_back(self, v, Y):
+        """The adjoint of _texture_fwd (texture's grid): Y (P, nc) back-projected, times v, summed over each texture
+        block, TEXTURE_PROJ_CHANNELS coefficients at a time."""
+        nc = Y.shape[-1]; parts = []
+        for j0 in range(0, nc, TEXTURE_PROJ_CHANNELS):
+            Yj = Y[:, j0:j0 + TEXTURE_PROJ_CHANNELS]
+            parts.append(self._texture_coarse(self.proj.with_q(Yj.shape[-1]).back(Yj.contiguous()) * v[..., None]))
+        return torch.cat(parts, -1)
 
     def set_texture_global(self, degrees):
         """Holds the per-voxel texture's coefficients of the given degrees (for example (8,) with shape_model
@@ -1330,13 +1355,12 @@ class TomoFit:
         Wt = torch.stack([fit.W[:, r] for r in self.tex_r], 1)                      # (P, nt)
         inv_w = torch.where(Wt > EPS_W_MIN, 1.0 / Wt.clamp_min(EPS_W_MIN), torch.zeros_like(Wt))
         Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
-        pr = self.proj.with_q(nc * nt)
-
         def A(X):                                        # texture coefficients -> rays' mean coefficients (P, nt, nc)
-            return pr.fwd((Vt[..., None] * self.texture_fine(X)).reshape(*Vt.shape[:3], nc * nt)).reshape(P, nt, nc) * inv_w[..., None]
+            return torch.stack([self._texture_fwd(Vt[..., i], X[..., i, :]) for i in range(nt)], 1) * inv_w[..., None]
 
         def At(Yr):                                      # its adjoint
-            return self._texture_coarse(pr.back((Yr * inv_w[..., None]).reshape(P, nc * nt)).reshape(*Vt.shape, nc) * Vt[..., None])
+            Z = Yr * inv_w[..., None]
+            return torch.stack([self._texture_back(Vt[..., i], Z[:, i, :]) for i in range(nt)], -2)
 
         if no == 1:
             def fisher(C):                               # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
