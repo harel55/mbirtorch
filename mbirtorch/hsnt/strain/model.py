@@ -1251,6 +1251,7 @@ class Hybrid2:
     penalty (FitB.spline_penalty). A physical form (absorption, incoherent and Debye phonon cross-sections) was tried on
     2026-10-23 and dropped: the same strain on NCrystal phantoms, too rigid on measured multi-material data."""
     BAND = (-240, 220)                                   # fine-grid offsets of a bin's band: the tail is on the left
+    floor_dense_rays = 0      # rays whose spectra took the sum over every bin because a texture factor nears the floor
 
     def __init__(self, lam, dose_per_bin, lattices, smooth_degree=LEGENDRE_DEGREE, n_contam=2, device="cuda", dtype=torch.float32,
                  pad=0.1, edge_slope=False, shape_model=None, texture_basis=1, rebin=None):
@@ -1630,8 +1631,10 @@ class Hybrid2:
         if A is not None:
             if plan is not None and plan.floor is not None:
                 if plan.floor:
+                    self.floor_dense_rays += A.shape[0]
                     return None
             elif bool(self.floor_rays(r, A).any()):
+                self.floor_dense_rays += A.shape[0]
                 return None
         A6 = p6 = kh = None
         if A is not None and A.dim() == 2:                         # cubic46 (and higher): the degree-4 and higher terms
@@ -2117,6 +2120,7 @@ class _BandLater:
 class FitB:
     """Stage-B fit: per-pixel maps (and strain), global parameters by Levenberg-Marquardt Fisher scoring with
     derivatives by the chain rule through the banded operator, contamination per bin."""
+    floor_passes = 0          # passes over the rays to find those whose texture factor could reach the floor (_floor_hits)
 
     def __init__(self, model, T, g, W, f, eps=None, chunk=1024, ridge=None, z=None, alpha=0.05, inflation=1.0,
                  ray_mask=None, t_storage=T_STORAGE_AUTO, t_dtype=None, t_prefetch=True):
@@ -3138,6 +3142,7 @@ class FitB:
         if kept is not None and kept[0] is M and kept[1].match(key):
             return kept[2]
         gd = g.detach()
+        self.floor_passes += 1
         with torch.no_grad():
             flags = [[] for _ in range(M.R)]
             for s in self.chunks():
