@@ -5135,8 +5135,8 @@ def test_warp_adjoint():
 
 def test_volume_step_low_memory():
     """low_memory gives the default's projections, back projections and prior curvature weights to single-precision
-    rounding, and a volume step with the q-GGMRF strain prior that agrees with the default step to the precision of
-    single-precision conjugate gradients."""
+    rounding. A volume step with the q-GGMRF strain prior and the 'fft' preconditioner, whose symbol low_memory keeps in
+    host memory, agrees with the default step to the precision of single-precision conjugate gradients."""
     from mbirtorch.hsnt.strain import tomo
     a, b = _volume_step_fit(), _volume_step_fit()
     for tf in (a, b):

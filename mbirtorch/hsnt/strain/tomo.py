@@ -28,6 +28,7 @@ import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
+from .model import pinned_empty
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
@@ -72,6 +73,7 @@ RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
                                 # part (else as complex).  Double-precision FFT rounding gives about 1e-16.
+FFT_HOST_SLAB = 32              # low_memory: the preconditioner's symbol, kept in host memory, is applied this many planes at a time
 FFT_INVERT_BATCH = 2 ** 17      # fft_compact: the spatial frequencies whose blocks are inverted at once (this bounds
                                 # the inversion's temporary memory)
 RAY_SUM_CHUNK = 2 ** 20         # fft_compact: the rays summed at once for the data's strain block (this bounds its
@@ -1093,7 +1095,7 @@ class TomoFit:
         # low_memory=True makes the volume step use less GPU memory, for the largest grids. The step's result is the same
         # to rounding, and it takes longer. _fwd and _back project the strain VOLUME_PROJ_CHANNELS channels at a time,
         # and the prior's curvature weights are computed again each time they are used, one axis at a time, instead
-        # of being kept. It is False by default.
+        # of being kept, and the 'fft' preconditioner's symbol is kept in host memory. It is False by default.
         self.low_memory = False
         self.sync()
 
@@ -2931,14 +2933,27 @@ class TomoFit:
                 continue
             add[r] = B[r] + torch.diag(lam_ * dE_[..., r, :][ins].double().mean(0))
         inv = self._invert_blocks(self._prior_symbol_half(), add)          # the symbol's storage now holds the inverse
+        host = getattr(self, 'low_memory', False)
+        if host:          # low_memory: the inverse waits in host memory, and each use copies FFT_HOST_SLAB planes at a time
+            dev = inv.device
+            h = pinned_empty(inv.shape, inv.dtype, device=dev if dev.type == 'cuda' else 'cpu')
+            h.copy_(inv); inv = h
+            del h
+
+        def mul(blk, f):
+            if blk.is_complex():
+                return torch.matmul(blk, f[..., None])[..., 0]
+            return torch.view_as_complex(torch.matmul(blk, torch.view_as_real(f)).contiguous())
 
         def apply(rV, rE):
             f = torch.fft.rfftn(rE.float() if inv.dtype in (torch.float32, torch.complex64) else rE.double(),
                                 dim=(0, 1, 2))                                                # (n, n, n // 2 + 1, R, C)
-            if inv.is_complex():
-                f = torch.matmul(inv, f[..., None])[..., 0]
+            if host:
+                for i0 in range(0, f.shape[0], FFT_HOST_SLAB):
+                    f[i0:i0 + FFT_HOST_SLAB] = mul(inv[i0:i0 + FFT_HOST_SLAB].to(f.device, non_blocking=True),
+                                                   f[i0:i0 + FFT_HOST_SLAB])
             else:
-                f = torch.view_as_complex(torch.matmul(inv, torch.view_as_real(f)).contiguous())
+                f = mul(inv, f)
             z = torch.fft.irfftn(f, s=rE.shape[:3], dim=(0, 1, 2))
             return rV / pV * fV, z.to(rE.dtype) * fE
         return apply
