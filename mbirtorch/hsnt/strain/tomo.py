@@ -309,6 +309,37 @@ def _noise_bounds(H, Jt, ridge, Q, Qt, rho, body, components, probes, iters, tol
 
 
 
+PROJECTOR_CACHE = True          # with_q keeps the projector it makes for each channel count (False: a new one per call)
+
+
+def _args_key(args):
+    """A key that is equal for equal constructor arguments: arrays by their dtype, shape and bytes, lists and tuples
+    item by item."""
+    if isinstance(args, np.ndarray):
+        return ('array', args.dtype.str, args.shape, args.tobytes())
+    if torch.is_tensor(args):
+        return _args_key(args.detach().cpu().numpy())
+    if isinstance(args, (list, tuple)):
+        return tuple(_args_key(a) for a in args)
+    return args
+
+
+def _with_q_cached(owner, Q, args, make):
+    """Returns make(), a projector for Q stacked volumes built from args, or the one owner made before for the same Q
+    and equal args. A change of geometry changes args, so the projector is then built again. Projectors built from
+    equal arguments give the same projections, so the cache changes only the time."""
+    if not PROJECTOR_CACHE:
+        return make()
+    cache = owner.__dict__.setdefault('_q_cache', {})
+    key = _args_key(args)
+    hit = cache.get(Q)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    p = make()
+    cache[Q] = (key, p)
+    return p
+
+
 class Projector:
     """Parallel-beam projection of Q stacked volumes (n, n, n, Q) to rays (P, Q), P = views * n * n ordered (view,
     detector row, channel), and its adjoint. One package model projects all Q volumes at once (stacked slices).
@@ -382,8 +413,11 @@ class Projector:
 
     def with_q(self, Q):
         """The same geometry for Q stacked volumes."""
-        return self if Q == self.Q else Projector(self.n, self.angles, Q, self.channel_offset, self.ror_mask,
-                                                  self.view_offsets, self.row_offset, self.one_model_views)
+        if Q == self.Q:
+            return self
+        args = (self.n, self.angles, Q, self.channel_offset, self.ror_mask, self.view_offsets, self.row_offset,
+                self.one_model_views)
+        return _with_q_cached(self, Q, args, lambda: Projector(*args))
 
     def set_geometry(self, channel_offset, view_offsets=None, row_offset=0.0):
         """Change the offsets: in place when the kind of model stays the same, else by rebuilding. Returns self."""
@@ -485,8 +519,11 @@ class MultiProjector:
         self.V = sum(p.V for _, p in self.parts)
 
     def with_q(self, Q):
-        return self if Q == self.Q else MultiProjector(self.n, self.series, Q, self.offsets, self.ror_mask, self.view_extra,
-                                                       self.view_angle_extra, self.one_model_views)
+        if Q == self.Q:
+            return self
+        args = (self.n, self.series, Q, self.offsets, self.ror_mask, self.view_extra, self.view_angle_extra,
+                self.one_model_views)
+        return _with_q_cached(self, Q, args, lambda: MultiProjector(*args))
 
     def _view_offsets(self, s, angles, shift):
         """Series s's per-view channel offsets (its fractional shift's and each view's own) and its row offset."""
@@ -733,9 +770,11 @@ class FineProjector:
         self.counts = [c // f ** 2 * g for c in self.inner.counts]
 
     def with_q(self, Q):
-        return self if Q == self.Q else FineProjector(self.n_det, self.series, Q, self.offsets, self.ror_mask, self.factor,
-                                                      self.view_extra, self.view_angle_extra, self.one_model_views,
-                                                      self.sub_rays)
+        if Q == self.Q:
+            return self
+        args = (self.n_det, self.series, Q, self.offsets, self.ror_mask, self.factor, self.view_extra,
+                self.view_angle_extra, self.one_model_views, self.sub_rays)
+        return _with_q_cached(self, Q, args, lambda: FineProjector(*args))
 
     def with_sub_rays(self, on):
         """Returns this projector with sub_rays set to on. It returns the projector itself when sub_rays is already on."""

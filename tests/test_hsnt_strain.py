@@ -5164,3 +5164,48 @@ def test_volume_step_low_memory():
     ua, da = a.volume_step()
     ub, db = b.volume_step()
     assert abs(ub - ua) <= 1e-3 * abs(ua) and abs(db - da) <= 1e-3 * abs(da), (ua, ub, da, db)
+
+
+def test_with_q_cache():
+    """with_q keeps one projector per channel count: a second call returns the same projector, and a change of mount
+    or view offsets builds a new one. The cached projector's projections equal a new projector's, and a low_memory
+    volume step gives the same result with and without the cache, bit for bit. The test runs on one CPU thread,
+    because sums over several threads vary in the last bits from run to run."""
+    from mbirtorch.hsnt.strain import tomo
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        _check_with_q_cache(tomo)
+    finally:
+        torch.set_num_threads(threads)
+
+
+def _check_with_q_cache(tomo):
+    """The body of test_with_q_cache."""
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    p3 = pr.with_q(3)
+    assert pr.with_q(3) is p3 and pr.with_q(2) is pr
+    gen = torch.Generator().manual_seed(7)
+    v = torch.rand(N, N, N, 3, generator=gen).to(pr.fwd(torch.zeros(N, N, N, 2)).device)
+    fresh = MultiProjector(N, pr.series, 3, pr.offsets, pr.ror_mask, pr.view_extra, pr.view_angle_extra, pr.one_model_views)
+    assert torch.equal(p3.fwd(v), fresh.fwd(v))
+    pr.set_mount(1, shift=(0.4, -0.2, 0.1), rot=(1.0, 0.0, -0.5))
+    p3b = pr.with_q(3)
+    assert p3b is not p3 and pr.with_q(3) is p3b
+    fresh = MultiProjector(N, pr.series, 3, pr.offsets, pr.ror_mask, pr.view_extra, pr.view_angle_extra, pr.one_model_views)
+    assert torch.equal(p3b.fwd(v), fresh.fwd(v))
+    pr.set_view_offsets(0, np.linspace(-0.2, 0.2, len(pr.series[0][1])))
+    assert pr.with_q(3) is not p3b
+    out = []
+    for on in (True, False):
+        tomo.PROJECTOR_CACHE, keep = on, tomo.PROJECTOR_CACHE
+        try:
+            tf = _volume_step_fit()
+            tf.strain_prior, tf.low_memory = 'qggmrf', True
+            u, d = tf.volume_step()
+        finally:
+            tomo.PROJECTOR_CACHE = keep
+        out.append((u, d, tf.V.clone(), tf.E.clone()))
+    (ua, da, Va, Ea), (ub, db, Vb, Eb) = out
+    assert ua == ub and da == db
+    assert torch.equal(Va, Vb) and torch.equal(Ea, Eb)
