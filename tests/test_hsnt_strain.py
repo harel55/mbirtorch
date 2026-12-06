@@ -5125,3 +5125,28 @@ def test_warp_adjoint():
         finally:
             tomo.WARP_SLAB = keep
         assert torch.allclose(adj, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_volume_step_low_memory():
+    """low_memory gives the default's projections, back projections and prior curvature weights to single-precision
+    rounding, and a volume step with the q-GGMRF strain prior that agrees with the default step to the precision of
+    single-precision conjugate gradients."""
+    from mbirtorch.hsnt.strain import tomo
+    a, b = _volume_step_fit(), _volume_step_fit()
+    for tf in (a, b):
+        tf.strain_prior = 'qggmrf'
+    b.low_memory = True
+    gen = torch.Generator().manual_seed(5)
+    dev = a.V.device
+    xV, xE = torch.rand(*a.V.shape, generator=gen).to(dev), torch.randn(*a.E.shape, generator=gen).to(dev)
+    for za, zb in zip(a._fwd(xV, xE, trace=True), b._fwd(xV, xE, trace=True)):
+        assert torch.allclose(zb, za, rtol=1e-4, atol=1e-5 * float(za.abs().max()))
+    gW, gU = a._fwd(xV, xE)
+    for za, zb in zip(a._back(gW, gU, gU), b._back(gW, gU, gU)):
+        assert torch.allclose(zb, za, rtol=1e-4, atol=1e-5 * float(za.abs().max()))
+    wa, wb = a._strain_wts(a.E, curvature=True), b._strain_wts(b.E, curvature=True)
+    assert isinstance(wb, tomo._AxisWeights)
+    assert all(torch.equal(wa[d], wb[d]) for d in range(3))
+    ua, da = a.volume_step()
+    ub, db = b.volume_step()
+    assert abs(ub - ua) <= 1e-3 * abs(ua) and abs(db - da) <= 1e-3 * abs(da), (ua, ub, da, db)

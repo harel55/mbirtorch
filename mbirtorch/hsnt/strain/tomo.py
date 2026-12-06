@@ -64,6 +64,7 @@ CG_ITERS = 30                   # conjugate-gradient iterations per volume step
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
 TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
+VOLUME_PROJ_CHANNELS = 3        # with TomoFit.low_memory, _fwd and _back project the strain this many channels at a time
 WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
@@ -425,6 +426,20 @@ class Projector:
         b = b.reshape(n, n, Q, h)[..., :n]
         # with the rays split over processes, each holds some views: the back-projection is the sum over processes
         return all_sum(b.permute(0, 1, 3, 2).contiguous())
+
+
+class _AxisWeights:
+    """The prior's per-axis weights, computed each time an axis is indexed, so that only one axis's weights exist at
+    once (TomoFit.low_memory)."""
+
+    def __init__(self, axis):
+        self.axis = axis
+
+    def __getitem__(self, d):
+        return self.axis(d)
+
+    def __len__(self):
+        return 3
 
 
 class MultiProjector:
@@ -1075,6 +1090,11 @@ class TomoFit:
         self.edge_levels = None
         # edge_level_range fixes the levels' range (set_level_grid). It is None by default: the range follows the strain.
         self.edge_level_range = None
+        # low_memory=True makes the volume step use less GPU memory, for the largest grids. The step's result is the same
+        # to rounding, and it takes longer. _fwd and _back project the strain VOLUME_PROJ_CHANNELS channels at a time,
+        # and the prior's curvature weights are computed again each time they are used, one axis at a time, instead
+        # of being kept. It is False by default.
+        self.low_memory = False
         self.sync()
 
     # ---- projections
@@ -1082,10 +1102,16 @@ class TomoFit:
         """W (P, R) and the view-weighted U (P, R) from a density-like and a (density x strain)-like volume; with
         trace=True also the projected trace Ut (P, R) (elastic anisotropy: each reflection's strain depends on it)."""
         n, R, C = V.shape[0], self.R, self.C
-        out = self.proj.fwd(torch.cat([V, VE.reshape(n, n, n, R * C)], -1))
-        S = out[:, R:].reshape(-1, R, C)
+        if getattr(self, 'low_memory', False):
+            VEf = VE.reshape(n, n, n, R * C)
+            W = self.proj.with_q(R).fwd(V.contiguous())
+            S = torch.cat([self.proj.with_q(min(VOLUME_PROJ_CHANNELS, R * C - j0)).fwd(VEf[..., j0:j0 + VOLUME_PROJ_CHANNELS].contiguous())
+                           for j0 in range(0, R * C, VOLUME_PROJ_CHANNELS)], 1).reshape(-1, R, C)
+        else:
+            out = self.proj.fwd(torch.cat([V, VE.reshape(n, n, n, R * C)], -1))
+            W, S = out[:, :R], out[:, R:].reshape(-1, R, C)
         U = (S * self.w_ray[:, None, :]).sum(-1)
-        return (out[:, :R], U, S[..., :3].sum(-1)) if trace else (out[:, :R], U)
+        return (W, U, S[..., :3].sum(-1)) if trace else (W, U)
 
     def _back(self, gW, gU, gT=None):
         """The adjoint of _fwd: volumes (n, n, n, R) and (n, n, n, R, C); gT the gradient with respect to the
@@ -1094,6 +1120,14 @@ class TomoFit:
         gS = gU[:, :, None] * self.w_ray[:, None, :]
         if gT is not None:
             gS = gS + gT[:, :, None] * torch.as_tensor([1.0] * 3 + [0.0] * (C - 3), device=gT.device, dtype=gT.dtype)
+        if getattr(self, 'low_memory', False):
+            gS = gS.reshape(P, R * C)
+            bW = self.proj.with_q(R).back(gW.contiguous())
+            bS = torch.empty(*bW.shape[:3], R * C, device=bW.device, dtype=bW.dtype)
+            for j0 in range(0, R * C, VOLUME_PROJ_CHANNELS):
+                g = gS[:, j0:j0 + VOLUME_PROJ_CHANNELS].contiguous()
+                bS[..., j0:j0 + g.shape[1]] = self.proj.with_q(g.shape[1]).back(g)
+            return bW, bS.reshape(*bW.shape[:3], R, C)
         b = self.proj.back(torch.cat([gW, gS.reshape(P, R * C)], 1))
         return b[..., :R], b[..., R:].reshape(*b.shape[:3], R, C)
 
@@ -1887,8 +1921,7 @@ class TomoFit:
             from mbirtorch.qggmrf import b_tilde_by_definition
             return [self._smooth_vs() * 2 * b_tilde_by_definition(self._sdiff(E, d), sx, QGGMRF_P, q, T)
                     for d in range(3)]
-        out = []
-        for d in range(3):
+        def axis(d):
             # rho is even, so rho''(d) = rho''(|d|); the floor keeps zero differences at the quadratic curvature. The
             # closed form is computed in float64 a slab of planes at a time, so only a slab's temporaries exist at once.
             diff = self._sdiff(E, d).detach()
@@ -1897,8 +1930,10 @@ class TomoFit:
                 x = diff[s0:s0 + CURVATURE_SLAB].double().abs().clamp_min(T * sx * QGGMRF_FLOOR_REL)
                 h[s0:s0 + CURVATURE_SLAB] = self._qggmrf_rho2(x, sx, q, T).clamp_min(0).to(h.dtype)
             del diff
-            out.append(self._smooth_vs() * h)
-        return out
+            return self._smooth_vs() * h
+        if getattr(self, 'low_memory', False):
+            return _AxisWeights(axis)
+        return [axis(d) for d in range(3)]
 
     def strain_lap(self, x, wts):
         """The strain smoothness prior's curvature (or, at x = E, its gradient) applied to x."""
