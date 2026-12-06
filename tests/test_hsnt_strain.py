@@ -179,6 +179,12 @@ def test_mean_projector():
     mX = (w * X[..., 0, :]).sum((0, 1, 2))
     assert abs(float(m[:3].mean() - mX[:3].mean())) < 1e-10                                            # isotropic mean kept
     assert float((P(Y) - Y).abs().max()) < 1e-12
+    # A mask free in all components of a voxel or in none keeps one weight per voxel. It must give the same projection
+    # as a mask that differs between components only where that difference is zero (the last component outside the
+    # material, where the weight is zero anyway, held), which keeps one weight per component.
+    fE = torch.ones_like(X, dtype=torch.bool); fE[:, :, :, 0, :] = tf.material_voxels()[..., 0][..., None] | (torch.rand(n, n, n, 1, generator=g) > 0.5)
+    fE2 = fE.clone(); fE2[..., 0, 5] &= tf.material_voxels()[..., 0]
+    assert torch.allclose(tf._mean_projector(tf.V, fE)(X), tf._mean_projector(tf.V, fE2)(X), rtol=0, atol=1e-12)
 
 
 def test_traction_normal_flat_face():

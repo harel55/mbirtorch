@@ -2583,15 +2583,18 @@ class TomoFit:
                         and getattr(self, '_volume_steps', 0) - getattr(self, '_last_evidence_step', 0) >= getattr(self, 'evidence_every', EVIDENCE_EVERY)
                         and getattr(self, '_last_rel_step', 1.0) < EVIDENCE_SETTLE)
         probes_due = evidence_due or bool(getattr(self, '_uncertainty_probes', 0))
+        bE = None
         for _ in range(6):
+            # A retry frees the last pass's preconditioner and solver arrays before it builds its own.
+            prec = xV = xE = rV = rE = zV = zE = dV = dE = hV = hE = None
             lam_ = self.damp
-            pV, pE = dV_ * (1 + lam_) + 1e-12, dE_ * (1 + lam_)
+            pV = dV_ * (1 + lam_) + 1e-12
             if self.precond == 'block':
                 prec = self._block_preconditioner(F, lam_, dV_, dE_, free, fE, mask)
             elif self.precond in ('fft', 'fft_ray'):
                 prec = self._fft_preconditioner(F, lam_, pV, dE_, free, fE)
             else:
-                prec = lambda rV, rE: (rV / pV, rE / pE)
+                prec = lambda rV, rE, pE=dE_ * (1 + lam_): (rV / pV, rE / pE)
             if vb > 1:              # the volume part of the solve stays in the block-constant volumes
                 prec = lambda rV, rE, p0=prec: (lambda z: (bm(z[0]), z[1]))(p0(bm(rV), rE))
             proj_E = self._mean_projector(V, fE, full=self.zero_mean_step == 'full') if self.zero_mean_step else (lambda X: X)
@@ -2615,7 +2618,10 @@ class TomoFit:
                 else:
                     self._run_probes(H, prec, proj_E, fE, cwts, evidence_due, Hd)
                 probes_due = False
-            bV, bE = -gV * free, proj_E(-gE * fE)
+            # The strain's right-hand side is the same in every pass, so it is made once and the gradient is freed.
+            if bE is None:
+                bE = proj_E(-gE * fE); gE = None
+            bV = -gV * free
             xV, xE = torch.zeros_like(V), torch.zeros_like(E)
             rV, rE = bV.clone(), bE.clone()
             zV, zE = prec(rV, rE)
@@ -2657,7 +2663,8 @@ class TomoFit:
             # the volumes, and a GPU's rounding can differ between processes).
             agree_(xV, xE)
             rz = agree_float(rz, V.device)
-            dec = agree_float(float(-(gV * free * xV).sum() - (gE * fE * xE).sum()), V.device)   # Newton decrement^2
+            # The Newton decrement squared. bE = proj_E(-gE fE), and xE lies in proj_E's range, so bE . xE = -gE fE . xE.
+            dec = agree_float(float(-(gV * free * xV).sum() + (bE * xE).sum()), V.device)
             l0 = self.loss(mask=mask)
             lean = self.lean_passes
 
@@ -3240,8 +3247,10 @@ class TomoFit:
         if self.C != 6 and not full:
             return lambda X: X
         own = self.material_voxels()
-        w = (own.to(V.dtype) * V)[..., None] * fE.to(V.dtype)                    # (n, n, n, R, C)
-        ww = (w * w).sum((0, 1, 2)).clamp_min(1e-30)
+        if bool((fE.all(-1) == fE.any(-1)).all()):
+            fE = fE[..., :1]                 # every component free in the same voxels: one weight per voxel serves all C
+        w = (own.to(V.dtype) * V)[..., None] * fE.to(V.dtype)                    # (n, n, n, R, C) or (n, n, n, R, 1)
+        ww = (w * w).sum((0, 1, 2)).expand(self.R, self.C).clamp_min(1e-30)
 
         def apply(X):
             m = (w * X).sum((0, 1, 2)) / ww                                       # (R, C)
