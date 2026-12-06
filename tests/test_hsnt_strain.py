@@ -5108,3 +5108,20 @@ def test_warp_in_slabs(monkeypatch):
     monkeypatch.setattr(tomo, 'WARP_SLAB', WARP_TEST_SLAB)
     assert torch.allclose(tomo.MultiProjector._warp(v, shift, rot), whole, rtol=1e-6, atol=1e-7)
     assert torch.allclose(tomo.MultiProjector._from_series(v, tr), back, rtol=1e-6, atol=1e-6)
+
+
+def test_warp_adjoint():
+    """MultiProjector._warp_adjoint equals the adjoint of _warp taken by automatic differentiation, for a small and a
+    large rotation, with slabs smaller than the volume."""
+    from mbirtorch.hsnt.strain import tomo
+    gen = torch.Generator().manual_seed(13)
+    y = torch.rand(10, 10, 10, 2, generator=gen)
+    for rot in ((2.0, -1.5, 0.7), (40.0, 25.0, -60.0)):
+        z = torch.zeros_like(y).requires_grad_(True)
+        ref = torch.autograd.grad(tomo.MultiProjector._warp(z, (0.0, 0.0, 0.0), rot), z, y)[0]
+        tomo.WARP_SLAB, keep = WARP_TEST_SLAB, tomo.WARP_SLAB
+        try:
+            adj = tomo.MultiProjector._warp_adjoint(y, rot)
+        finally:
+            tomo.WARP_SLAB = keep
+        assert torch.allclose(adj, ref, rtol=1e-5, atol=1e-5)

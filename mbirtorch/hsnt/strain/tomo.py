@@ -513,13 +513,18 @@ class MultiProjector:
         return frac[0] * d_rows + frac[1] * d_cols, frac[2]
 
     @staticmethod
-    def _warp(v, shift, rot):
-        """v (n, n, n, Q) -> its rotation by rot (degrees) about the grid's centre, then shift, by trilinear interpolation."""
-        n = v.shape[0]; c = (n - 1) / 2
+    def _rotation(rot, device):
+        """The 3 x 3 rotation matrix (float32) for a rotation vector rot in degrees."""
         w = torch.tensor(np.radians(rot), dtype=torch.float64)
         th = float(w.norm()); k = w / max(th, 1e-30)
         K = torch.tensor([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]], dtype=torch.float64)
-        R = (torch.eye(3, dtype=torch.float64) + math.sin(th) * K + (1 - math.cos(th)) * K @ K).to(v.device, torch.float32)
+        return (torch.eye(3, dtype=torch.float64) + math.sin(th) * K + (1 - math.cos(th)) * K @ K).to(device, torch.float32)
+
+    @staticmethod
+    def _warp(v, shift, rot):
+        """v (n, n, n, Q) -> its rotation by rot (degrees) about the grid's centre, then shift, by trilinear interpolation."""
+        n = v.shape[0]; c = (n - 1) / 2
+        R = MultiProjector._rotation(rot, v.device)
         ax = torch.arange(n, device=v.device, dtype=torch.float32) - c
         sh = torch.tensor(shift, device=v.device, dtype=torch.float32)
         src = v.permute(3, 0, 1, 2)[None]
@@ -530,6 +535,33 @@ class MultiProjector:
             parts.append(torch.nn.functional.grid_sample(src, g[None], mode='bilinear', padding_mode='zeros',
                                                          align_corners=True)[0])
         return torch.cat(parts, 1).permute(1, 2, 3, 0)
+
+    @staticmethod
+    def _warp_adjoint(b, rot):
+        """The exact adjoint of _warp(v, (0, 0, 0), rot), applied to b (n, n, n, Q). It works a slab of WARP_SLAB
+        planes at a time, and each slab's adjoint is taken only on the box of voxels that the slab's samples reach. Use
+        it in place of differentiating _warp, which holds several volume-sized arrays at once."""
+        n, Q = b.shape[0], b.shape[-1]; c = (n - 1) / 2
+        R = MultiProjector._rotation(rot, b.device)
+        ax = torch.arange(n, device=b.device, dtype=torch.float32) - c
+        out = torch.zeros_like(b)
+        dst, gb = out.permute(3, 0, 1, 2), b.permute(3, 0, 1, 2)
+        for i0 in range(0, n, WARP_SLAB):
+            P = torch.stack(torch.meshgrid(ax[i0:i0 + WARP_SLAB], ax, ax, indexing='ij'), -1)
+            idx = P @ R.T + c                                           # the samples' positions in voxels
+            # The box holds every voxel that a sample's interpolation uses (one voxel of margin), cut to the grid.
+            lo = [min(max(int(math.floor(float(idx[..., d].min()))) - 1, 0), n - 2) for d in range(3)]
+            hi = [max(min(int(math.ceil(float(idx[..., d].max()))) + 1, n - 1), lo[d] + 1) for d in range(3)]
+            m = torch.tensor([h - l for l, h in zip(lo, hi)], device=b.device, dtype=torch.float32)
+            g = (2 * (idx - torch.tensor(lo, device=b.device, dtype=torch.float32)) / m - 1).flip(-1)
+            z = torch.zeros(1, Q, *[h - l + 1 for l, h in zip(lo, hi)], device=b.device, dtype=b.dtype,
+                            requires_grad=True)
+            with torch.enable_grad():
+                y = torch.nn.functional.grid_sample(z, g[None], mode='bilinear', padding_mode='zeros', align_corners=True)
+                gz = torch.autograd.grad(y, z, gb[:, i0:i0 + WARP_SLAB][None])[0][0]
+            dst[:, lo[0]:hi[0] + 1, lo[1]:hi[1] + 1, lo[2]:hi[2] + 1] += gz
+            del y, gz, z
+        return out
 
     @staticmethod
     def _to_series(vols, tr):
@@ -553,10 +585,8 @@ class MultiProjector:
         whole, _ = MultiProjector._split(shift)
         if any(whole):
             b = torch.roll(b, tuple(-w for w in whole), (0, 1, 2))
-        if any(rot):                                    # the adjoint of the interpolation, by automatic differentiation
-            z = torch.zeros_like(b).requires_grad_(True)
-            with torch.enable_grad():
-                b = torch.autograd.grad(MultiProjector._warp(z, (0.0, 0.0, 0.0), rot), z, b)[0]
+        if any(rot):                                    # the adjoint of the interpolation
+            b = MultiProjector._warp_adjoint(b, rot)
         flips = [i for i, sg in enumerate(signs) if sg < 0]
         if flips:
             b = b.flip(flips)
@@ -2467,27 +2497,27 @@ class TomoFit:
         bGW, bGU = self._back(G[:, :R], G[:, R:2 * R], gT)
         self._wts = wts = self._dens_wts(V)
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
-        swts = self._strain_wts(E)                                                     # the prior's gradient weights
-        gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
-        if not (getattr(self, 'prior_scaling', 'fixed') == 'fisher' and self.prior_scale is None):
-            swts = None                          # needed again only for the first fisher prior scale (volume-sized)
-        cwts = self._strain_wts(E, curvature=True)                                     # the curvature's weights
-        free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
-        fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
-        # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared)
+        del bGW
+        # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared). Each
+        # back projection takes only its own channels.
         dWW = torch.diagonal(F[:, :R, :R], dim1=1, dim2=2); dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
         dWU = torch.diagonal(F[:, :R, R:], dim1=1, dim2=2)
         P_ = dWW.shape[0]
-        bWW = self.proj.back(torch.cat([dWW, torch.zeros(P_, R * C, device=dWW.device)], 1))[..., :R]
-        bUU = self.proj.back(torch.cat([torch.zeros_like(dWW), (dUU[:, :, None] * self.w_ray[:, None, :] ** 2).reshape(P_, R * C)], 1))[..., R:].reshape(*V.shape[:3], R, C)
-        bWU = self.proj.back(torch.cat([torch.zeros_like(dWW), (dWU[:, :, None] * self.w_ray[:, None, :]).reshape(P_, R * C)], 1))[..., R:].reshape(*V.shape[:3], R, C)
+        bUU = self.proj.with_q(R * C).back((dUU[:, :, None] * self.w_ray[:, None, :] ** 2).reshape(P_, R * C).contiguous()).reshape(*V.shape[:3], R, C)
         if getattr(self, 'prior_scaling', 'fixed') == 'fisher' and self.prior_scale is None:
             self.set_prior_scale(V[..., None] ** 2 * bUU)                         # once, at the first volume step
-            gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
+        swts = self._strain_wts(E)                                                     # the prior's gradient weights
+        gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
+        del bGU, swts
+        cwts = self._strain_wts(E, curvature=True)                                     # the curvature's weights
+        free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
+        fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
+        bWW = self.proj.with_q(R).back(dWW.contiguous())
+        bWU = self.proj.with_q(R * C).back((dWU[:, :, None] * self.w_ray[:, None, :]).reshape(P_, R * C).contiguous()).reshape(*V.shape[:3], R, C)
         eq_diag = 12.0 * self.eq_w if self.elastic is not None else 0.0          # rough scale of the equilibrium curvature
         dV_ = bWW + (E * E * bUU).sum(-1) + 2 * (E * bWU).sum(-1) + self.dens_diag(wts)
         dE_ = V[..., None] ** 2 * bUU + 2 * self.lam_E * self._scale_E() + self.strain_diag(cwts) + eq_diag
-        del bGW, bGU, bWW, bUU, bWU, swts        # the back projections and gradient weights are not needed in the solve
+        del bWW, bUU, bWU                        # the back projections are not needed in the solve
         # AndersonMixing's scale needs the diagonal; without it, it is not kept (two volume-sized arrays)
         self.last_diagonal = (dV_, dE_) if getattr(self, 'keep_diagonal', False) else None
 
