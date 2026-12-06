@@ -2811,12 +2811,20 @@ def test_warmup_host_storage(device, noise):
         assert Tb.is_pinned()
     else:
         Tb = T.clone()
+    # Sums over several CPU threads vary in the last bits from run to run, and the warmup enlarges that to about 1e-4 of
+    # the largest volume fraction. The CPU case therefore runs on one thread, where both storages give the same start.
+    threads = torch.get_num_threads()
+    if device == 'cpu':
+        torch.set_num_threads(1)
     out = []
-    for storage, Tin in (('device', Ta), ('host', Tb)):
-        torch.manual_seed(0)
-        out.append(warmup(Tin, lam, np.full(lam.size, 1e5), [lt for lt, _ in mats], [a for _, a in mats], proj,
-                          device=device, init_spectra=list(mu), d0_from_data=True, noise=noise, normalize=False,
-                          ray_mask=ray_mask, t_storage=storage, t_prefetch=False))
+    try:
+        for storage, Tin in (('device', Ta), ('host', Tb)):
+            torch.manual_seed(0)
+            out.append(warmup(Tin, lam, np.full(lam.size, 1e5), [lt for lt, _ in mats], [a for _, a in mats], proj,
+                              device=device, init_spectra=list(mu), d0_from_data=True, noise=noise, normalize=False,
+                              ray_mask=ray_mask, t_storage=storage, t_prefetch=False))
+    finally:
+        torch.set_num_threads(threads)
     (a, ia), (b, ib) = out
     assert a.fit.T is Ta and b.fit.T is Tb                          # neither storage made a copy of T
     assert b.fit.t_storage == 'host' and b.fit.T.device.type == 'cpu' and b.fit.P == a.fit.P

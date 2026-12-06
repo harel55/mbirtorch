@@ -16,6 +16,16 @@ BUMP_UE = 1000.0                 # the peak of the phantom's strain bump (micro-
 BUMP_WIDTH = 2.5                 # the bump's Gaussian standard deviation (voxels)
 
 
+@pytest.fixture
+def one_thread():
+    """One intra-op thread for the test. Sums over several CPU threads can vary in the last bits from call to call, so
+    a test that compares two computations bitwise needs this."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(n)
+
+
 def _mounts():
     """Three rotation series of VIEWS views each, about different axes."""
     ang = np.linspace(0, np.pi, VIEWS, endpoint=False)
@@ -81,7 +91,7 @@ def test_set_smooth_sd_matches_construction():
     assert a._strain_prior_value(b.E) == _training_fit(V, T, held, 3e-4)._strain_prior_value(b.E)
 
 
-def test_heldout_deviance_matches_end_of_fit_value():
+def test_heldout_deviance_matches_end_of_fit_value(one_thread):
     """heldout_deviance equals the end-of-fit value of the driver's --holdout-views (the fit's ray weights set to the
     held-out rays for one data_loss), bitwise, and leaves the fit's ray weights as they were."""
     V, _, T, held = _phantom()
