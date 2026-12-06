@@ -3096,8 +3096,12 @@ def test_lean_syncs_matches_default(case, dtype, monkeypatch):
             lo, hi, wd = M.window_extent(fit.g, 0, e_, fit.eps_sd[s])
             assert int(M.window_width(lo, hi, wd)) <= widths[0]
     if case == 'floor':
-        floors = [fit.window_plan(s, fit.g, fit.eps)[0].floor for s in fit.chunks()]
-        assert floors == [True, False, False]
+        plans = [fit.window_plan(s, fit.g, fit.eps)[0] for s in fit.chunks()]
+        # floor_split: the first chunk's floor rays take the dense sum, and its other rays the windowed sum
+        assert [p_.floor for p_ in plans] == [False] * 3 and [p_.dense_out for p_ in plans] == [True, False, False]
+        fit.floor_split = False
+        assert [fit.window_plan(s, fit.g, fit.eps)[0].floor for s in fit.chunks()] == [True, False, False]
+        fit.floor_split = True
     # pixel_step writes each chunk's new strains into fit.eps. With lean_syncs, it still works out the window width once
     # for the whole step, which is one window extent per chunk and material. pixel_step fits the strain along the beam
     # alone, so the case with traces ('anisotropic') is left out.
@@ -3245,8 +3249,8 @@ def test_closed_form_strain_matches_jvp(dtype, skew):
     """Hybrid2.spectra_de gives the spectra and their forward-mode derivatives with respect to each ray's strain along
     the beam and its mean trace. The check has two materials (one with elastic anisotropy), a nonzero edge slope, a
     global cubic4 texture and a strain spread, and it runs with and without a window plan. ray_jacobian with
-    FitB.closed_form_strain equals the default path, and a chunk with a ray at CUBIC4_FLOOR falls back to forward
-    mode."""
+    FitB.closed_form_strain equals the default path. A chunk with a ray at CUBIC4_FLOOR falls back to forward mode,
+    unless floor_split sends only that ray to the dense sum."""
     from mbirtorch.hsnt.strain.model import Hybrid2, FitB, WindowPlan, harmonics4
     lam = np.linspace(1.6, 4.4, 400)
     M = Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01)),
@@ -3296,16 +3300,23 @@ def test_closed_form_strain_matches_jvp(dtype, skew):
     with torch.no_grad():
         m = torch.cat([fit.mean(s)[0] for s in fit.chunks()])
     fit.T = torch.poisson(50.0 * m.double(), generator=gen).to(dtype) / 50.0
-    for lean in (False, True):
-        fit.lean_syncs = lean; fit.closed_form_strain = False
+    # With lean_syncs and floor_split, only the floor rays take the dense sum, so no chunk falls back.
+    for lean, split in ((False, False), (True, False), (True, True)):
+        fit.lean_syncs = lean; fit.floor_split = split; fit.closed_form_strain = False
         fit._warned = set()                       # The fallback warns once per fit, so each round starts afresh.
         cache = fit._state(fit.g)
         with torch.no_grad():
             ref = [fit.ray_jacobian(s, cache) for s in fit.chunks()]
             fit.closed_form_strain = True
-            with pytest.warns(FallbackWarning, match='texture'):
-                got = [fit.ray_jacobian(s, cache) for s in fit.chunks()]
-            assert [fit._ray_jacobian_closed(s, cache) is None for s in fit.chunks()] == [True, False, False]
+            if split:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('error', FallbackWarning)
+                    got = [fit.ray_jacobian(s, cache) for s in fit.chunks()]
+            else:
+                with pytest.warns(FallbackWarning, match='texture'):
+                    got = [fit.ray_jacobian(s, cache) for s in fit.chunks()]
+            fell_back = [fit._ray_jacobian_closed(s, cache) is None for s in fit.chunks()]
+            assert fell_back == ([False] * 3 if split else [True, False, False])
         for (J0, m0), (J1, m1) in zip(ref, got):
             assert J1.shape == J0.shape == (J0.shape[0], M.K, 6)
             assert _close(J1, J0, tol) and _close(m1, m0, tol)
@@ -5041,6 +5052,33 @@ def test_window_split(case, dtype, shared, monkeypatch):
     assert set(SPLIT_OUTLIER_RAYS) <= set(fit._window_outliers[0].tolist())
     assert narrow < wide, (narrow, wide)
     got = _lean_outputs(fit)
+    tol = 1e-10 if dtype == torch.float64 else 1e-5
+    for k in ref:
+        a, b = ref[k].double(), got[k].double()
+        assert torch.allclose(a, b, rtol=tol, atol=tol * float(a.abs().max())), k
+
+
+@pytest.mark.parametrize('dtype', [torch.float64, torch.float32])
+@pytest.mark.parametrize('window_split', [False, True])
+@pytest.mark.parametrize('closed', [False, True])
+def test_floor_split(dtype, window_split, closed):
+    """FitB.floor_split (only a chunk's rays near CUBIC4_FLOOR take the sum over every bin) gives the same spectra,
+    losses, ray systems and global systems as summing the whole chunk over every bin, to rounding, and fewer rays take
+    that sum. In the 'floor' case the first chunk holds the five rays of view 0, which reach the floor, and eleven
+    rays that do not."""
+    fit = _lean_fit('floor', dtype)
+    fit.lean_syncs = True
+    fit.window_split = window_split
+    fit.closed_form_strain = closed
+    fit.floor_split = False
+    fit.M.floor_dense_rays = 0
+    ref = _lean_outputs(fit)
+    whole = fit.M.floor_dense_rays
+    fit.floor_split = True
+    fit._width_memo = None
+    fit.M.floor_dense_rays = 0
+    got = _lean_outputs(fit)
+    assert 0 < fit.M.floor_dense_rays < whole, (fit.M.floor_dense_rays, whole)
     tol = 1e-10 if dtype == torch.float64 else 1e-5
     for k in ref:
         a, b = ref[k].double(), got[k].double()

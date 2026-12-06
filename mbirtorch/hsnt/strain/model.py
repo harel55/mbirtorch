@@ -430,6 +430,10 @@ DENSE_ROWS = 4096         # Hybrid2.spectra's exact dense sum takes this many ra
 # the rays' edge positions, widened by the same quantile of the rays' edge spreads (as _window_bins widens an extent).
 WINDOW_SPLIT = True
 WINDOW_BULK_QUANTILE = 1e-3
+# FitB.floor_split (with lean_syncs; on by default): in a chunk where some rays' texture factor could reach CUBIC4_FLOOR,
+# only those rays take the sum over every bin, and the chunk's other rays keep the windowed sum. The results are the
+# same up to rounding. Off, one such ray sends its whole chunk to the sum over every bin.
+FLOOR_SPLIT = True
 WINDOW_BULK_SAMPLE = 1_000_000   # the bulk's quantiles are taken over at most about this many rays (evenly spaced)
 # FitB.set_detector_gain: a detector response that drifts during the experiment, as a fixed detector pattern s times a
 # level a per view (the log gain of view v's pixel p is c[v, tile] + a[v] s[p]), fitted with the volume from the
@@ -1184,12 +1188,15 @@ class WindowPlan:
     also makes the window's edge steps use torch.where. start (shared_window) is each edge's first window bin over all
     rays of the pass, (n_e,), or None; with it, every chunk of the pass uses the same window bins. rows_out (FitB's
     window_split) holds the chunk's rays whose edges reach beyond the window, as a long tensor of row indices, or None.
-    rows_in holds the other rows, and order puts the rows of the two evaluations (rows_in first) back in place."""
-    __slots__ = ("width", "floor", "start", "rows_in", "rows_out", "order")
+    rows_in holds the other rows, and order puts the rows of the two evaluations (rows_in first) back in place.
+    dense_out is True when rows_out also holds rays that could reach CUBIC4_FLOOR (FitB's floor_split). The rows_out
+    then take the sum over every bin."""
+    __slots__ = ("width", "floor", "start", "rows_in", "rows_out", "order", "dense_out")
 
-    def __init__(self, width=None, floor=None, start=None, rows_in=None, rows_out=None, order=None):
+    def __init__(self, width=None, floor=None, start=None, rows_in=None, rows_out=None, order=None, dense_out=False):
         self.width, self.floor, self.start = width, floor, start
         self.rows_in, self.rows_out, self.order = rows_in, rows_out, order
+        self.dense_out = dense_out
 
 
 def _rows(x, idx):
@@ -1598,6 +1605,27 @@ class Hybrid2:
         k0, k1 = self._window_bins(lo_e, hi_e, wd, self.f0)
         return (k1 - k0).max()
 
+    def _dense_rows(self, g, r, eps, views, sd, with_da=False, with_de=False):
+        """Returns what _ray_spectrum returns for material r and the rays eps, computed by spectra without a plan, so
+        that rays whose texture factor could reach CUBIC4_FLOOR take the sum over every bin. The derivatives (with_da,
+        with_de) are taken by forward-mode differentiation. FitB's floor_split uses it for those rays of a chunk."""
+        spec = lambda gg, ee: self.spectra(gg, ee, views, sd=sd)[:, r]
+        if with_da:
+            tg = torch.zeros_like(g); tg[self.slices[r]["a"]] = 1
+            mu, dmu = torch.func.jvp(lambda gg: spec(gg, eps), (g,), (tg,))
+            return mu.to(self.dt), dmu.to(self.dt)
+        if with_de:
+            e64 = eps.double()
+
+            def slope(col):
+                t_ = torch.zeros_like(e64); t_[:, col] = 1
+                return torch.func.jvp(lambda ee: spec(g, ee), (e64,), (t_,))
+
+            mu, dmu = slope(r)
+            dmt = slope(self.R + r)[1].to(self.dt) if eps.shape[1] == 2 * self.R else None
+            return mu.to(self.dt), dmu.to(self.dt), dmt
+        return spec(g, eps).to(self.dt)
+
     def _ray_spectrum(self, g, r, eps, views, sd, x, smooth, with_da=False, plan=None, with_de=False):
         """Material r's spectra (Pc, Kf) under per-ray dilations eps, equal to spectra's per-edge sum but without
         per-edge arrays over all fine bins. Each edge has a window: the bins its rays' edges reach (their spread over the
@@ -1616,8 +1644,12 @@ class Hybrid2:
             # FitB.window_split: the bulk's rows with the plan's window, the rows beyond it with their own
             a = self._ray_spectrum(g, r, eps[plan.rows_in], _rows(views, plan.rows_in), _rows(sd, plan.rows_in), x,
                                    smooth, with_da, WindowPlan(plan.width, plan.floor, plan.start), with_de)
-            b = self._ray_spectrum(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out), x,
-                                   smooth, with_da, WindowPlan(None, plan.floor, None), with_de)
+            if plan.dense_out:                         # FitB.floor_split: the rows beyond the window or near the floor
+                b = self._dense_rows(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out),
+                                     with_da, with_de)
+            else:
+                b = self._ray_spectrum(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out),
+                                       x, smooth, with_da, WindowPlan(None, plan.floor, None), with_de)
             return None if a is None or b is None else _join_rows(a, b, plan.order)
         m, sl = self.mats[r], self.slices[r]; dt = self.dt
         h = g[sl["h"][0]:sl["h"][1]]; t = g[sl["t"][0]:sl["t"][1]]
@@ -2965,8 +2997,38 @@ class FitB:
                     rows = self._split_rows(r, start, stop, outs[r])
                     if rows is not None and rows[0].numel() == 0:   # every ray of the chunk is beyond the bulk
                         w_, st_, rows = None, None, None
+            if floor and getattr(self, "floor_split", FLOOR_SPLIT):
+                o = outs[r] if outs is not None and outs[r] is not None and w_ is not None else None
+                split = self._floor_split_rows(r, start, stop, hits[r], o)
+                if split is not None:              # some of the chunk's rays keep the windowed sum
+                    plan.append(WindowPlan(w_, False, st_, *split, dense_out=True))
+                    continue
             plan.append(WindowPlan(w_, floor, st_) if rows is None else WindowPlan(w_, floor, st_, *rows))
         return plan
+
+    def _floor_split_rows(self, r, start, stop, hits, out):
+        """Returns (rows_in, rows_out, order) for the chunk of rays start..stop of material r (floor_split). rows_out
+        holds the rays that could reach CUBIC4_FLOOR (the sorted indices hits) and the rays beyond the window (the sorted
+        indices out, or None). The function returns None when every ray of the chunk is in rows_out. The tensors are
+        kept while hits and out are the same arrays."""
+        memo = getattr(self, "_floor_split_memo", None)
+        if memo is None:
+            memo = self._floor_split_memo = {}
+        kept = memo.get((r, start, stop))
+        if kept is not None and kept[0] is hits and kept[1] is out:
+            return kept[2]
+        n = stop - start
+        mask = np.zeros(n, dtype=bool)
+        for idx in (hits, out):
+            if idx is not None:
+                mask[idx[np.searchsorted(idx, start):np.searchsorted(idx, stop)] - start] = True
+        rows = None
+        if not mask.all():
+            rows_in, rows_out = np.flatnonzero(~mask), np.flatnonzero(mask)
+            order = np.empty(n, dtype=np.int64); order[np.concatenate([rows_in, rows_out])] = np.arange(n)
+            rows = tuple(torch.as_tensor(v, device=self.device) for v in (rows_in, rows_out, order))
+        memo[(r, start, stop)] = (hits, out, rows)
+        return rows
 
     def _split_rows(self, r, start, stop, out):
         """Returns (rows_in, rows_out, order) for the chunk of rays start..stop of material r (window_split), or None when
@@ -3143,6 +3205,7 @@ class FitB:
             return kept[2]
         gd = g.detach()
         self.floor_passes += 1
+        self._floor_split_memo = {}
         with torch.no_grad():
             flags = [[] for _ in range(M.R)]
             for s in self.chunks():
