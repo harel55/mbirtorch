@@ -233,3 +233,25 @@ def test_grouped_rays_match_one_ray_per_pixel():
     a, b = one.fit.detector_gain_step(), grp.detector_gain_step()
     assert torch.allclose(one.fit.detector_gain['gain'], grp.detector_gain['gain'], rtol=1e-6, atol=1e-8)
     assert grp.data_loss() == pytest.approx(one.fit.data_loss(), rel=1e-6)
+
+
+def test_levels_with_mean_zero_in_each_series():
+    """With series given, the pattern levels have mean 0 within each rotation series, and a drift whose levels already
+    have mean 0 in each series is recovered at the true volume as without the option."""
+    m = _model_transmission()
+    view, pixel, tile, nv = _layout(m.shape[0])
+    series = np.arange(nv) // VIEWS
+    rect = np.zeros((N, N)); rect[RECT] = 1
+    alpha = DRIFT * np.tile(np.linspace(-1, 1, VIEWS), nv // VIEWS)     # mean 0 in each series
+    ell = torch.as_tensor(alpha[view] * rect.ravel()[pixel])
+    T = m * torch.exp(ell)[:, None]
+    tf = _tomo(T, _truth())
+    tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, series=series)
+    for _ in range(2):
+        tf.detector_gain_step()
+    dg = tf.fit.detector_gain
+    assert float((dg['gain'].log() - ell).abs().max()) < GAIN_TOL
+    for k in range(nv // VIEWS):
+        assert abs(float(dg['a'][torch.as_tensor(series == k)].mean())) < 1e-12
+    with pytest.raises(ValueError):
+        tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, series=series[:-1])

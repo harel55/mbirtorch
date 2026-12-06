@@ -2563,15 +2563,16 @@ class FitB:
     # not, which separates the pattern from the volume. The gains are kept in the data: the transmission is divided by
     # the gain and the counts at T = 1 are multiplied by it, which leaves the Poisson likelihood exactly that of the
     # model times the gain.
-    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None):
+    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None, series=None):
         """Fit a detector gain that drifts during the experiment, from the transmission alone, with detector_gain_step.
         view (rows of T,) long: each detector pixel's view; pixel (rows,) long: its place on the detector, the same for
         every view and series (0 to n_pixels - 1); tile (n_pixels,) long: each place's detector tile, which has its own
         level per view (None: one tile). extra_rows (rows,) bool marks rows outside the likelihood, such as held-out
         views: their views get their own levels from their own rows, and the pattern is fitted without them. The gauge:
         the pattern's mean over each tile is 0, the views' levels a have mean 0 and root mean square 1 over the views in
-        the likelihood, and the pattern's largest value is positive. The gain starts at 1. Not with a shared open beam
-        or open_beam_obs."""
+        the likelihood, and the pattern's largest value is positive. series (n_views,) long names each view's rotation
+        series: the levels a then have mean 0 within each series, so the gain cannot give one series its own brightness
+        (None: mean 0 over all views). The gain starts at 1. Not with a shared open beam or open_beam_obs."""
         self._detector_gain_check()
         dev, rows = self.device, self._T.shape[0]
         view = torch.as_tensor(view, device=dev, dtype=torch.long)
@@ -2585,7 +2586,11 @@ class FitB:
         if extra is not None and extra.shape[0] == rows * G and G > 1:
             extra = extra[::G]
         n_tiles = int(tile.max()) + 1
-        self.detector_gain = dict(view=view, pixel=pixel, tile=tile, extra=extra, n_views=int(n_views),
+        series = (torch.zeros(int(n_views), dtype=torch.long, device=dev) if series is None
+                  else torch.as_tensor(series, device=dev, dtype=torch.long))
+        if series.shape != (int(n_views),):
+            raise ValueError(f"series needs one entry per view ({int(n_views)})")
+        self.detector_gain = dict(view=view, pixel=pixel, tile=tile, extra=extra, n_views=int(n_views), series=series,
                                   n_pixels=int(n_pixels), n_tiles=n_tiles,
                                   a=torch.zeros(n_views, dtype=torch.float64, device=dev),
                                   s=torch.zeros(n_pixels, dtype=torch.float64, device=dev),
@@ -2669,10 +2674,14 @@ class FitB:
         # the views' levels use each view's own rows: the likelihood's for its views, the extra rows for the others
         q = torch.where(live_v[v], w, extra.double() if extra is not None else torch.zeros_like(w))
         a, s, c = dg["a"].clone(), dg["s"].clone(), dg["c"].clone()
+        sr = dg["series"]                             # the levels' mean is held at 0 within each series
+        nS = int(sr.max()) + 1
+        group_sum = lambda x: torch.zeros(nS, dtype=torch.float64, device=dev).index_add_(0, sr, x)
+        n_live = group_sum(live_v.double()).clamp_min(1)
         if not dg["started"]:                         # start the views' levels at random values, centred and scaled
             gen = torch.Generator().manual_seed(DETECTOR_GAIN_SEED)
             a = torch.randn(nV, generator=gen, dtype=torch.float64).to(dev) * live_v
-            a = self._gain_gauge(a - a[live_v].mean() * live_v, None, live_v)[0]
+            a = self._gain_gauge(a - group_sum(a * live_v)[sr] / n_live[sr] * live_v, None, live_v)[0]
             dg["started"] = True
 
         def log_gain(a_, s_, c_):
@@ -2727,8 +2736,8 @@ class FitB:
             Hi = torch.linalg.inv(H)
             HG = (Hi @ Gv[..., None])[..., 0]
             hia = Hi[:, nT, nT] * live_v
-            mu_ = (float((HG[:, nT] * live_v).sum()) - float((a * live_v).sum())) / max(float(hia.sum()), MODEL_FLOOR)
-            dx = -(HG - mu_ * Hi[:, :, nT] * live_v[:, None])
+            mu_ = (group_sum(HG[:, nT] * live_v) - group_sum(a * live_v)) / group_sum(hia).clamp_min(MODEL_FLOOR)
+            dx = -(HG - mu_[sr][:, None] * Hi[:, :, nT] * live_v[:, None])
             for views, wt in ((live_v, w), (extra_v, q * extra_v[v])):     # separately: the extra rows move only
                 d_ = dx * views[:, None]                                    # their own views
                 a, s, c = search((a, s, c), lambda k: (a + k * d_[:, nT], s, c + k * d_[:, :nT]), wt)
