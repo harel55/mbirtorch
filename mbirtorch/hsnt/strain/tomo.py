@@ -545,13 +545,13 @@ class MultiProjector:
         ax = torch.arange(n, device=v.device, dtype=torch.float32) - c
         sh = torch.tensor(shift, device=v.device, dtype=torch.float32)
         src = v.permute(3, 0, 1, 2)[None]
-        parts = []
+        out = torch.empty_like(v, memory_format=torch.contiguous_format)    # (n, n, n, Q), filled a slab at a time
         for i0 in range(0, n, WARP_SLAB):                 # the sampling grid a slab of planes at a time (memory)
             P = torch.stack(torch.meshgrid(ax[i0:i0 + WARP_SLAB], ax, ax, indexing='ij'), -1)
             g = (2 * (P @ R.T + c - sh) / (n - 1) - 1).flip(-1)
-            parts.append(torch.nn.functional.grid_sample(src, g[None], mode='bilinear', padding_mode='zeros',
-                                                         align_corners=True)[0])
-        return torch.cat(parts, 1).permute(1, 2, 3, 0)
+            out[i0:i0 + WARP_SLAB] = torch.nn.functional.grid_sample(src, g[None], mode='bilinear', padding_mode='zeros',
+                                                                     align_corners=True)[0].permute(1, 2, 3, 0)
+        return out
 
     @staticmethod
     def _warp_adjoint(b, rot):
@@ -1093,9 +1093,9 @@ class TomoFit:
         # edge_level_range fixes the levels' range (set_level_grid). It is None by default: the range follows the strain.
         self.edge_level_range = None
         # low_memory=True makes the volume step use less GPU memory, for the largest grids. The step's result is the same
-        # to rounding, and it takes longer. _fwd and _back project the strain VOLUME_PROJ_CHANNELS channels at a time,
-        # and the prior's curvature weights are computed again each time they are used, one axis at a time, instead
-        # of being kept, and the 'fft' preconditioner's symbol is kept in host memory. It is False by default.
+        # to rounding, and it takes longer. The strain and the texture's coefficients are projected VOLUME_PROJ_CHANNELS
+        # channels at a time. The prior's curvature weights are computed again each time they are used, one axis at a
+        # time. The 'fft' preconditioner's symbol is kept in host memory. It is False by default.
         self.low_memory = False
         self.sync()
 
@@ -1210,20 +1210,22 @@ class TomoFit:
 
     def _texture_fwd(self, v, X):
         """Returns the projection (P, nc) of v (n, n, n) times each texture coefficient of X (on the texture's grid),
-        TEXTURE_PROJ_CHANNELS coefficients at a time, so that no array of all coefficients on the volume's grid is
-        made."""
+        TEXTURE_PROJ_CHANNELS coefficients at a time (VOLUME_PROJ_CHANNELS with low_memory), so that no array of all
+        coefficients on the volume's grid is made."""
         nc = X.shape[-1]; cols = []
-        for j0 in range(0, nc, TEXTURE_PROJ_CHANNELS):
-            Xj = X[..., j0:j0 + TEXTURE_PROJ_CHANNELS]
+        k = VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else TEXTURE_PROJ_CHANNELS
+        for j0 in range(0, nc, k):
+            Xj = X[..., j0:j0 + k]
             cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * self.texture_fine(Xj)))
         return torch.cat(cols, 1)
 
     def _texture_back(self, v, Y):
         """The adjoint of _texture_fwd (texture's grid): Y (P, nc) back-projected, times v, summed over each texture
-        block, TEXTURE_PROJ_CHANNELS coefficients at a time."""
+        block, TEXTURE_PROJ_CHANNELS coefficients at a time (VOLUME_PROJ_CHANNELS with low_memory)."""
         nc = Y.shape[-1]; parts = []
-        for j0 in range(0, nc, TEXTURE_PROJ_CHANNELS):
-            Yj = Y[:, j0:j0 + TEXTURE_PROJ_CHANNELS]
+        k = VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else TEXTURE_PROJ_CHANNELS
+        for j0 in range(0, nc, k):
+            Yj = Y[:, j0:j0 + k]
             parts.append(self._texture_coarse(self.proj.with_q(Yj.shape[-1]).back(Yj.contiguous()) * v[..., None]))
         return torch.cat(parts, -1)
 
@@ -2665,6 +2667,9 @@ class TomoFit:
             # the volumes, and a GPU's rounding can differ between processes).
             agree_(xV, xE)
             rz = agree_float(rz, V.device)
+            # The residual's size is kept as a number, and the solver's arrays are freed before the line search.
+            cg_plain = math.sqrt(float((rV ** 2).sum() + (rE ** 2).sum()) / max(float((bV ** 2).sum() + (bE ** 2).sum()), 1e-300))
+            rV = rE = zV = zE = dV = dE = hV = hE = None
             # The Newton decrement squared. bE = proj_E(-gE fE), and xE lies in proj_E's range, so bE . xE = -gE fE . xE.
             dec = agree_float(float(-(gV * free * xV).sum() + (bE * xE).sum()), V.device)
             l0 = self.loss(mask=mask)
@@ -2703,8 +2708,7 @@ class TomoFit:
             c = 2.0 * (l1 - 2.0 * lh + l0); b = (l1 - l0) - c
             self.last_line = dict(curvature_ratio=(2.0 * c / dec) if dec > 0 else None,
                                   cg_residual=math.sqrt(max(rz, 0.0) / rz0) if rz0 > 0 else None,
-                                  cg_plain_residual=math.sqrt(float((rV ** 2).sum() + (rE ** 2).sum())
-                                                              / max(float((bV ** 2).sum() + (bE ** 2).sum()), 1e-300)))
+                                  cg_plain_residual=cg_plain)
             if c > 0:
                 a_star = min(max(-b / (2.0 * c), LINE_ALPHA_RANGE[0]), LINE_ALPHA_RANGE[1])
                 if all(abs(a_star - k) > 1e-3 for k in tried):
