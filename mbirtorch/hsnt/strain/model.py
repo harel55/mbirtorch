@@ -431,6 +431,13 @@ DENSE_ROWS = 4096         # Hybrid2.spectra's exact dense sum takes this many ra
 WINDOW_SPLIT = True
 WINDOW_BULK_QUANTILE = 1e-3
 WINDOW_BULK_SAMPLE = 1_000_000   # the bulk's quantiles are taken over at most about this many rays (evenly spaced)
+# FitB.set_detector_gain: a detector response that drifts during the experiment, as a fixed detector pattern s times a
+# level a per view (the log gain of view v's pixel p is c[v, tile] + a[v] s[p]), fitted with the volume from the
+# transmission alone.
+DETECTOR_GAIN_ITERS = 10         # detector_gain_step: alternations of the pattern's and the views' Newton steps per call
+DETECTOR_GAIN_HALVINGS = 30      # ... a Newton step is halved at most this many times until the loss does not rise
+DETECTOR_GAIN_MIN_VIEWS = 3      # ... a pixel's pattern value is fitted only when the likelihood holds it in this many views
+DETECTOR_GAIN_SEED = 0           # ... the seed of the views' starting levels (the pattern's search starts from them)
 CGROUP_ROOT = "/sys/fs/cgroup"   # host_free_bytes reads the memory limits of the process's control groups below this.
 PROC_SELF_CGROUP = "/proc/self/cgroup"   # This file names the process's control groups.
 
@@ -2168,6 +2175,7 @@ class FitB:
         self.ray_view = None             # (rays,) each ray's view, for a view-dependent spectrum (cubic4)
         self.open_beam_obs = None        # the open beam's counts over the sample's at T = 1 (None: an exact open beam)
         self.shared_open_beam = None     # set_shared_open_beam: one measured open beam shared by every view
+        self.detector_gain = None        # set_detector_gain: a fitted detector gain per view and pixel
         self.eps_sd = None               # (rays, R) each ray's spread of strain along the beam (TomoFit.refresh_spread)
         # eps_k3 (rays, R) is each ray's third central moment of the strain along the beam, or None. TomoFit sets it with
         # edge_skew. The edges then carry edge_step's skew term.
@@ -2312,8 +2320,15 @@ class FitB:
         """T_chunk returns the transmission of the rays sl on the device where the fit computes: one row per detector
         pixel, so (rays / group, bins)."""
         sl = self._pixels(sl)
-        if self._t_default:
-            return self._T[sl]
+        x = self._T[sl] if self._t_default else self._T_stored(sl)
+        dg = getattr(self, "detector_gain", None)
+        if dg is not None:                   # the data over the detector gain (dose multiplies the counts by it)
+            x = (x.double() / dg["gain"][sl][:, None]).to(x.dtype)
+        return x
+
+    def _T_stored(self, sl):
+        """Returns the stored transmission of the detector pixels sl (rows of T) on the compute device, for T_chunk
+        outside the default storage."""
         ts = sl if isinstance(sl, slice) else sl.to(self._T.device)      # ray indices on T's own device
         x = self._fetch(sl) if self.t_prefetch else self._T[ts].to(self._device, non_blocking=True)
         if x.dtype != self._t_cdt:           # With float16 storage, the device converts the chunk after the copy.
@@ -2430,13 +2445,18 @@ class FitB:
     def _data_tensors(self):
         """_data_tensors returns the tensors that hold the data. The state key of the remembered data loss includes
         them. So a new tensor, or an in-place change of one, makes the remembered loss stale."""
-        return (self._T,) if self._t_default else (self._T, self._T_ratio)
+        data = (self._T,) if self._t_default else (self._T, self._T_ratio)
+        dg = getattr(self, "detector_gain", None)
+        return data if dg is None else data + (dg["gain"],)
 
     def dose(self, sl):
         """The counts per bin of the rays sl, (K,) or (Pc, K): zero for the rays left out by ray_mask. With a shared open
         beam, each ray's expected counts at T = 1 from the current estimate of its pixel's open beam."""
         ob = self.shared_open_beam
         d = self.M.d if ob is None else (ob["s"][sl, None] * ob["b"][ob["pix"][sl]]).to(self.M.d.dtype)
+        gain = self._ray_gain(sl)
+        if gain is not None:
+            d = (d if d.dim() == 2 else d[None, :]) * gain[:, None].to(d.dtype)
         if self.ray_weight is None:
             return d
         return (d if d.dim() == 2 else d[None, :]) * self.ray_weight[sl, None]
@@ -2536,6 +2556,202 @@ class FitB:
                 y = self.T_chunk(sl).double() * d
                 tot += float(xlogy(y, mu).sum())
         return 2 * all_sum_float(tot, self.device)
+
+    # -- a detector gain that drifts during the experiment (user 2026-12-06). The model transmission of view v's detector
+    # pixel p is multiplied by exp(c[v, tile(p)] + a[v] s[p]): a pattern s fixed on the detector, scaled by a level a per
+    # view, and a level c per view and detector tile. The object's shadow moves with the rotation and the pattern does
+    # not, which separates the pattern from the volume. The gains are kept in the data: the transmission is divided by
+    # the gain and the counts at T = 1 are multiplied by it, which leaves the Poisson likelihood exactly that of the
+    # model times the gain.
+    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None):
+        """Fit a detector gain that drifts during the experiment, from the transmission alone, with detector_gain_step.
+        view (rows of T,) long: each detector pixel's view; pixel (rows,) long: its place on the detector, the same for
+        every view and series (0 to n_pixels - 1); tile (n_pixels,) long: each place's detector tile, which has its own
+        level per view (None: one tile). extra_rows (rows,) bool marks rows outside the likelihood, such as held-out
+        views: their views get their own levels from their own rows, and the pattern is fitted without them. The gauge:
+        the pattern's mean over each tile is 0, the views' levels a have mean 0 and root mean square 1 over the views in
+        the likelihood, and the pattern's largest value is positive. The gain starts at 1. Not with a shared open beam
+        or open_beam_obs."""
+        self._detector_gain_check()
+        dev, rows = self.device, self._T.shape[0]
+        view = torch.as_tensor(view, device=dev, dtype=torch.long)
+        pixel = torch.as_tensor(pixel, device=dev, dtype=torch.long)
+        if view.shape != (rows,) or pixel.shape != (rows,):
+            raise ValueError(f"view and pixel need one entry per row of T ({rows})")
+        tile = (torch.zeros(n_pixels, dtype=torch.long, device=dev) if tile is None
+                else torch.as_tensor(tile, device=dev, dtype=torch.long))
+        extra = None if extra_rows is None else torch.as_tensor(extra_rows, device=dev).reshape(-1).bool()
+        G = getattr(self, "group", 1)
+        if extra is not None and extra.shape[0] == rows * G and G > 1:
+            extra = extra[::G]
+        n_tiles = int(tile.max()) + 1
+        self.detector_gain = dict(view=view, pixel=pixel, tile=tile, extra=extra, n_views=int(n_views),
+                                  n_pixels=int(n_pixels), n_tiles=n_tiles,
+                                  a=torch.zeros(n_views, dtype=torch.float64, device=dev),
+                                  s=torch.zeros(n_pixels, dtype=torch.float64, device=dev),
+                                  c=torch.zeros(n_views, n_tiles, dtype=torch.float64, device=dev),
+                                  gain=torch.ones(rows, dtype=torch.float64, device=dev), started=False)
+
+    def _detector_gain_check(self):
+        if self.shared_open_beam is not None:
+            raise NotImplementedError("the detector gain does not support a shared open beam")
+        if getattr(self, "open_beam_obs", None) is not None:
+            raise NotImplementedError("the detector gain does not support open_beam_obs (the negative-binomial likelihood)")
+
+    def _ray_gain(self, sl):
+        """Returns the detector gain of the rays sl (one per ray), or None without one."""
+        dg = getattr(self, "detector_gain", None)
+        if dg is None:
+            return None
+        g = dg["gain"][self._pixels(sl)]
+        G = getattr(self, "group", 1)
+        return g if G == 1 else g.repeat_interleave(G, 0)
+
+    def _gain_sums(self):
+        """Returns, per row of T, the counts Y (summed over the bins) and the model's counts M at gain 1, in float64."""
+        rows, G = self._T.shape[0], getattr(self, "group", 1)
+        Y = torch.zeros(rows, dtype=torch.float64, device=self.device); Mr = torch.zeros_like(Y)
+        d = self.M.d.double()
+        gain = self.detector_gain["gain"]
+        cache = self._state(self.g)
+        with torch.no_grad():
+            for sl in self.chunks():
+                r = self._pixels(sl)
+                mm = self.group_mean(self.mean(sl, cache=cache)[0]).double().clamp_min(MODEL_FLOOR)
+                Y[r] = (self.T_chunk(sl).double() * d).sum(1) * gain[r]
+                Mr[r] = (mm * d).sum(1)
+        return Y, Mr
+
+    def _row_weight(self):
+        """Returns each row's weight in the likelihood (rows of T,), float64."""
+        w = self.ray_weight
+        G = getattr(self, "group", 1)
+        if w is None:
+            return torch.ones(self._T.shape[0], dtype=torch.float64, device=self.device)
+        return (w[::G] if G > 1 else w).double()
+
+    def detector_gain_step(self, iters=DETECTOR_GAIN_ITERS):
+        """Fit the detector gain (set_detector_gain) to the data at the current state of the rest of the fit: iters
+        alternations of a Newton step on the pattern and one on the views' levels, each kept only when the negative
+        log-likelihood does not rise. Call it between the other steps, for example once per iteration. Returns a dict with
+        the decrease of the data loss (data_loss) and the largest log gain."""
+        self._detector_gain_check()
+        dg = self.detector_gain
+        dev, nV, nP, nT = self.device, dg["n_views"], dg["n_pixels"], dg["n_tiles"]
+        v, p = dg["view"], dg["pixel"]
+        t = dg["tile"][p]
+        vt = v * nT + t
+        Y, Mr = self._gain_sums()
+        w = self._row_weight()
+        live_rows = w > 0
+        views_per_pixel = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, live_rows.double())
+        live_v = torch.zeros(nV, dtype=torch.float64, device=dev).index_add_(0, v, live_rows.double())
+        all_sum(views_per_pixel); all_sum(live_v)
+        live_v = live_v > 0
+        if int(live_v.sum()) < DETECTOR_GAIN_MIN_VIEWS:
+            _warn_once(self, "detector_gain_views",
+                       f"The detector gain needs at least {DETECTOR_GAIN_MIN_VIEWS} views in the likelihood, and it has "
+                       f"{int(live_v.sum())}. So the gain stays as it is (1 at the start), and the fit is the same as "
+                       f"without it. Fit it with more views, or leave it off.")
+            return dict(loss_drop=0.0, max_abs_log_gain=float(dg["gain"].log().abs().max()))
+        ok_p = views_per_pixel >= DETECTOR_GAIN_MIN_VIEWS
+        few = int(((views_per_pixel > 0) & ~ok_p).sum())
+        if few:
+            _warn_once(self, "detector_gain_pixels",
+                       f"{few} detector pixels are in the likelihood in fewer than {DETECTOR_GAIN_MIN_VIEWS} views, so "
+                       f"their pattern value is held at 0: their rays get only their views' levels. The other pixels' "
+                       f"gains are fitted as usual. Fit more views to give these pixels a pattern value.")
+        extra = dg["extra"]
+        extra_v = torch.zeros(nV, dtype=torch.float64, device=dev)
+        if extra is not None:
+            extra_v.index_add_(0, v, extra.double()); all_sum(extra_v)
+        extra_v = (extra_v > 0) & ~live_v
+        # the views' levels use each view's own rows: the likelihood's for its views, the extra rows for the others
+        q = torch.where(live_v[v], w, extra.double() if extra is not None else torch.zeros_like(w))
+        a, s, c = dg["a"].clone(), dg["s"].clone(), dg["c"].clone()
+        if not dg["started"]:                         # start the views' levels at random values, centred and scaled
+            gen = torch.Generator().manual_seed(DETECTOR_GAIN_SEED)
+            a = torch.randn(nV, generator=gen, dtype=torch.float64).to(dev) * live_v
+            a = self._gain_gauge(a - a[live_v].mean() * live_v, None, live_v)[0]
+            dg["started"] = True
+
+        def log_gain(a_, s_, c_):
+            return c_.reshape(-1)[vt] + a_[v] * s_[p]
+
+        def nll(a_, s_, c_, wt):
+            ell = log_gain(a_, s_, c_)
+            return all_sum_float(float((wt * (torch.exp(ell) * Mr - Y * ell)).sum()), dev)
+
+        def parts(a_, s_, c_, wt):
+            mu = torch.exp(log_gain(a_, s_, c_)) * Mr
+            return wt * (mu - Y), wt * mu                     # the gradient and the Fisher information in the log gain
+
+        def search(old, new, wt):
+            """Returns the first of new(1), new(1/2), ... whose loss is not above old's, or old."""
+            f0 = nll(*old, wt)
+            for k in range(DETECTOR_GAIN_HALVINGS + 1):
+                trial = new(0.5 ** k)
+                if nll(*trial, wt) <= f0:
+                    return trial
+            return old
+
+        f_start = nll(a, s, c, w)
+        for _ in range(iters):
+            # the pattern: one value per pixel, its mean over each tile held at 0 (a multiplier per tile)
+            gr, fi = parts(a, s, c, w)
+            Gp = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, a[v] * gr)
+            Fp = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, a[v] ** 2 * fi)
+            all_sum(Gp); all_sum(Fp)
+            ok = ok_p & (Fp > 0)
+            inv = torch.where(ok, 1 / Fp.clamp_min(MODEL_FLOOR), torch.zeros_like(Fp))
+            tile = dg["tile"]
+            sums = lambda x: torch.zeros(nT, dtype=torch.float64, device=dev).index_add_(0, tile, x)
+            lam = (sums(Gp * inv) - sums(s * ok)) / sums(inv).clamp_min(MODEL_FLOOR)
+            ds = torch.where(ok, -(Gp - lam[tile]) * inv, torch.zeros_like(s))
+            a, s, c = search((a, s, c), lambda k: (a, s + k * ds, c), w)
+            # the views: each view's tile levels and its pattern level, the pattern levels' mean held at 0
+            gr, fi = parts(a, s, c, q)
+            sp = s[p]
+            H = torch.zeros(nV, nT + 1, nT + 1, dtype=torch.float64, device=dev)
+            Gv = torch.zeros(nV, nT + 1, dtype=torch.float64, device=dev)
+            Hf, Gf = H.reshape(nV, -1), Gv
+            Hf.index_put_((v, t * (nT + 1) + t), fi, accumulate=True)
+            Hf.index_put_((v, t * (nT + 1) + nT), sp * fi, accumulate=True)
+            Hf.index_put_((v, nT * (nT + 1) + t), sp * fi, accumulate=True)
+            Hf.index_put_((v, torch.full_like(v, nT * (nT + 1) + nT)), sp ** 2 * fi, accumulate=True)
+            Gf.index_put_((v, t), gr, accumulate=True)
+            Gf.index_put_((v, torch.full_like(v, nT)), sp * gr, accumulate=True)
+            all_sum(H); all_sum(Gv)
+            diag = torch.diagonal(H, dim1=1, dim2=2)
+            diag += (diag <= 0).double()                         # an empty tile or a zero pattern: no move
+            Hi = torch.linalg.inv(H)
+            HG = (Hi @ Gv[..., None])[..., 0]
+            hia = Hi[:, nT, nT] * live_v
+            mu_ = (float((HG[:, nT] * live_v).sum()) - float((a * live_v).sum())) / max(float(hia.sum()), MODEL_FLOOR)
+            dx = -(HG - mu_ * Hi[:, :, nT] * live_v[:, None])
+            for views, wt in ((live_v, w), (extra_v, q * extra_v[v])):     # separately: the extra rows move only
+                d_ = dx * views[:, None]                                    # their own views
+                a, s, c = search((a, s, c), lambda k: (a + k * d_[:, nT], s, c + k * d_[:, :nT]), wt)
+            a, s = self._gain_gauge(a, s, live_v)
+        f_end = nll(a, s, c, w)
+        dg["a"], dg["s"], dg["c"] = a, s, c
+        dg["gain"] = torch.exp(log_gain(a, s, c))              # a new tensor: the remembered data loss is stale
+        return dict(loss_drop=f_start - f_end, max_abs_log_gain=float(log_gain(a, s, c).abs().max()))
+
+    @staticmethod
+    def _gain_gauge(a, s, live_v):
+        """Returns the views' levels a scaled to root mean square 1 over the views in the likelihood, and the pattern s
+        scaled the other way, with the pattern's largest value positive. Their products are the same."""
+        k = float(torch.sqrt((a[live_v] ** 2).mean())) if bool(live_v.any()) else 0.0
+        if k <= 0:
+            return a, s
+        a = a / k
+        if s is None:
+            return a, s
+        s = s * k
+        if float(s[s.abs().argmax()]) < 0:
+            a, s = -a, -s
+        return a, s
 
     # -- the likelihood. With open_beam_obs set (the open beam's counts over the sample's at T = 1), the transmission was
     # divided by a measured open beam, whose counting noise makes each count's variance d m (1 + m / n): the residual

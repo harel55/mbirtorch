@@ -2450,6 +2450,12 @@ class TomoFit:
         finally:
             fit.ray_weight = w0
 
+    def detector_gain_step(self, iters=None):
+        """Fits the fit's detector gain (FitB.set_detector_gain) at the current volumes and global parameters, with
+        FitB.detector_gain_step (iters alternations, its default when None). Call it between the volume steps."""
+        self._sync_if_needed()
+        return self.fit.detector_gain_step() if iters is None else self.fit.detector_gain_step(iters)
+
     def _loss_and_rays(self, V, E):
         """Returns data_loss(V, E) and the ray maps (W, eps) that it projected from V and E."""
         W, eps = self.rays(V, E)
