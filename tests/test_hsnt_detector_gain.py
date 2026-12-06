@@ -44,13 +44,13 @@ def _truth():
     return V
 
 
-def _tomo(T, V):
-    """A TomoFit on the CPU with the transmission T (None: flat) that starts at the volume V."""
+def _tomo(T, V, **kw):
+    """A TomoFit on the CPU with the transmission T (None: flat) that starts at the volume V. kw goes to FitB."""
     M, g = _model()
     pr = MultiProjector(N, MOUNTS, 2, ror_mask=False)
     P = sum(pr.counts)
     T = torch.ones(P, M.K) if T is None else T.float()
-    fit = FitB(M, T, g, torch.ones(P, 1), torch.zeros(M.J, M.K), eps=torch.zeros(P, 1), chunk=400)
+    fit = FitB(M, T, g, torch.ones(P, 1), torch.zeros(M.J, M.K), eps=torch.zeros(P, 1), chunk=400, **kw)
     w = 2 * torch.rand(pr.V, 6, generator=torch.Generator().manual_seed(0)) - 1
     return TomoFit(fit, pr, V.clone(), torch.zeros(N, N, N, 1, 6), weights=w)
 
@@ -200,3 +200,36 @@ def test_unidentifiable_cases_warn():
         tf.detector_gain_step()
     assert any(issubclass(x.category, FallbackWarning) for x in w)
     assert float(tf.fit.detector_gain['s'][0]) == 0.0
+
+
+def test_host_storage_matches_default():
+    """With the transmission in host storage (t_storage 'host'), the gain step and the loss are those of the default
+    storage."""
+    m = _model_transmission()
+    T = m * torch.exp(_drift(m.shape[0]))[:, None]
+    a = _with_gain(_tomo(T, _truth()))
+    b = _with_gain(_tomo(T, _truth(), t_storage='host', t_prefetch=False))
+    for tf in (a, b):
+        tf.detector_gain_step()
+    assert torch.equal(a.fit.detector_gain['gain'], b.fit.detector_gain['gain'])
+    assert a.data_loss() == b.data_loss()
+
+
+def test_grouped_rays_match_one_ray_per_pixel():
+    """With transmission averaging (FitB.set_group) and alike rays in each pixel, the gain step and the loss are those of
+    one ray per pixel."""
+    G = 4
+    m = _model_transmission()
+    T = m * torch.exp(_drift(m.shape[0]))[:, None]
+    one = _with_gain(_tomo(T, _truth()))
+    one.sync()
+    M, g = _model()
+    P = T.shape[0]
+    grp = FitB(M, T.float(), g, one.fit.W[:, :1].clone(), torch.zeros(M.J, M.K), eps=one.fit.eps.clone(), chunk=400)
+    grp.set_group(G)
+    grp.W, grp.eps = one.fit.W.repeat_interleave(G, 0), one.fit.eps.repeat_interleave(G, 0)
+    view, pixel, tile, nv = _layout(P)
+    grp.set_detector_gain(view, pixel, nv, N * N, tile=tile)
+    a, b = one.fit.detector_gain_step(), grp.detector_gain_step()
+    assert torch.allclose(one.fit.detector_gain['gain'], grp.detector_gain['gain'], rtol=1e-6, atol=1e-8)
+    assert grp.data_loss() == pytest.approx(one.fit.data_loss(), rel=1e-6)
