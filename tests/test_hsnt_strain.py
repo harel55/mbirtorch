@@ -5209,3 +5209,23 @@ def _check_with_q_cache(tomo):
     (ua, da, Va, Ea), (ub, db, Vb, Eb) = out
     assert ua == ub and da == db
     assert torch.equal(Va, Vb) and torch.equal(Ea, Eb)
+
+
+def test_volume_step_time_parts():
+    """With time_parts on, volume_step records the seconds of its parts in last_volume_parts and gives the same step as
+    without it. It runs on one CPU thread, where two runs give the same step bit for bit."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    out = []
+    try:
+        for on in (False, True):
+            tf = _lean_tomo_fit(None, False)
+            tf.time_parts = on
+            tf.volume_step()
+            out.append((tf.V.clone(), tf.E.clone(), getattr(tf, 'last_volume_parts', None)))
+    finally:
+        torch.set_num_threads(threads)
+    assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+    parts = out[1][2]
+    assert {'spread', 'ray_system', 'gradient', 'preconditioner', 'cg', 'line_search'} <= set(parts)
+    assert all(v >= 0 for v in parts.values())

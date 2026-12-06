@@ -137,6 +137,7 @@ BOUND_CG_TOL = 1e-6             # ... the solves stop at this relative residual
 HARD_EQ_CG_ITERS = 2000         # hard_equilibrium: conjugate-gradient iterations of each projection's (L L^T) solve
 HARD_EQ_TOL = 1e-10             # ... and their tolerance on the residual norm, relative to the first
 CG_DEVICE_SCALARS = False       # volume_step: keep the conjugate gradients' step lengths on the GPU (TomoFit.cg_device_scalars)
+TIME_PARTS = False              # volume_step: time the step's parts into last_volume_parts (TomoFit.time_parts); waits for the GPU
 CG_CURVATURE_FLOOR = 1e-30      # volume_step's conjugate gradients: the smallest curvature d . H d a step length divides by
 EQ_COMPILE = False              # volume_step: compile the equilibrium prior's operator by torch.compile on a GPU
                                 # (TomoFit.eq_compile: unset or None takes this value, True compiles on any device, and False never)
@@ -2552,10 +2553,27 @@ class TomoFit:
         return self.data_loss(V, E) + self.prior(self.V if V is None else V, self.E if E is None else E, mask)
 
     # ---- the Gauss-Newton step
+    def _part(self, name=None):
+        """With time_parts on (TIME_PARTS), adds the seconds since the last call to last_volume_parts[name]; name None
+        starts a new step's record. It waits for the GPU first, so it slows the fit; leave it off except to profile."""
+        if not getattr(self, 'time_parts', TIME_PARTS):
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t = time.perf_counter()
+        if name is None:
+            self.last_volume_parts = {}
+        else:
+            self.last_volume_parts[name] = self.last_volume_parts.get(name, 0.0) + t - self._part_t
+        self._part_t = t
+
     def volume_step(self):
-        """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units)."""
+        """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units).
+        With time_parts on, last_volume_parts holds the seconds of the step's parts."""
+        self._part()
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
+        self._part('spread')
         fit, R, C = self.fit, self.R, self.C
         vb = int(getattr(self, 'volume_block', 1))
         bm = (lambda X: block_mean(X, vb)) if vb > 1 else (lambda X: X)
@@ -2572,6 +2590,7 @@ class TomoFit:
             for sl in fit.chunks():
                 G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
         fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))     # the deviance at this synced state
+        self._part('ray_system')
         G, F = G.float(), F.float()
         Ffull, F = F, F[:, :2 * R, :2 * R].contiguous()            # the preconditioners use the (W, U) part
         gT = G[:, 2 * R:] if self.anisotropic else None
@@ -2627,6 +2646,7 @@ class TomoFit:
                         and getattr(self, '_last_rel_step', 1.0) < EVIDENCE_SETTLE)
         probes_due = evidence_due or bool(getattr(self, '_uncertainty_probes', 0))
         bE = None
+        self._part('gradient')
         for _ in range(6):
             # A retry frees the last pass's preconditioner and solver arrays before it builds its own.
             prec = xV = xE = rV = rE = zV = zE = dV = dE = hV = hE = None
@@ -2640,6 +2660,7 @@ class TomoFit:
                 prec = lambda rV, rE, pE=dE_ * (1 + lam_): (rV / pV, rE / pE)
             if vb > 1:              # the volume part of the solve stays in the block-constant volumes
                 prec = lambda rV, rE, p0=prec: (lambda z: (bm(z[0]), z[1]))(p0(bm(rV), rE))
+            self._part('preconditioner')
             proj_E = self._mean_projector(V, fE, full=self.zero_mean_step == 'full') if self.zero_mean_step else (lambda X: X)
             H = H_full
             if self.zero_mean_step:                                                  # CG within the constraint's subspace
@@ -2661,6 +2682,7 @@ class TomoFit:
                 else:
                     self._run_probes(H, prec, proj_E, fE, cwts, evidence_due, Hd)
                 probes_due = False
+            self._part('probes')
             # The strain's right-hand side is the same in every pass, so it is made once and the gradient is freed.
             if bE is None:
                 bE = proj_E(-gE * fE); gE = None
@@ -2707,6 +2729,7 @@ class TomoFit:
             agree_(xV, xE)
             rz = agree_float(rz, V.device)
             # The residual's size is kept as a number, and the solver's arrays are freed before the line search.
+            self._part('cg')
             cg_plain = math.sqrt(float((rV ** 2).sum() + (rE ** 2).sum()) / max(float((bV ** 2).sum() + (bE ** 2).sum()), 1e-300))
             rV = rE = zV = zE = dV = dE = hV = hE = None
             # The Newton decrement squared. bE = proj_E(-gE fE), and xE lies in proj_E's range, so bE . xE = -gE fE . xE.
@@ -2780,6 +2803,7 @@ class TomoFit:
                 if min(v[0] for v in tried.values()) >= l0:
                     tried[(alpha, 0.0)] = at(alpha); keep_best(tried)
             (alpha, beta), chosen = min(tried.items(), key=lambda kv: kv[1][0])
+            self._part('line_search')
             if chosen[2] is None:
                 # keep_best dropped the chosen trial's volumes. That happens only if a trial replaced a better one under
                 # the same key, so the trial is made again.
@@ -2790,6 +2814,7 @@ class TomoFit:
                 chosen = (l_best, d1, Vn, En, None)
                 self.last_line['spread_check'] = f_
                 alpha, beta = alpha * (f_ or 0.0), beta * (f_ or 0.0)
+            self._part('spread_check')
             if l_best < l0:
                 self.last_line['alpha'] = alpha; self.last_line['beta'] = beta
                 self.last_step_se = self._step_se(alpha * alpha * dec)
