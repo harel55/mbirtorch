@@ -168,11 +168,11 @@ ANCHOR_STIFFNESS = 1e3          # the spectrum scale pin's weight, relative to t
 STACK_GAP = 2                    # empty slices between stacked volumes, so a fractional row offset cannot mix them
 
 
-def detector_directions(angles, n=16):
+def detector_directions(angles):
     """Per view, the detector channel displacement of a unit shift of the volume along its rows and along its columns:
-    (d_rows, d_cols), each (views,). Measured from the package projector with probe voxels, as beam_directions."""
+    (d_rows, d_cols), each (views,)."""
     from .geometry import beam_directions
-    nd = beam_directions(np.asarray(angles), n)                 # (views, 2): n = (-t_y, t_x), t the detector direction
+    nd = beam_directions(np.asarray(angles))                    # (views, 2): n = (-t_y, t_x), t the detector direction
     return -nd[:, 0], nd[:, 1]
 
 
@@ -492,10 +492,10 @@ class MultiProjector:
         about the grid's centre, by trilinear interpolation) and shifted by shift voxels (a measured mount). The whole
         part of the shift rolls the volume (wrapping around); the fractional part moves the detector instead (a
         channel offset per view and a row offset), so the volume is not resampled. The beam directions
-        (beam_geometry.series_weights) do not include rot. view_extra: per series, each view's own channel offset
+        (strain_weights) include rot. view_extra: per series, each view's own channel offset
         (detector channels; None means zeros), for a view that is shifted on the detector relative to the others.
         view_angle_extra: per series, each view's own angle offset (radians; None means zeros), for a view taken at a
-        slightly different angle than its metadata says. The strain's beam-direction weights keep the nominal angles.
+        slightly different angle than its metadata says. The strain's beam-direction weights (strain_weights) include it.
         one_model_views is passed to each series' Projector, and it is on by default. It applies only to views with
         their own channel offsets."""
         from .geometry import PERMS
@@ -570,10 +570,8 @@ class MultiProjector:
     @staticmethod
     def _rotation(rot, device):
         """The 3 x 3 rotation matrix (float32) for a rotation vector rot in degrees."""
-        w = torch.tensor(np.radians(rot), dtype=torch.float64)
-        th = float(w.norm()); k = w / max(th, 1e-30)
-        K = torch.tensor([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]], dtype=torch.float64)
-        return (torch.eye(3, dtype=torch.float64) + math.sin(th) * K + (1 - math.cos(th)) * K @ K).to(device, torch.float32)
+        from .geometry import rotation_matrix
+        return torch.as_tensor(rotation_matrix(rot)).to(device, torch.float32)
 
     @staticmethod
     def _warp(v, shift, rot):
@@ -660,6 +658,12 @@ class MultiProjector:
         p.set_geometry(self.offsets[s], vo, row)
         ax, ang = self.series[s]
         self.series[s] = ((perm, signs, tr[2], tr[3]), ang)
+
+    def strain_weights(self):
+        """(views, 6) weights of the strain components on each view's beam direction (geometry.series_weights), from
+        the current mounts and view angles."""
+        from .geometry import series_weights
+        return series_weights([(tr, p.angles) for tr, p in self.parts])
 
     def project_series(self, s, vols):
         """Series s's rays for the sample volumes."""
@@ -808,6 +812,10 @@ class FineProjector:
         """Set each view's own angle offset in series s (radians)."""
         self.view_angle_extra[s] = np.asarray(extra, float)
         self.inner.set_view_angles(s, self.view_angle_extra[s])
+
+    def strain_weights(self):
+        """(views, 6) weights of the strain components on each view's beam direction, as MultiProjector.strain_weights."""
+        return self.inner.strain_weights()
 
     def set_view_offsets(self, s, offsets):
         """Set each view's own channel offset in series s (detector pixels)."""
@@ -1010,6 +1018,9 @@ class TomoFit:
         # that the volume fractions keep the detector's resolution while the strain gets the finer grid. The grid
         # side must be a multiple of it. Only volume_step honours it. Off (1) by default.
         self.volume_block = 1
+        # spread_gradient: with edge_spread, the volume step's gradient includes how the rays' strain spread changes with
+        # the volumes (_spread_chain). On by default. Off holds the spread fixed in the gradient, as fits before 12-07 did.
+        self.spread_gradient = True
         # support=True: MONSTR's support prior in place of the weak strain ridge (strain held at 0 outside the sample)
         self.support = support
         self.R = fit.M.R
@@ -2604,11 +2615,19 @@ class TomoFit:
         G = torch.zeros(P, nc, device=fit.device, dtype=torch.float64)
         F = torch.zeros(P, nc, nc, device=fit.device, dtype=torch.float64)
         devs = []
+        spreads = [] if (getattr(self, 'spread_gradient', True) and getattr(self, 'edge_spread', False)
+                         and fit.eps_sd is not None) else None
         with torch.no_grad():
             for sl in fit.chunks():
-                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
+                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs, spread=spreads)
         fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))     # the deviance at this synced state
         self._part('ray_system')
+        spread_V = spread_E = None
+        if spreads and spreads[0] is not None:
+            with torch.no_grad():
+                spread_V, spread_E = self._spread_chain(torch.cat(spreads, 0), G)
+            del spreads
+            self._part('spread_gradient')
         G, F = G.float(), F.float()
         Ffull, F = F, F[:, :2 * R, :2 * R].contiguous()            # the preconditioners use the (W, U) part
         gT = G[:, 2 * R:] if self.anisotropic else None
@@ -2618,7 +2637,9 @@ class TomoFit:
         bGW, bGU = self._back(G[:, :R], G[:, R:2 * R], gT)
         self._wts = wts = self._dens_wts(V)
         gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
-        del bGW
+        if spread_V is not None:
+            gV = gV + spread_V
+        del bGW, spread_V
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared). Each
         # back projection takes only its own channels.
         dWW = torch.diagonal(F[:, :R, :R], dim1=1, dim2=2); dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
@@ -2629,7 +2650,9 @@ class TomoFit:
             self.set_prior_scale(V[..., None] ** 2 * bUU)                         # once, at the first volume step
         swts = self._strain_wts(E)                                                     # the prior's gradient weights
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
-        del bGU, swts
+        if spread_E is not None:
+            gE = gE + spread_E
+        del bGU, swts, spread_E
         cwts = self._strain_wts(E, curvature=True)                                     # the curvature's weights
         free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
         fE = self.support_mask().expand_as(E) & (not self.hold_strain)              # strain free inside the support
@@ -2861,6 +2884,40 @@ class TomoFit:
             self.damp *= 10
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _spread_chain(self, gs, G):
+        """The data loss's gradient through the rays' strain spread (edge_spread), for volume_step. gs (rays, R) is the
+        gradient with respect to fit.eps_sd. Each ray's spread is sqrt(acc2 / W - eps^2), with acc2 the projection of
+        V (sum_c w_c E_c)^2 (refresh_spread) and eps = U / W. The parts through W and U are added to G's columns
+        (rays, 2R) in place, and the part through acc2 is returned as the volumes' gradients (gV, gE). Without it, the
+        fit's fixed point is not a stationary point of its loss. With edge_skew, the third cumulant is held fixed."""
+        fit, R, C = self.fit, self.R, self.C
+        W, eps, sd = fit.W.double(), fit.eps[:, :R].double(), fit.eps_sd.double()
+        live = (W > EPS_W_MIN) & (sd > 0)
+        Wc = W.clamp_min(EPS_W_MIN)
+        gv = torch.where(live, gs / (2 * sd).clamp_min(1e-30), torch.zeros_like(gs))        # d loss / d sd^2
+        m2 = sd ** 2 + eps ** 2
+        G[:, :R] += gv * (2 * eps ** 2 - m2) / Wc
+        G[:, R:2 * R] += gv * (-2 * eps / Wc)
+        gA = (gv / Wc).to(self.V.dtype)                                                    # d loss / d acc2
+        del gv, m2, live, Wc, W, eps, sd
+        V, E, P = self.V, self.E, gA.shape[0]
+        iu, mult = _spread_monomials(C, 2)
+        per = max(1, (VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else self.proj.Q) // R)
+        gV, gE = torch.zeros_like(V), torch.zeros_like(E)
+        for j0 in range(0, len(iu), per):
+            js = range(j0, min(j0 + per, len(iu)))
+            ww = torch.stack([_weight_product(self.w_ray, iu[j], mult[j]) for j in js], -1)             # (rays, k)
+            B = self.proj.with_q(R * len(js)).back((gA[:, :, None] * ww[:, None, :]).reshape(P, -1).contiguous())
+            B = B.reshape(*V.shape[:3], R, len(js))
+            del ww
+            for k, j in enumerate(js):
+                c, d = iu[j]; b = B[..., k]
+                gV += b * E[..., c] * E[..., d]
+                gE[..., c] += V * b * E[..., d]
+                gE[..., d] += V * b * E[..., c]
+            del B
+        return gV, gE
 
     def _spread_check(self, V, E, Vn, En, l0, mask):
         """The volume step's line search holds the rays' strain spread (edge_spread) at the step's start, so a move that
@@ -3254,6 +3311,7 @@ class TomoFit:
                 for k, dk in zip(names, alpha * d):
                     th[k] += float(dk)
                 put(s_, th)
+            self.refresh_weights()                             # the beam directions follow the mounts' rotations
         mounts = lambda: [dict(shift=list(tr[2]), rot=list(tr[3]), offset=proj.offsets[k]) for k, (tr, _) in enumerate(proj.parts)]
         for alpha in (1.0, 0.5, 0.25):
             apply(alpha); self.sync()
@@ -3333,6 +3391,7 @@ class TomoFit:
             for s_, x0, d in steps:
                 for j, (_, put, _, _) in enumerate(params):
                     put(s_, x0[j] + alpha * d[:, j])
+            self.refresh_weights()                             # the beam directions follow the view angles
         result = lambda: dict(offsets=[np.asarray(proj.view_extra[k], float).tolist() for k in range(len(proj.parts))],
                               angles=[np.asarray(proj.view_angle_extra[k], float).tolist() for k in range(len(proj.parts))]
                               if angles else None)
@@ -3452,6 +3511,15 @@ class TomoFit:
     def _view_weights(self):
         """Returns each view's weights on the strain components (views, C)."""
         return self.w_ray[::self._rays_per_view()]
+
+    def refresh_weights(self):
+        """Sets each ray's weights on the strain components from the projector's current mounts and view angles
+        (strain_weights). The mount step and the per-view step call it after they move the geometry. It does nothing
+        for a projector without strain_weights or for a strain with other than 6 components."""
+        if self.C != 6 or not hasattr(self.proj, 'strain_weights'):
+            return
+        w = torch.as_tensor(self.proj.strain_weights(), device=self.w_ray.device, dtype=self.w_ray.dtype)
+        self.w_ray = w.repeat_interleave(self.w_ray.shape[0] // w.shape[0], 0)
 
     def set_level_grid(self, E=None):
         """Sets the strain levels of the edge_levels model from the strain E (n, n, n, R, C), the current strain by
@@ -4760,7 +4828,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            density_prior='qggmrf', voxel_scale=1.0, kernel_values=None, traction=True,
            smooth_sd=STRAIN_SMOOTH2_SD, mask_method='median', mask_freeze=True, fraction=False, normalize=True, free_lattice=True,
            strain_prior='qggmrf', smooth_order=2,
-           eq_stencil='corner',
+           eq_stencil='corner', ray_dose=None,
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
            tables=None, height_sd=HEIGHT_PRIOR_SD, dec=None, t_storage=T_STORAGE_AUTO, t_dtype=None,
@@ -4787,6 +4855,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     density_smooth adds the density smoothness prior. weights (views, C) select the strain model (None: a scalar
     dilation; beam_geometry tensor weights: the strain tensor) and elastic the equilibrium prior (see TomoFit).
     ray_mask (rays,) bool leaves the rays where it is False out of the reconstruction and the likelihood (FitB).
+    ray_dose (rays,): each ray's dose relative to d (FitB.set_ray_dose), for series with different exposures; None for 1.
     kernel_values: the Ikeda-Carpenter resolution kernel's 8 parameters (model.Hybrid2) from a calibration (for
     example on a Ni cylinder), held fixed; None fits the kernel from the warm start's estimate. traction: traction-free faces in the
     equilibrium prior (TomoFit; on by default); smooth_sd: the strain smoothness prior's standard deviation (None: no smoothness prior);
@@ -5007,6 +5076,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     V = x.clamp_min(0)
     fit = FitB(M, T_fit, g, Wr, torch.zeros(M.J, M.K, device=device), eps=torch.zeros_like(Wr), chunk=chunk, inflation=inflation,
                ray_mask=ray_mask, **t_kw)
+    if ray_dose is not None:
+        fit.set_ray_dose(ray_dose)
     _apply_fit_options(fit, fit_options)
     fit.ray_index = ray_index                         # the global ray indices, for the global step's ray subset
     if fit.t_half_info is None:

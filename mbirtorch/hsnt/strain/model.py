@@ -1897,12 +1897,13 @@ class Hybrid2:
         smooth = c[0] * nbs + c[1] * x + self.B.double() @ s_
         return self._ray_spectrum(g, r, eps, views, sd, x, smooth, with_da=True, plan=None if plan is None else plan[r])
 
-    def spectra_de(self, g, eps, r, views=None, sd=None, plan=None):
+    def spectra_de(self, g, eps, r, views=None, sd=None, plan=None, with_sd=False):
         """Returns material r's per-ray spectra (Pc, Kf) and their derivatives (Pc, Kf) with respect to each ray's
         strain along the beam, eps[:, r], and with respect to its mean trace, eps[:, R + r], in closed form. The third
         value is None when eps has no trace columns. The function returns None when the windowed sum does not apply (see
         _ray_spectrum). Use it in place of forward-mode differentiation of spectra (FitB.closed_form_strain). plan has
-        the same meaning as in spectra."""
+        the same meaning as in spectra. with_sd=True adds a fourth value: the derivative with respect to each ray's
+        strain spread sd[:, r] (None without a spread)."""
         if self.dense_spectra:
             return None
         sl = self.slices[r]
@@ -1910,13 +1911,14 @@ class Hybrid2:
         c = g[sl["c"][0]:sl["c"][1]]; s_ = g[sl["s"][0]:sl["s"][1]]
         nbs = self.nb_shape[r] if getattr(self, "nb_shape", None) is not None and self.nb_shape[r] is not None else 1.0
         smooth = c[0] * nbs + c[1] * x + self.B.double() @ s_
-        return self._ray_spectrum(g, r, eps, views, sd, x, smooth, plan=None if plan is None else plan[r], with_de=True)
+        out = self._ray_spectrum(g, r, eps, views, sd, x, smooth, plan=None if plan is None else plan[r], with_de=True)
+        return out if out is None or with_sd else out[:3]
 
     def _strain_slopes(self, r, eps, e, q, Bq, BqA, A, off, w3, step, shape0, fac, lw, h, t, valid, idx, x, where,
                        k3=None, BqA6=None, A6=None):
         """Returns the derivatives (Pc, Kf) of material r's windowed spectrum (_ray_spectrum) with respect to each ray's
-        strain along the beam and with respect to its mean trace. The second derivative is None unless eps carries the
-        traces in columns R..2R. Each edge's lattice strain is alpha eps + beta tau (Hybrid2.set_dec), and without
+        strain along the beam, with respect to its mean trace and with respect to its strain spread (FitB.eps_sd). The
+        second derivative is None unless eps carries the traces in columns R..2R. The third is None without a spread. Each edge's lattice strain is alpha eps + beta tau (Hybrid2.set_dec), and without
         set_dec it is eps. A unit of lattice strain moves the edge by e, its unstrained position. That changes 1 / edge
         below the window. Within the window it moves the edge step, the step's spread and the slope term. The texture
         factor does not depend on the strain. The other arguments are _ray_spectrum's parts, with the names used there.
@@ -1959,7 +1961,18 @@ class Hybrid2:
                 win = dwin * cd[None, :, None]
                 d = d.index_add(1, idx.reshape(-1), win.reshape(win.shape[0], -1))
                 out.append((x * x).to(dt)[None, :] * d)
-            return out[0], (out[1] if len(out) > 1 else None)
+            d_sd = None
+            if w3 is not None:
+                # Each edge's spread is ee af times the ray's strain spread (_edge_spread), so a unit of the ray's spread
+                # widens the edge by ee af = af / q. Only the edge step depends on the spread.
+                dw = (coefs[0].detach().to(dt)[None, :] / qd.to(dt))[:, :, None]
+                win = s_w * dw * shape0.detach()
+                if fac is not None:
+                    win = win * fac.detach()
+                win = (h.detach().to(dt)[None, :, None] * win) * valid.to(dt)[None]
+                d_sd = torch.zeros(win.shape[0], x.shape[0], device=win.device, dtype=dt)
+                d_sd = (x * x).to(dt)[None, :] * d_sd.index_add(1, idx.reshape(-1), win.reshape(win.shape[0], -1))
+            return out[0], (out[1] if len(out) > 1 else None), d_sd
 
     def edge_terms(self, g, eps, r, sd=None):
         """Material r's edge terms under per-pixel dilations eps (Pc, R): (Pc, n_edges, Kf) in the model's dtype, each the
@@ -2215,6 +2228,7 @@ class FitB:
         self.inflation = float(inflation)
         self.eps = None if eps is None else eps.clone()
         self.ray_view = None             # (rays,) each ray's view, for a view-dependent spectrum (cubic4)
+        self.ray_dose = None             # (rays,) each ray's dose relative to M.d (set_ray_dose), or None for 1
         self.open_beam_obs = None        # the open beam's counts over the sample's at T = 1 (None: an exact open beam)
         self.shared_open_beam = None     # set_shared_open_beam: one measured open beam shared by every view
         self.detector_gain = None        # set_detector_gain: a fitted detector gain per view and pixel
@@ -2475,6 +2489,8 @@ class FitB:
         self.group = G
         if self.ray_view is not None:
             self.ray_view = self.ray_view.repeat_interleave(G, 0)
+        if self.ray_dose is not None:
+            self.ray_dose = self.ray_dose.repeat_interleave(G, 0)
         self._ray_weight = None if w is None else w.repeat_interleave(G, 0)
         self.eps_sd = None; self.eps_k3 = None; self.tex_Q = None
         self._fisher_sel = None; self._kept = None; self._pending = None; self._data_memo = None
@@ -2489,7 +2505,8 @@ class FitB:
         them. So a new tensor, or an in-place change of one, makes the remembered loss stale."""
         data = (self._T,) if self._t_default else (self._T, self._T_ratio)
         dg = getattr(self, "detector_gain", None)
-        return data if dg is None else data + (dg["gain"],)
+        data = data if dg is None else data + (dg["gain"],)
+        return data if self.ray_dose is None else data + (self.ray_dose,)
 
     def dose(self, sl):
         """The counts per bin of the rays sl, (K,) or (Pc, K): zero for the rays left out by ray_mask. With a shared open
@@ -2499,6 +2516,8 @@ class FitB:
         gain = self._ray_gain(sl)
         if gain is not None:
             d = (d if d.dim() == 2 else d[None, :]) * gain[:, None].to(d.dtype)
+        if self.ray_dose is not None:
+            d = (d if d.dim() == 2 else d[None, :]) * self.ray_dose[sl, None].to(d.dtype)
         if self.ray_weight is None:
             return d
         return (d if d.dim() == 2 else d[None, :]) * self.ray_weight[sl, None]
@@ -2518,6 +2537,8 @@ class FitB:
         sample counts over exposure x open beam."""
         if getattr(self, "group", 1) > 1:
             raise NotImplementedError("a shared open beam is not supported with transmission averaging (group > 1)")
+        if self.ray_dose is not None:
+            raise ValueError("a shared open beam gives each ray its exposure: use it without set_ray_dose")
         dev = self.device
         O = torch.as_tensor(open_beam, device=dev, dtype=torch.float64)
         pix = torch.as_tensor(pixel, device=dev, dtype=torch.long)
@@ -2532,6 +2553,16 @@ class FitB:
         all_sum(S_sum)                                  # with the rays split over processes, every process's views
         self.shared_open_beam = dict(O=O, pix=pix, s=s_, S_sum=S_sum, b=O.clone())
         self.refresh_open_beam()
+
+    def set_ray_dose(self, scale):
+        """Give each ray its own dose: scale (rays,) times the model's dose per bin M.d. Use it when the rays come from
+        series with different exposures, so that each ray's weight in the likelihood follows its own counts. A shared
+        open beam already gives each ray its own exposure, so it does not take this."""
+        if self.shared_open_beam is not None:
+            raise ValueError("set_ray_dose: a shared open beam already gives each ray its exposure")
+        self.ray_dose = torch.as_tensor(scale, device=self.device, dtype=torch.float64)
+        assert self.ray_dose.shape == (self.P,), (self.ray_dose.shape, self.P)
+        self._fisher_sel = None; self._kept = None; self._pending = None; self._data_memo = None
 
     def set_ray_mask(self, ray_mask):
         """Change the rays in the likelihood during a fit to those where ray_mask (rays,) bool is True (None: every
@@ -3489,16 +3520,20 @@ class FitB:
             if self.eps is not None:
                 self.eps[sl] = V[:, R:]
 
-    def ray_system(self, sl, cache, deviance=None):
+    def ray_system(self, sl, cache, deviance=None, spread=None):
         """Gradient (Pc, 2R) and Fisher information (Pc, 2R, 2R) of the deviance of the rays sl with respect to
         (W, U), where U = W * eps is the projected strain (the ray's mean strain times its projected density). Used by
         a tomographic fit, where W and U are projections of volumes. Needs per-ray strain (eps not None). deviance: a
         list to which the rays' deviance at the current state is appended (it costs nothing extra here). The value is
-        a Python float, or a 0-dim tensor on the device with lean_syncs (_chunk_total)."""
+        a Python float, or a 0-dim tensor on the device with lean_syncs (_chunk_total). spread: a list to which the
+        gradient (Pc, R) of the deviance with respect to each ray's strain spread (eps_sd) is appended, or None."""
         M = self.M
-        Jac, m = self.ray_jacobian(sl, cache)
+        Jac, m, *Js = self.ray_jacobian(sl, cache, with_sd=spread is not None)
         mm = m.clamp_min(1e-12); T = self.T_chunk(sl)
-        grad = torch.einsum('pk,pkn->pn', self.residual(sl, T, mm), Jac).double()
+        res = self.residual(sl, T, mm)
+        if spread is not None:
+            spread.append(None if Js[0] is None else torch.einsum('pk,pkn->pn', res, Js[0]).double())
+        grad = torch.einsum('pk,pkn->pn', res, Jac).double()
         F = torch.einsum('pk,pka,pkb->pab', self.weight(sl, mm), Jac, Jac).double()
         if deviance is not None:
             deviance.append(self._chunk_total(self.deviance_sum(sl, m, T)))
@@ -3569,13 +3604,15 @@ class FitB:
         gp, Hp = self.penalty_system(idx)
         return G, Fw, C, gg + gp, Fg + Hp
 
-    def ray_jacobian(self, sl, cache):
+    def ray_jacobian(self, sl, cache, with_sd=False):
         """d m / d (W, U) of the rays sl, (Pc, K, 2R), and the mean m (Pc, K). With each ray's mean trace in eps's columns
         R..2R (elastic anisotropy, Hybrid2.set_dec): d m / d (W, U, U_tr), (Pc, K, 3R), U_tr the projected trace.
-        With closed_form_strain, the strain derivatives come in closed form (_ray_jacobian_closed)."""
+        With closed_form_strain, the strain derivatives come in closed form (_ray_jacobian_closed). with_sd=True adds
+        a third value: d m / d eps_sd, (Pc, K, R), the derivative with respect to each ray's strain spread, or None
+        without a spread."""
         M = self.M; R = M.R
         if getattr(self, "closed_form_strain", False):
-            closed = self._ray_jacobian_closed(sl, cache)
+            closed = self._ray_jacobian_closed(sl, cache, with_sd)
             if closed is not None:
                 return closed
             if M.shape_model in VIEW_TEXTURES and not M.dense_spectra:     # A ray of the chunk is at CUBIC4_FLOOR.
@@ -3607,13 +3644,28 @@ class FitB:
                 cols_t.append(-s * M.apply_band(E * dmt, Rb))
             cols_w.append(-s * M.apply_band(E * colw, Rb) - torch.einsum('jk,pj,j->pk', self.f, beta, kap[:, r]))
             cols_u.append(-s * M.apply_band(E * dmu, Rb))
-        return torch.stack(cols_w + cols_u + cols_t, 2), m
+        out = (torch.stack(cols_w + cols_u + cols_t, 2), m)
+        if not with_sd:
+            return out
+        sd = self._sd(sl)
+        if sd is None:
+            return out + (None,)
+        k3 = sd[1] if isinstance(sd, tuple) else None
+        sd0 = (sd[0] if isinstance(sd, tuple) else sd).double()
+        spec_sd = lambda s_: M.spectra(self.g, eps, self._views(sl), self._spectra_tex(self.g), s_ if k3 is None else (s_, k3),
+                                       plan=plan)
+        cols_s = []
+        for r in range(R):
+            tg = torch.zeros_like(sd0); tg[:, r] = 1
+            _, dms = torch.func.jvp(spec_sd, (sd0,), (tg,))
+            cols_s.append(-s * M.apply_band(E * (W[:, r:r + 1] * dms[:, r]).to(M.dt), Rb))   # X = sum_r W_r mu_r
+        return out + (torch.stack(cols_s, 2),)
 
-    def _ray_jacobian_closed(self, sl, cache):
+    def _ray_jacobian_closed(self, sl, cache, with_sd=False):
         """This is ray_jacobian with the strain derivatives in closed form (Hybrid2.spectra_de). One evaluation of each
         material's spectra gives the derivatives and the mean. The function returns None when a material of the chunk
         needs the dense sum (a ray at CUBIC4_FLOOR). ray_jacobian then uses forward-mode differentiation, as by
-        default."""
+        default. with_sd adds d m / d eps_sd, as in ray_jacobian."""
         M = self.M; R = M.R
         W = self.W[sl]; eps = self.eps[sl]
         plan = self.window_plan(sl, self.g, self.eps)
@@ -3621,15 +3673,15 @@ class FitB:
         parts = []
         with torch.no_grad():
             for r in range(R):
-                p = M.spectra_de(self.g, eps, r, views, sd, plan=plan)
+                p = M.spectra_de(self.g, eps, r, views, sd, plan=plan, with_sd=True)
                 if p is None:
                     return None
                 parts.append(p)
         m, E, n, beta, s = self.mean(sl, cache=cache, spectra=torch.stack([p[0] for p in parts], 1))
         _, Rb, kap = cache
         packed = eps.shape[1] == 2 * R                                                # each ray's mean trace in R..2R
-        cols_w, cols_u, cols_t = [], [], []
-        for r, (mu_r, dmu, dmt) in enumerate(parts):
+        cols_w, cols_u, cols_t, cols_s = [], [], [], []
+        for r, (mu_r, dmu, dmt, dms) in enumerate(parts):
             # the same columns as ray_jacobian: dX/dW_r (U, Ut fixed) = mu_r - eps_r mu_r' - tau_r mu_r^t'
             colw = mu_r - eps[:, r:r + 1] * dmu
             if packed:
@@ -3637,7 +3689,10 @@ class FitB:
                 cols_t.append(-s * M.apply_band(E * dmt, Rb))
             cols_w.append(-s * M.apply_band(E * colw, Rb) - torch.einsum('jk,pj,j->pk', self.f, beta, kap[:, r]))
             cols_u.append(-s * M.apply_band(E * dmu, Rb))
-        return torch.stack(cols_w + cols_u + cols_t, 2), m
+            if with_sd and dms is not None:
+                cols_s.append(-s * M.apply_band(E * (W[:, r:r + 1].to(dms.dtype) * dms), Rb))   # X = sum_r W_r mu_r
+        out = (torch.stack(cols_w + cols_u + cols_t, 2), m)
+        return out if not with_sd else out + (torch.stack(cols_s, 2) if cols_s else None,)
 
     def texture_curve(self, sl, r, eps=None, terms=None, fac=None, order=0):
         """Material r's derivative of the spectrum with respect to a ray's mean texture term A = sum_j Y_j cbar_j,

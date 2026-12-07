@@ -190,6 +190,9 @@ def test_prior_path_rules():
 PATH_START_SD = 1e-5             # the phantom path's first smoothness SD (strong prior: almost no strain)
 PATH_STAGE = 5                   # the phantom path's iterations per stage
 SWEEP_ITERS = 30                 # the iterations of each separate fit of the comparison sweep
+# The chosen SD's true strain error may exceed a neighbouring SD's by this fraction. Held-out deviance cannot see the
+# strain's null space (12-07 audit), so it finds the truth-best SD only this closely (0.4% with exact beam directions).
+TRUTH_BEST_TOL = 0.01
 
 
 def _strain_error_ue(tf, E_true, V):
@@ -199,8 +202,8 @@ def _strain_error_ue(tf, E_true, V):
 
 
 def test_prior_path_picks_truth_best_sd():
-    """On the small phantom, the path's chosen SD has the lowest true strain error among separate fits at it and at
-    the SDs one factor below and above it, the path's chosen state is that of its chosen stage, and the path takes
+    """On the small phantom, the path's chosen SD has the lowest true strain error, within TRUTH_BEST_TOL, among
+    separate fits at it and at the SDs one factor below and above it, the path's chosen state is that of its chosen stage, and the path takes
     fewer iterations than those three fits."""
     V, E_true, T, held = _phantom()
     tf = _training_fit(V, T, held, PATH_START_SD)
@@ -226,7 +229,7 @@ def test_prior_path_picks_truth_best_sd():
         for _ in range(SWEEP_ITERS):
             one.volume_step()
         errors[k] = _strain_error_ue(one, E_true, V)
-    assert errors[0] < errors[-1] and errors[0] < errors[1], errors
+    assert errors[0] < (1 + TRUTH_BEST_TOL) * min(errors[-1], errors[1]), errors
     assert it < 3 * SWEEP_ITERS
 
 

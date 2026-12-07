@@ -1,33 +1,26 @@
 """Beam directions of the package's parallel-beam projector, for strain tomography (the longitudinal ray transform:
 a ray measures n . eps . n, n its direction). Volumes are (rows y, cols x, slices z) with the rotation axis along z.
 
-beam_directions(angles) finds n = (n_x, n_y) for each view numerically, from where two off-centre voxels land on
-the detector: a voxel at x projects at the channel offset x t_x, one at y at y t_y, with t the in-plane detector
-direction; n is t turned by 90 degrees (its sign does not matter, since n . eps . n is even in n).
-view_weights(angles) gives the weights of the six strain components (xx, yy, zz, xy, yz, xz; tensor shears)."""
+beam_directions(angles) gives n = (n_x, n_y) for each view. The sign of n does not matter, since n . eps . n is even
+in n. view_weights(angles) gives the weights of the six strain components (xx, yy, zz, xy, yz, xz; tensor shears)."""
 import numpy as np
-import torch
-
-OFFSET = 4                                  # voxels from the centre for the probe voxels
 
 
-def beam_directions(angles, n=16):
-    import mbirtorch
-    model = mbirtorch.ParallelBeamModel((len(angles), 1, n), np.asarray(angles))
-    c = n // 2
-    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-    t = []
-    for dy, dx in ((0, OFFSET), (OFFSET, 0)):
-        v = torch.zeros(n, n, 1, device=dev); v[c + dy, c + dx, 0] = 1.0
-        v0 = torch.zeros(n, n, 1, device=dev); v0[c, c, 0] = 1.0
-        s = model.forward_project(v, output_sharded=True)[:, 0, :].double()
-        s0 = model.forward_project(v0, output_sharded=True)[:, 0, :].double()
-        ch = torch.arange(n, device=s.device, dtype=torch.float64)
-        t.append(((s * ch).sum(1) / s.sum(1) - (s0 * ch).sum(1) / s0.sum(1)) / OFFSET)
-    tx, ty = t                                              # the detector direction's x and y parts
-    norm = torch.sqrt(tx ** 2 + ty ** 2)
-    tx, ty = tx / norm, ty / norm
-    return torch.stack([-ty, tx], 1).cpu().numpy()          # n = t turned by 90 degrees
+def beam_directions(angles):
+    """(views, 2) beam directions n = (along cols, along rows) of the package's parallel-beam projector, for view
+    angles in radians. The direction is exact: n = (sin a, cos a). The test test_beam_directions_match_projector checks
+    it against the projector."""
+    a = np.asarray(angles, dtype=np.float64)
+    return np.stack([np.sin(a), np.cos(a)], 1)
+
+
+def rotation_matrix(rot):
+    """The 3 x 3 rotation matrix (float64) for a rotation vector rot in degrees, about the axes (rows, cols, slices)."""
+    w = np.radians(np.asarray(rot, dtype=np.float64))
+    th = float(np.linalg.norm(w))
+    k = w / max(th, 1e-30)
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + np.sin(th) * K + (1 - np.cos(th)) * K @ K
 
 
 def view_weights(angles):
@@ -54,15 +47,24 @@ PERMS = dict(z=(0, 1, 2), x=(2, 0, 1), y=(1, 2, 0))
 def series_weights(series):
     """(total views, 6) strain-component weights for a list of (axis, angles): each view's beam direction, found in its
     series' frame (beam_directions: n' = (along cols, along rows)), mapped to the sample's (x, y, z) components. axis is
-    a PERMS key or a measured mount (perm, signs, shift) as in tomo_hybrid.MultiProjector."""
+    a PERMS key or a measured mount (perm, signs, shift[, rot]) as in tomo.MultiProjector. The direction includes the
+    mount's rotation rot."""
     out = []
     dim_to_xyz = {0: 1, 1: 0, 2: 2}                     # sample volume dims (rows y, cols x, slices z) -> x, y, z index
     for axis, angles in series:
-        perm, signs = (PERMS[axis], (1, 1, 1)) if isinstance(axis, str) else (tuple(axis[0]), tuple(axis[1]))
+        if isinstance(axis, str):
+            perm, signs, rot = PERMS[axis], (1, 1, 1), (0.0, 0.0, 0.0)
+        else:
+            perm, signs = tuple(axis[0]), tuple(axis[1])
+            rot = tuple(axis[3]) if len(axis) > 3 else (0.0, 0.0, 0.0)
         nd = beam_directions(angles)                    # (views, 2): components along the series' cols and rows
+        d = np.stack([nd[:, 1], nd[:, 0], np.zeros(len(nd))], 1)    # in the series' (rows, cols, slices)
+        # The rotated series volume at a point P is the unrotated one at R P (MultiProjector._warp), so a ray along d
+        # runs along R d before the rotation.
+        u = d @ rotation_matrix(rot).T
         n3 = np.zeros((len(nd), 3))
-        n3[:, dim_to_xyz[perm[1]]] = signs[1] * nd[:, 0]   # the series' cols are sample dim perm[1] (flipped if < 0)
-        n3[:, dim_to_xyz[perm[0]]] = signs[0] * nd[:, 1]   # its rows are sample dim perm[0]
+        for i in range(3):                              # series dim i is sample dim perm[i], flipped where signs < 0
+            n3[:, dim_to_xyz[perm[i]]] = signs[i] * u[:, i]
         nx, ny, nz = n3.T
         out.append(np.stack([nx * nx, ny * ny, nz * nz, 2 * nx * ny, 2 * ny * nz, 2 * nx * nz], 1))
     return np.concatenate(out)
