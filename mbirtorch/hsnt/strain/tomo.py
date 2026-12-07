@@ -2567,6 +2567,24 @@ class TomoFit:
             self.last_volume_parts[name] = self.last_volume_parts.get(name, 0.0) + t - self._part_t
         self._part_t = t
 
+    def _timed(self, name, f):
+        """With time_parts on, returns f wrapped so that each call adds its seconds to last_volume_parts[name]. The
+        conjugate-gradient solves use it to time their operator and their preconditioner, so those entries overlap
+        the 'cg' and 'probes' parts. Without time_parts it returns f."""
+        if not getattr(self, 'time_parts', TIME_PARTS):
+            return f
+
+        def g(*args):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t = time.perf_counter()
+            out = f(*args)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.last_volume_parts[name] = self.last_volume_parts.get(name, 0.0) + time.perf_counter() - t
+            return out
+        return g
+
     def volume_step(self):
         """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units).
         With time_parts on, last_volume_parts holds the seconds of the step's parts."""
@@ -2634,12 +2652,16 @@ class TomoFit:
             bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)
             return bW + (E * bU).sum(-1), V[..., None] * bU
 
+        H_data = self._timed('cg_data', H_data)
+
         def H_full(xV, xE):
             hV, hE = H_data(xV, xE)
             if self.hold_strain:                       # the strain's rows are held, so their priors' products are left out
                 return (hV + self.dens_lap(xV, wts)) * free, torch.zeros_like(hE)
             return ((hV + self.dens_lap(xV, wts)) * free,
                     (hE + 2 * self.lam_E * xE * self._scale_E() + self.strain_lap(xE, cwts) + eq(xE)) * fE)
+
+        H_full = self._timed('cg_operator', H_full)
 
         evidence_due = (getattr(self, 'prior_scaling', 'fixed') == 'evidence'
                         and getattr(self, '_volume_steps', 0) - getattr(self, '_last_evidence_step', 0) >= getattr(self, 'evidence_every', EVIDENCE_EVERY)
@@ -2661,6 +2683,7 @@ class TomoFit:
             if vb > 1:              # the volume part of the solve stays in the block-constant volumes
                 prec = lambda rV, rE, p0=prec: (lambda z: (bm(z[0]), z[1]))(p0(bm(rV), rE))
             self._part('preconditioner')
+            prec = self._timed('cg_preconditioner', prec)
             proj_E = self._mean_projector(V, fE, full=self.zero_mean_step == 'full') if self.zero_mean_step else (lambda X: X)
             H = H_full
             if self.zero_mean_step:                                                  # CG within the constraint's subspace

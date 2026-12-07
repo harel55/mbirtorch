@@ -1190,13 +1190,16 @@ class WindowPlan:
     window_split) holds the chunk's rays whose edges reach beyond the window, as a long tensor of row indices, or None.
     rows_in holds the other rows, and order puts the rows of the two evaluations (rows_in first) back in place.
     dense_out is True when rows_out also holds rays that could reach CUBIC4_FLOOR (FitB's floor_split). The rows_out
-    then take the sum over every bin."""
-    __slots__ = ("width", "floor", "start", "rows_in", "rows_out", "order", "dense_out")
+    then take the sum over every bin. full is True when the window covers every fine bin, so that no part of the sum is
+    taken in closed form below the window. Rays that could reach CUBIC4_FLOOR use it, and it keeps their derivatives
+    in closed form."""
+    __slots__ = ("width", "floor", "start", "rows_in", "rows_out", "order", "dense_out", "full")
 
-    def __init__(self, width=None, floor=None, start=None, rows_in=None, rows_out=None, order=None, dense_out=False):
+    def __init__(self, width=None, floor=None, start=None, rows_in=None, rows_out=None, order=None, dense_out=False,
+                 full=False):
         self.width, self.floor, self.start = width, floor, start
         self.rows_in, self.rows_out, self.order = rows_in, rows_out, order
-        self.dense_out = dense_out
+        self.dense_out, self.full = dense_out, full
 
 
 def _rows(x, idx):
@@ -1605,26 +1608,22 @@ class Hybrid2:
         k0, k1 = self._window_bins(lo_e, hi_e, wd, self.f0)
         return (k1 - k0).max()
 
-    def _dense_rows(self, g, r, eps, views, sd, with_da=False, with_de=False):
-        """Returns what _ray_spectrum returns for material r and the rays eps, computed by spectra without a plan, so
-        that rays whose texture factor could reach CUBIC4_FLOOR take the sum over every bin. The derivatives (with_da,
-        with_de) are taken by forward-mode differentiation. FitB's floor_split uses it for those rays of a chunk."""
-        spec = lambda gg, ee: self.spectra(gg, ee, views, sd=sd)[:, r]
-        if with_da:
-            tg = torch.zeros_like(g); tg[self.slices[r]["a"]] = 1
-            mu, dmu = torch.func.jvp(lambda gg: spec(gg, eps), (g,), (tg,))
-            return mu.to(self.dt), dmu.to(self.dt)
-        if with_de:
-            e64 = eps.double()
-
-            def slope(col):
-                t_ = torch.zeros_like(e64); t_[:, col] = 1
-                return torch.func.jvp(lambda ee: spec(g, ee), (e64,), (t_,))
-
-            mu, dmu = slope(r)
-            dmt = slope(self.R + r)[1].to(self.dt) if eps.shape[1] == 2 * self.R else None
-            return mu.to(self.dt), dmu.to(self.dt), dmt
-        return spec(g, eps).to(self.dt)
+    def _full_rows(self, g, r, eps, views, sd, x, smooth, with_da=False, with_de=False):
+        """Returns what _ray_spectrum returns for material r and the rays eps, with a window over every fine bin, so
+        that rays whose texture factor could reach CUBIC4_FLOOR take the sum over every bin. Their derivatives (with_da,
+        with_de) stay in closed form. The rays are taken DENSE_ROWS at a time, as in spectra's dense sum. FitB's
+        floor_split uses it for those rays of a chunk."""
+        self.floor_dense_rays += eps.shape[0]
+        full = WindowPlan(self.Kf, False, full=True)
+        parts = [self._ray_spectrum(g, r, eps[i:i + DENSE_ROWS], _row_part(views, i, i + DENSE_ROWS),
+                                    _row_part(sd, i, i + DENSE_ROWS), x, smooth, with_da, full, with_de)
+                 for i in range(0, eps.shape[0], DENSE_ROWS)]
+        if len(parts) == 1:
+            return parts[0]
+        if torch.is_tensor(parts[0]):
+            return torch.cat(parts, 0)
+        return tuple(None if parts[0][k] is None else torch.cat([q[k] for q in parts], 0)
+                     for k in range(len(parts[0])))
 
     def _ray_spectrum(self, g, r, eps, views, sd, x, smooth, with_da=False, plan=None, with_de=False):
         """Material r's spectra (Pc, Kf) under per-ray dilations eps, equal to spectra's per-edge sum but without
@@ -1645,8 +1644,8 @@ class Hybrid2:
             a = self._ray_spectrum(g, r, eps[plan.rows_in], _rows(views, plan.rows_in), _rows(sd, plan.rows_in), x,
                                    smooth, with_da, WindowPlan(plan.width, plan.floor, plan.start), with_de)
             if plan.dense_out:                         # FitB.floor_split: the rows beyond the window or near the floor
-                b = self._dense_rows(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out),
-                                     with_da, with_de)
+                b = self._full_rows(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out),
+                                    x, smooth, with_da, with_de)
             else:
                 b = self._ray_spectrum(g, r, eps[plan.rows_out], _rows(views, plan.rows_out), _rows(sd, plan.rows_out),
                                        x, smooth, with_da, WindowPlan(None, plan.floor, None), with_de)
@@ -1678,7 +1677,11 @@ class Hybrid2:
             return self._ray_spectrum_shared(g, r, eps, e, e_r, ee, width, k3, A, A6, p4, p6, x, smooth, plan, with_de)
         with torch.no_grad():
             f0 = float(self.lamf[0]) if plan is None else self.f0; Kf = self.Kf
-            k0, k1 = self._window_bins(*self._edge_extent(e, ee, width), f0)
+            if plan is not None and plan.full:                    # every fine bin is in the window
+                k0 = torch.zeros(e.shape[0], dtype=torch.long, device=e.device)
+                k1 = torch.full_like(k0, Kf)
+            else:
+                k0, k1 = self._window_bins(*self._edge_extent(e, ee, width), f0)
             if plan is None or plan.width is None:
                 wb = max(int((k1 - k0).max()), 1)
             else:

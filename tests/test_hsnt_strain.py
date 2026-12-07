@@ -5250,8 +5250,8 @@ def _check_with_q_cache(tomo):
 
 
 def test_volume_step_time_parts():
-    """With time_parts on, volume_step records the seconds of its parts in last_volume_parts and gives the same step as
-    without it. It runs on one CPU thread, where two runs give the same step bit for bit."""
+    """With time_parts on, volume_step records the seconds of its parts in last_volume_parts, the solve's operator and
+    preconditioner among them, and gives the same step as without it. It runs on one CPU thread, where two runs give the same step bit for bit."""
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     out = []
@@ -5266,4 +5266,6 @@ def test_volume_step_time_parts():
     assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
     parts = out[1][2]
     assert {'spread', 'ray_system', 'gradient', 'preconditioner', 'cg', 'line_search'} <= set(parts)
+    assert {'cg_data', 'cg_operator', 'cg_preconditioner'} <= set(parts)       # the solve's operator and preconditioner
+    assert parts['cg_data'] <= parts['cg_operator'] <= parts['cg']
     assert all(v >= 0 for v in parts.values())
