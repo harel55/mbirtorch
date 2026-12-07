@@ -333,6 +333,9 @@ FISHER_RAYS_SEED = 0             # This seed places each sampled ray within its 
 # A chunk of the global step's Fisher passes holds FitB.chunk / GLOBAL_CHUNK_SHARE rays, and at least GLOBAL_CHUNK_MIN.
 GLOBAL_CHUNK_SHARE = 4
 GLOBAL_CHUNK_MIN = 64
+# A chunk also holds fewer rays when its Jacobian, one column per free global parameter over the fine and the data
+# bins, would pass GLOBAL_JAC_GB. Per-view parameters (the detector gain) make the columns many at full resolution.
+GLOBAL_JAC_GB = 4
 MODEL_FLOOR = 1e-12              # The global Fisher passes clamp the model from below at this value.
 P4_MIN = -3.0 / 7.0                # the smallest value of the Legendre polynomial P4 (at x^2 = 3/7)
 CUBIC4_FLOOR = 0.05              # cubic4: the smallest texture factor (a truncated expansion can go negative)
@@ -4233,7 +4236,7 @@ class FitB:
                     return M.texture_factor(torch.cat([g0[:x0], xx, g0[x1:]]), r)
                 J = torch.func.jacfwd(fac)(g0[x0:x1])                                   # (views, edges, Kf, x params)
                 dtex.append([J[..., k].to(M.dt) for k in range(x1 - x0)])
-        P = self.P; gch = self.global_chunk(); dev = 0.0
+        P = self.P; gch = self.global_chunk(len(idx)); dev = 0.0
         for sl in [slice(i, min(i + gch, P)) for i in range(0, P, gch)]:
             Jg, m = self.global_jacobian(sl, cache, idx, dmu, dRb, dtex)
             mm = m.clamp_min(MODEL_FLOOR); T = self.T_chunk(sl)
@@ -4255,12 +4258,18 @@ class FitB:
             grad += gpen.detach()[idx]; F += Hpen.detach()
         return grad, F
 
-    def global_chunk(self):
+    def global_chunk(self, n_params=None):
         """Returns the number of rays per chunk of the global step's Fisher passes (global_system, subset_fisher):
-        global_chunk_rays when it is set, else chunk / GLOBAL_CHUNK_SHARE and at least GLOBAL_CHUNK_MIN."""
+        global_chunk_rays when it is set, else chunk / GLOBAL_CHUNK_SHARE and at least GLOBAL_CHUNK_MIN. With
+        n_params, the number of parameters whose Jacobian columns the chunk holds, the chunk is cut so that those
+        columns stay within GLOBAL_JAC_GB. The sums are the same, taken in more chunks."""
         rays = getattr(self, "global_chunk_rays", None)
         G = getattr(self, "group", 1)
         rays = int(rays) if rays is not None else max(GLOBAL_CHUNK_MIN, self.chunk // GLOBAL_CHUNK_SHARE)
+        if n_params:
+            M = self.M
+            per_ray = n_params * (M.Kf + M.K) * torch.empty((), dtype=M.dt).element_size()
+            rays = min(rays, int(GLOBAL_JAC_GB * 2 ** 30 // per_ray))
         return max(G, rays // G * G)               # whole detector pixels
 
     def band_grad(self, d_band):
@@ -4403,7 +4412,7 @@ class FitB:
         if asked < 1:
             raise ValueError(f"fisher_rays must be a positive number of rays or {FISHER_RAYS_AUTO!r}, not {self.fisher_rays!r}")
         G = getattr(self, "group", 1)
-        gch = self.global_chunk()
+        gch = self.global_chunk(n_params)
         key = (asked, self.P, gch)
         kept = self._fisher_sel
         if kept is not None and kept[0] == key and kept[1].match([self.ray_weight]):

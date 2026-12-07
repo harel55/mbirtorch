@@ -987,6 +987,23 @@ def test_global_grad_matches_global_system():
     assert torch.allclose(g1, g2, rtol=1e-6, atol=1e-8 * float(g1.abs().max()))
 
 
+
+def test_global_chunk_jacobian_budget(monkeypatch):
+    """With many free global parameters, global_chunk cuts the rays per chunk so that the Jacobian stays within
+    GLOBAL_JAC_GB, and global_system's gradient and Fisher information are the same as in larger chunks, to rounding."""
+    from mbirtorch.hsnt.strain import model as mdl
+    fit = _small_fit()
+    M = fit.M
+    idx = [i for i in range(M.n_global) if float(M.ub[i]) > float(M.lb[i])]
+    g1, F1 = fit.global_system(idx)
+    big = fit.global_chunk()
+    per_ray = len(idx) * (M.Kf + M.K) * 8
+    monkeypatch.setattr(mdl, 'GLOBAL_JAC_GB', 3 * per_ray / 2 ** 30)       # room for 3 rays
+    assert fit.global_chunk(len(idx)) == max(getattr(fit, 'group', 1), 3 // getattr(fit, 'group', 1) * getattr(fit, 'group', 1)) < big
+    g2, F2 = fit.global_system(idx)
+    assert torch.allclose(g1, g2, rtol=1e-9, atol=1e-12 * float(g1.abs().max()))
+    assert torch.allclose(F1, F2, rtol=1e-9, atol=1e-12 * float(F1.abs().max()))
+
 def test_kernel_moves_on_fisher_steps():
     """With fisher_every > 1 and a free resolution kernel, the kernel moves on every global step while its moves are
     large, and afterwards only on the steps that recompute the Fisher information; the loss never rises."""
