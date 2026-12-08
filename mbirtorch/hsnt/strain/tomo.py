@@ -62,6 +62,9 @@ QGGMRF_FLOOR_REL = 1e-7         # The q-GGMRF priors raise each absolute differe
 DENSITY_SMOOTH_REL = 0.2        # the density smoothness prior's standard deviation per neighbour difference, as a
                                 # fraction of the material's typical density inside the sample (warm-up volume)
 CG_ITERS = 30                   # conjugate-gradient iterations per volume step
+PULL_CG_ITERS = 400             # pull map: the most conjugate-gradient iterations of each term's solve ...
+PULL_CG_TOL = 1e-6              # ... which stops when its preconditioned residual falls below this, relative to the first
+PULL_TERMS = ('data', 'density', 'ridge', 'smoothness', 'equilibrium', 'traction')   # the pull map's terms
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
 TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
@@ -1104,6 +1107,7 @@ class TomoFit:
         # hold_strain=True keeps the strain where it is (the volume steps move the density only), e.g. for the first
         # iterations, so the spectrum and the density settle before the strain is fitted
         self.hold_strain = False
+        self.pull_request = False        # True: the next volume step also computes the pull map (last_pull)
         # hold_volume=True keeps the volume fractions where they are (the volume steps move the strain only), e.g. to
         # test how much of a strain error comes from errors in the volume fractions
         self.hold_volume = False
@@ -1830,15 +1834,16 @@ class TomoFit:
         assert kind in ('sampling', 'posterior'), kind
         self._uncertainty_probes = int(n_probes); self.uncertainty_kind = kind; self.uncertainty_block = int(block)
 
-    def _cg_solve(self, H, prec, bV, bE, iters):
-        """Preconditioned conjugate gradients for H x = b (the volume step's operator), from zero. last_cg_residual
+    def _cg_solve(self, H, prec, bV, bE, iters, tol=0.0):
+        """Preconditioned conjugate gradients for H x = b (the volume step's operator), from zero, for at most iters
+        iterations, stopping when the preconditioned residual falls below tol relative to the first. last_cg_residual
         records the final preconditioned residual relative to the first."""
         xV, xE = torch.zeros_like(bV), torch.zeros_like(bE)
         rV, rE = bV.clone(), bE.clone()
         zV, zE = prec(rV, rE); dV, dE = zV.clone(), zE.clone()
         rz = float((rV * zV).sum() + (rE * zE).sum()); rz0 = max(rz, 1e-300)
         for _ in range(iters):
-            if not rz > 0:                       # also NaN
+            if not rz > 0 or rz <= tol * tol * rz0:          # also NaN
                 break
             hV, hE = H(dV, dE)
             a = rz / max(float((dV * hV).sum() + (dE * hE).sum()), 1e-300)
@@ -2596,6 +2601,42 @@ class TomoFit:
             return out
         return g
 
+    def _pull_gradients(self, E, swts, eq, mask):
+        """Returns the strain gradients of the priors at E for the pull map, as {term: [None, gradient]}: the
+        ridge, the smoothness prior, and the equilibrium prior split into its divergence part and its traction part.
+        eq is the volume step's equilibrium operator on mask."""
+        out = {'ridge': [None, 2 * self.lam_E * E * self._scale_E()], 'smoothness': [None, self.strain_lap(E, swts)]}
+        full = eq(self._elastic(E))
+        if self.elastic is None or not self.traction:
+            out['equilibrium'], out['traction'] = [None, full], [None, torch.zeros_like(E)]
+            return out
+        self.traction = False                     # the residual without the face tractions is the divergence alone
+        try:
+            r, back = torch.func.vjp(lambda Y: self._eq_residual(Y, mask), self._elastic(E))
+            div = self.eq_w * back(r)[0]
+        finally:
+            self.traction = True
+        out['equilibrium'], out['traction'] = [None, div], [None, full - div]
+        return out
+
+    def _pull_steps(self, pulls, H, prec, lam_, dV_, dE_, free, fE, proj_E):
+        """Solves the volume step's damped Gauss-Newton system once for each term's gradient (PULL_CG_ITERS and
+        PULL_CG_TOL). The solves are linear in the gradient, so the terms' steps add up to the step of the full
+        gradient, up to the solves' residuals. The entry 'total' is that step, solved from the summed gradient, as a
+        check. Returns {term: dict(V=step, E=step, cg_residual=...)} on the host."""
+        Hd = lambda xV, xE: (lambda h: (h[0] + lam_ * dV_ * xV, h[1] + lam_ * dE_ * xE))(H(xV, xE))
+        zero = lambda g, like: g if g is not None else torch.zeros_like(like)
+        pulls = dict(pulls, total=[sum(zero(pulls[k][0], dV_) for k in PULL_TERMS),
+                                   sum(zero(pulls[k][1], dE_) for k in PULL_TERMS)])
+        out = {}
+        for k in PULL_TERMS + ('total',):
+            gV_, gE_ = pulls[k]
+            bV = -(gV_ if gV_ is not None else torch.zeros_like(dV_)) * free
+            bE = proj_E(-(gE_ if gE_ is not None else torch.zeros_like(dE_)) * fE)
+            xV, xE = self._cg_solve(Hd, prec, bV, bE, PULL_CG_ITERS, PULL_CG_TOL)
+            out[k] = dict(V=xV.cpu(), E=xE.cpu(), cg_residual=self.last_cg_residual)
+        return out
+
     def volume_step(self):
         """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units).
         With time_parts on, last_volume_parts holds the seconds of the step's parts."""
@@ -2640,6 +2681,11 @@ class TomoFit:
         if spread_V is not None:
             gV = gV + spread_V
         del bGW, spread_V
+        pulls = None
+        if self.pull_request:                                    # the gradient's parts in V (the rest hold V)
+            dens_ = self.dens_lap(V, wts)
+            pulls = {'data': [gV - dens_, None], 'density': [dens_, None]}
+            del dens_
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared). Each
         # back projection takes only its own channels.
         dWW = torch.diagonal(F[:, :R, :R], dim1=1, dim2=2); dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
@@ -2652,6 +2698,9 @@ class TomoFit:
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(self._elastic(E))
         if spread_E is not None:
             gE = gE + spread_E
+        if pulls is not None:                                    # the gradient's parts in E
+            pulls.update(self._pull_gradients(E, swts, eq, mask))
+            pulls['data'][1] = gE - sum(pulls[k][1] for k in PULL_TERMS[2:])
         del bGU, swts, spread_E
         cwts = self._strain_wts(E, curvature=True)                                     # the curvature's weights
         free = self._free_density(V, bm(gV)) & (not getattr(self, 'hold_volume', False))  # V's active bounds held
@@ -2729,6 +2778,9 @@ class TomoFit:
                     self._run_probes(H, prec, proj_E, fE, cwts, evidence_due, Hd)
                 probes_due = False
             self._part('probes')
+            if pulls is not None:                  # the first pass, before the step moves the state
+                self.last_pull = self._pull_steps(pulls, H, prec, lam_, dV_, dE_, free, fE, proj_E)
+                pulls = None; self.pull_request = False
             # The strain's right-hand side is the same in every pass, so it is made once and the gradient is freed.
             if bE is None:
                 bE = proj_E(-gE * fE); gE = None

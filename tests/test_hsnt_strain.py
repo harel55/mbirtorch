@@ -5304,3 +5304,29 @@ def test_volume_step_time_parts():
     assert {'cg_data', 'cg_operator', 'cg_preconditioner'} <= set(parts)       # the solve's operator and preconditioner
     assert parts['cg_data'] <= parts['cg_operator'] <= parts['cg']
     assert all(v >= 0 for v in parts.values())
+
+
+PULL_SUM_RTOL = 1e-3                   # the terms' steps add up to the total step to this relative size
+STEP_RERUN_ATOL = 1e-4                 # two runs of one volume step on the CPU differ by about 2e-5 in V (thread order)
+
+
+def test_the_pull_map_splits_the_step_by_term():
+    """With pull_request, a volume step also gives each term's step at the start state (last_pull). The terms' steps
+    add up to the step of the summed gradient, the request is used once, and the step itself is unchanged up to the
+    differences between two runs of one step."""
+    from mbirtorch.hsnt.strain.tomo import PULL_TERMS
+    a, b = _volume_step_fit(), _volume_step_fit()
+    for t in (a, b):
+        t.traction = True
+    a.pull_request = True
+    a.volume_step()
+    b.volume_step()
+    p = a.last_pull
+    assert set(p) == set(PULL_TERMS) | {'total'} and not a.pull_request
+    for part in ('V', 'E'):
+        tot = p['total'][part]
+        assert float((sum(p[k][part] for k in PULL_TERMS) - tot).norm()) <= PULL_SUM_RTOL * float(tot.norm())
+    for k in ('data', 'smoothness', 'equilibrium', 'traction'):
+        assert float(p[k]['E'].norm()) > 0, k
+    torch.testing.assert_close(a.E, b.E, atol=STEP_RERUN_ATOL, rtol=0)
+    torch.testing.assert_close(a.V, b.V, atol=STEP_RERUN_ATOL, rtol=0)
