@@ -5036,6 +5036,24 @@ def test_set_scale_anchor_targets():
     assert k_ == k and torch.allclose(targets, mu1, rtol=1e-12) and float(weight) > 0
 
 
+def test_set_scale_anchor_uses_the_spectrum_parameters_on_the_ray_subset(monkeypatch):
+    """With a view-dependent texture, set_scale_anchor takes its stiffness from the ray subset's Fisher information of
+    the spectrum parameters, without the texture coefficients, so its cost does not grow with the texture block or
+    the number of rays."""
+    from mbirtorch.hsnt.strain.tomo import set_scale_anchor
+    from mbirtorch.hsnt.strain.model import FISHER_RAYS_AUTO
+    fit = _small_fit_cubic4()
+    fit.fisher_rays = FISHER_RAYS_AUTO                     # the default, which _small_fit_cubic4's speedups turn off
+    M = fit.M
+    texture = set(range(*M.slices[0]["x"]))
+    asked = []
+    full = fit.subset_fisher
+    monkeypatch.setattr(fit, "subset_fisher", lambda idx, **kw: asked.append(list(idx)) or full(idx, **kw))
+    set_scale_anchor(fit, torch.ones(3, 3, 3, M.R, dtype=torch.float64))
+    assert len(asked) == 1 and asked[0] and not texture & set(asked[0])
+    assert float(fit.scale_anchor[2]) > 0
+
+
 SPLIT_OUTLIER_RAYS = (3, 21, 22, 38)   # test_window_split: rays given a far strain and a wide spread (chunks 0, 1, 2)
 SPLIT_OUTLIER_SPREAD = 5e-3            # their strain spread along the beam
 SPLIT_TEST_QUANTILE = 0.12             # the bulk's quantile in that test (40 rays: the four are beyond it)

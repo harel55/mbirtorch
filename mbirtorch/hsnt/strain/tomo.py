@@ -4795,7 +4795,9 @@ INIT_SPECTRA_RESOLUTION = (0.005, 0.0)   # warmup with init_spectra: the kernel'
 def set_scale_anchor(fit, V, targets=None):
     """Pins each material's spectrum at the fine grid's middle (index Kf // 2) with a stiff quadratic term (FitB's
     scale_anchor), which removes the scale that volume fractions and spectra otherwise trade. Its stiffness is
-    ANCHOR_STIFFNESS times the largest diagonal entry of the spectrum parameters' Fisher information. targets (R,)
+    ANCHOR_STIFFNESS times the largest diagonal entry of the spectrum parameters' Fisher information, from the global
+    step's ray subset (fisher_rays). With a view-dependent texture, the texture coefficients are not among those
+    parameters. targets (R,)
     gives the pinned values. None keeps each spectrum's current value. With targets, each material's spectrum is first
     moved onto its target and its volume fractions in V (n, n, n, R) are divided by the same factor
     (FitB.rescale_material), so the predicted data are unchanged. Returns the rescaled V. The fit's ray maps are not
@@ -4816,8 +4818,10 @@ def set_scale_anchor(fit, V, targets=None):
                 V[..., r] = V[..., r] / factor
             now = M.spectra(fit.g)[:, k].clone()
     fit.scale_anchor = (k, now, 0.0)
-    idx = [i for i in range(M.n_global) if float(M.ub[i]) > float(M.lb[i]) and not (M.res_sl[0] <= i < M.res_sl[1])]
-    _, F0 = fit.global_system(idx)
+    texture = {i for sl in M.slices for i in range(*sl["x"])} if M.shape_model in VIEW_TEXTURES else set()
+    idx = [i for i in range(M.n_global) if float(M.ub[i]) > float(M.lb[i]) and not (M.res_sl[0] <= i < M.res_sl[1])
+           and i not in texture]
+    F0 = fit.subset_fisher(idx) if fit.fisher_rays else fit.global_system(idx)[1]
     fit.scale_anchor = (k, now, ANCHOR_STIFFNESS * float(torch.diagonal(F0).max()))
     return V
 
