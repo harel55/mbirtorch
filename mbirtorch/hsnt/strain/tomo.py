@@ -221,6 +221,49 @@ def _elastic_profile(maps, before, t0):
                 elastic_share=sec / step if step > 0 else 0.0)
 
 
+INC_AXIS = (1, 0, 2)            # incompatibility: the volume axis of the x, y and z directions (volume axes are y, x, z)
+INC_PAIRS = ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (0, 2))   # the tensor entry of each strain component (COMPONENTS)
+
+
+def _shift_zero(a, k, ax):
+    """a shifted by k places toward lower indices along axis ax (out[i] = a[i + k]), with zeros where i + k leaves
+    the grid."""
+    out = torch.zeros_like(a)
+    n = a.shape[ax]
+    if k < n:
+        out.narrow(ax, 0, n - k).copy_(a.narrow(ax, k, n - k))
+    return out
+
+
+def incompatibility(e, mask):
+    """The incompatibility inc(e) = curl curl e of a strain e (n, n, n, 6; COMPONENTS order, tensor shears) per voxel,
+    (n, n, n, 6) in the same order, in strain per voxel squared. A strain that is the symmetric gradient of a
+    displacement has none, and in a body free of outside loads the incompatibility, with equilibrium and the free
+    faces, fixes the elastic strain. The derivatives are forward differences, so the discrete symmetric gradient of
+    forward differences has zero incompatibility exactly. Voxels whose stencil leaves mask (n, n, n, bool) get zero."""
+    F = lambda a, i: torch.roll(a, -1, INC_AXIS[i]) - a               # forward difference along direction i
+    eps = {(0, 1, 2): 1, (1, 2, 0): 1, (2, 0, 1): 1, (0, 2, 1): -1, (2, 1, 0): -1, (1, 0, 2): -1}
+    comp = {p: c for c, p in enumerate(INC_PAIRS)}
+    comp.update({(j, i): c for (i, j), c in comp.items()})
+    out = []
+    for i, j in INC_PAIRS:                       # inc_ij = e_ikl e_jmn d_k d_m e_ln
+        acc = torch.zeros_like(e[..., 0])
+        for (a, k, l), s1 in eps.items():
+            if a != i:
+                continue
+            for (b, m_, n_), s2 in eps.items():
+                if b == j:
+                    acc = acc + (s1 * s2) * F(F(e[..., comp[(l, n_)]], k), m_)
+        out.append(acc)
+    m = mask.to(e.dtype)
+    valid = m.clone()                            # every point of the stencils: offsets e_k, 2 e_k and e_k + e_m
+    for k in range(3):
+        valid = valid * _shift_zero(m, 1, INC_AXIS[k]) * _shift_zero(m, 2, INC_AXIS[k])
+        for q in range(k + 1, 3):
+            valid = valid * _shift_zero(_shift_zero(m, 1, INC_AXIS[k]), 1, INC_AXIS[q])
+    return torch.stack(out, -1) * valid[..., None]
+
+
 def _grid_differences(c):
     """The differences of neighbouring coefficients along each grid axis of c (m, m, m, C), flattened and joined (the
     eigenstrain step's smoothness prior)."""
@@ -1105,6 +1148,12 @@ class TomoFit:
         # when the data leave strain components undetermined that the soft equilibrium prior cannot pin. Set it after
         # construction; it needs elastic constants and no d0 field.
         self.hard_equilibrium = False
+        # inc_sd (strain per voxel squared) adds a prior on the strain's incompatibility (the function incompatibility)
+        # to the equilibrium prior, with the weight 1 / inc_sd^2. An eigenstrain's elastic strain has the
+        # eigenstrain's incompatibility, so this prior favours eigenstrains with little curvature, while the fit keeps
+        # one unknown strain per voxel. Set it after construction; it needs elastic constants (the equilibrium prior).
+        # None: no such prior.
+        self.inc_sd = None
         self._wts = None
         # hold_strain=True keeps the strain where it is (the volume steps move the density only), e.g. for the first
         # iterations, so the spectrum and the density settle before the strain is fitted
@@ -2186,29 +2235,37 @@ class TomoFit:
             out.append(torch.stack(faces, -2))
         return torch.stack(out, -3)
 
-    def _eq_residual(self, E, mask, surface=None):
+    def _eq_residual(self, E, mask, surface=None, constraint=False):
         """The equilibrium prior's residual: div(sigma) / Young's modulus on the interior, and with traction=True the
         face tractions, flattened per voxel. surface is the traction's surface geometry from _surface_parts, or None to
-        compute it here."""
+        compute it here. With inc_sd set, the residual also holds the strain's incompatibility (the function incompatibility) scaled
+        by eq_sd / inc_sd, so that the equilibrium prior's weight gives it the weight 1 / inc_sd^2. constraint=True
+        leaves the incompatibility out: the hard equilibrium projection enforces equilibrium and traction only."""
         if getattr(self, 'eq_stencil', 'central') == 'both':
             div = torch.cat([self._divergence(E, mask[0], 'central').reshape(*E.shape[:3], -1),
                              self._divergence(E, mask[1], 'corner').reshape(*E.shape[:3], -1)], -1)
         else:
             div = self._divergence(E, mask).reshape(*E.shape[:3], -1)
-        if not self.traction:
-            return div
-        model = getattr(self, 'traction_model', 'axis')
-        t = self._traction_normal(E, surface) if model in ('normal', 'planefit') else self._traction_cutcell(E) \
-            if model == 'cutcell' else self._traction(E)
-        sc = self._traction_scale()
-        if torch.is_tensor(sc):                                                     # per voxel and material
-            t = t * sc.reshape(sc.shape + (1,) * (t.dim() - sc.dim())).to(t.dtype)
-            sc = 1.0
-        return torch.cat([div, sc * t.reshape(*E.shape[:3], -1)], -1)
+        parts = [div]
+        if self.traction:
+            model = getattr(self, 'traction_model', 'axis')
+            t = self._traction_normal(E, surface) if model in ('normal', 'planefit') else self._traction_cutcell(E) \
+                if model == 'cutcell' else self._traction(E)
+            sc = self._traction_scale()
+            if torch.is_tensor(sc):                                                     # per voxel and material
+                t = t * sc.reshape(sc.shape + (1,) * (t.dim() - sc.dim())).to(t.dtype)
+                sc = 1.0
+            parts.append(sc * t.reshape(*E.shape[:3], -1))
+        inc_sd = getattr(self, 'inc_sd', None)
+        if inc_sd is not None and not constraint:
+            m = mask[0] if isinstance(mask, (tuple, list)) else mask
+            inc = torch.stack([incompatibility(E[..., r, :], m[..., r]) for r in range(E.shape[-2])], -2)
+            parts.append((float(self.eq_sd) / float(inc_sd)) * inc.reshape(*E.shape[:3], -1))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, -1)
 
     def _eq_residual_rms(self, E, mask):
-        """The RMS of the equilibrium residual (_eq_residual) at strain E."""
-        return float(self._eq_residual(self._elastic(E), mask).pow(2).mean().sqrt())
+        """The RMS of the equilibrium residual (_eq_residual, without the incompatibility) at strain E."""
+        return float(self._eq_residual(self._elastic(E), mask, constraint=True).pow(2).mean().sqrt())
 
     def _project_equilibrium(self, X, mask):
         """X less the least change that makes its equilibrium residual zero, X - L^T (L L^T)^-1 L X, with L the
@@ -2218,7 +2275,7 @@ class TomoFit:
         if getattr(self, 'D', None) is not None:
             raise ValueError('hard_equilibrium does not support a d0 field')
         X = X.detach()
-        L = lambda Y: self._eq_residual(Y, mask)
+        L = lambda Y: self._eq_residual(Y, mask, constraint=True)
         _, vjp = torch.func.vjp(L, torch.zeros_like(X))
         Lt = lambda y: vjp(y)[0]
         b = L(X); y = torch.zeros_like(b); res = b.clone(); d = res.clone()
