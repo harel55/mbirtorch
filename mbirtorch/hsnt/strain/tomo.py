@@ -120,6 +120,8 @@ STRESSFN_DIAGONAL = False      # stressfn_step: Maxwell stress functions (only t
 STRESSFN_PRECOND = 'diag'       # stressfn_step: the conjugate gradients' preconditioner: 'none', 'diag' (the curvature's
                                 # approximate diagonal) or 'fft' (the inverse of the stress function's normal operator)
 EIGEN_INIT_CG_ITERS = 40        # eigenstrain_step: conjugate-gradient iterations of the least-squares start from the strain
+EIGEN_PROJECT_CG_ITERS = 400    # eigen_project: conjugate-gradient iterations of the projection, at most
+EIGEN_PROJECT_TOL = 1e-3        # ... until the normal equations' residual falls below this fraction of its start
 STIFFNESS_RATIO_BOUNDS = (0.05, 20.0)  # stiffness_step: the fitted stiffness ratios stay in this range
 POISSON_BOUNDS = (0.05, 0.49)   # stiffness_step: the fitted Poisson's ratios stay in this range
 STIFFNESS_DAMPING = 1e-6        # stiffness_step: Levenberg damping, relative to the curvature's largest diagonal entry
@@ -3735,18 +3737,44 @@ class TomoFit:
         return self._level_pass(V, E)[0]
 
     @staticmethod
-    def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS):
+    def _eigen_fit(emap, basis, T, iters=EIGEN_INIT_CG_ITERS, tol=0.0, info=None):
         """The eigenstrain coefficients whose elastic strain is nearest to the strain T (n, n, n, 6), by `iters`
-        conjugate-gradient iterations on the normal equations from zero. Zero when T is zero."""
+        conjugate-gradient iterations on the normal equations from zero. Zero when T is zero. The iterations stop early
+        when the normal equations' residual falls below tol times its starting value. A dict passed as info receives
+        the iterations run and that relative residual."""
         A = lambda c: emap.apply(basis.apply(c)).double(); At = lambda g: basis.adjoint(emap.adjoint(g).double())
         c = torch.zeros(basis.shape(), device=T.device, dtype=torch.float64)
-        r = At(T); d = r.clone(); rr = float((r * r).sum())
-        for _ in range(iters):
-            if not rr > 0:
+        r = At(T); d = r.clone(); rr = float((r * r).sum()); rr0 = rr
+        k = iters
+        for i in range(iters):
+            if not rr > tol ** 2 * rr0:
+                k = i
                 break
             q = At(A(d)); al = rr / float((d * q).sum()); c = c + al * d; r = r - al * q
             rn = float((r * r).sum()); d = r + rn / rr * d; rr = rn
+        if info is not None:
+            info.update(iters=k, normal_residual=math.sqrt(rr / rr0) if rr0 > 0 else 0.0)
         return c
+
+    def eigen_project(self, E, spacing, iters=EIGEN_PROJECT_CG_ITERS, tol=EIGEN_PROJECT_TOL):
+        """The least-squares projection of the strain E (n, n, n, 6) onto the strains that an eigenstrain on a grid
+        `spacing` voxels apart produces on the current map. These strains are in equilibrium and free of traction (with
+        spacing 1, they are all such strains on the voxel grid). Use it to turn a per-voxel strain into a physically
+        admissible one without further data steps. One material only. The conjugate gradients run until their relative
+        residual falls below tol, for at most iters iterations. Returns the projected strain (n, n, n, 6) and a dict with
+        the iterations, that residual, and the relative distance |projection - E| / |E| inside the body."""
+        if self.R != 1:
+            raise ValueError('eigen_project: one material only')
+        state = self._eigen_state(spacing)
+        emap, basis = state['maps'][0], state['basis']
+        if emap is None:
+            raise ValueError('eigen_project: the material has no stiff voxels')
+        inside = (emap.w > 0)[..., None]
+        T = E.to(self.V.device).double() * inside
+        info = {}
+        P = emap.apply(basis.apply(self._eigen_fit(emap, basis, T, iters, tol, info))).double()
+        info['distance'] = float((P - T).norm() / T.norm().clamp_min(1e-300))
+        return P, info
 
     @staticmethod
     def _coefficient_fit(A, At, T, shape, P=None, Pt=None, iters=EIGEN_INIT_CG_ITERS):

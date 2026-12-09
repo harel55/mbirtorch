@@ -8,6 +8,14 @@ def _box(n=12):
     return w
 
 
+def _small_box():
+    """A smaller body (side 8), for the tests that run many elastic solves."""
+    import torch
+    w = torch.zeros(8, 8, 8, dtype=torch.float64)
+    w[1:7, 2:6, 1:7] = 1.0
+    return w
+
+
 def test_uniform_eigenstrain_is_stress_free():
     """A uniform eigenstrain over a free body only expands it: the elastic strain is zero."""
     import torch
@@ -219,3 +227,44 @@ def test_compiled_stiffness_keeps_the_strains(monkeypatch):
     monkeypatch.setattr(eig, 'MG_COMPILE_K', True)
     b = eig.EigenstrainMap(w, 0.3, **kw).apply(es)
     assert float((a - b).norm()) <= 1e-6 * float(a.norm())
+
+
+def test_projection_keeps_a_strain_in_the_range():
+    """The projection's least squares (TomoFit._eigen_fit) returns a strain in the map's range unchanged, stops at its
+    tolerance, and reports the iterations and the residual. A dense random map with a null space stands in for the
+    elastic map, which the other tests check."""
+    import types
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import CoarseBasis
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    gen = torch.Generator().manual_seed(7)
+    n = 4
+    B = CoarseBasis(n, 1)
+    k = n ** 3 * 6
+    A = torch.randn(k, k // 2, generator=gen, dtype=torch.float64)
+    A = A @ torch.randn(k // 2, k, generator=gen, dtype=torch.float64) / k      # rank k / 2, like the elastic map
+    emap = types.SimpleNamespace(apply=lambda e: (A @ e.reshape(-1)).reshape(e.shape),
+                                 adjoint=lambda g: (A.T @ g.reshape(-1)).reshape(g.shape))
+    T = emap.apply(torch.randn(B.shape(), generator=gen, dtype=torch.float64))
+    info = {}
+    c = TomoFit._eigen_fit(emap, B, T, 2000, 1e-8, info)
+    assert info['iters'] < 2000 and info['normal_residual'] <= 1e-8
+    assert float((emap.apply(c) - T).norm()) < 1e-5 * float(T.norm())
+
+
+def test_eigen_project_of_an_elastic_strain_is_itself():
+    """TomoFit.eigen_project leaves an elastic strain that an eigenstrain on its grid produces unchanged, to 1% (as far
+    as the conjugate gradients reach on this small body)."""
+    import types
+    import torch
+    from mbirtorch.hsnt.strain.eigenstrain import EigenstrainMap, CoarseBasis
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    w = _small_box()
+    emap = EigenstrainMap(w, 0.3, tol=1e-9)
+    B = CoarseBasis(8, 4)
+    tf = types.SimpleNamespace(R=1, V=w[..., None], _eigen_state=lambda spacing: dict(maps=[emap], basis=B),
+                               _eigen_fit=TomoFit._eigen_fit)
+    gen = torch.Generator().manual_seed(8)
+    e = emap.apply(B.apply(1e-3 * torch.randn(B.shape(), generator=gen, dtype=torch.float64))).double()
+    P, info = TomoFit.eigen_project(tf, e, 4, iters=100, tol=1e-7)
+    assert info['distance'] < 1e-2, info
