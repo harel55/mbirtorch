@@ -999,7 +999,7 @@ class TomoFit:
     def __init__(self, fit, proj, V, E, weights=None, smooth_sd=STRAIN_SMOOTH2_SD, density_smooth=False, elastic=None,
                  eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, support=False, precond='fft', density_prior='qggmrf',
                  voxel_scale=1.0, traction=True, mask_method='median', mask_freeze=True, fraction=False,
-                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=2):
+                 eq_stencil='corner', normalize=False, strain_prior='qggmrf', smooth_order=2, inc_sd=None):
         """traction=True (the default) adds traction-free faces to the equilibrium prior: on the voxels at the sample's
         free faces, the traction sigma . n / Young's modulus (n the outward normal) has standard deviation traction_sd;
         a face against another material is bonded and carries no condition. It needs elastic constants. The default
@@ -1151,9 +1151,9 @@ class TomoFit:
         # inc_sd (strain per voxel squared) adds a prior on the strain's incompatibility (the function incompatibility)
         # to the equilibrium prior, with the weight 1 / inc_sd^2. An eigenstrain's elastic strain has the
         # eigenstrain's incompatibility, so this prior favours eigenstrains with little curvature, while the fit keeps
-        # one unknown strain per voxel. Set it after construction; it needs elastic constants (the equilibrium prior).
+        # one unknown strain per voxel. It needs elastic constants (the equilibrium prior).
         # None: no such prior.
-        self.inc_sd = None
+        self.inc_sd = inc_sd
         self._wts = None
         # hold_strain=True keeps the strain where it is (the volume steps move the density only), e.g. for the first
         # iterations, so the spectrum and the density settle before the strain is fitted
@@ -4968,7 +4968,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
            eq_sd=EQUILIBRIUM_SD, cg_iters=CG_ITERS, kappa_prior=None, support=False, ray_mask=None, precond='fft',
            density_prior='qggmrf', voxel_scale=1.0, kernel_values=None, traction=True,
            smooth_sd=STRAIN_SMOOTH2_SD, mask_method='median', mask_freeze=True, fraction=False, normalize=True, free_lattice=True,
-           strain_prior='qggmrf', smooth_order=2,
+           strain_prior='qggmrf', smooth_order=2, inc_sd=None,
            eq_stencil='corner', ray_dose=None,
            noise=None, detector_tiles=(1, 1), shape_model=None, per_bin_dispersion=False, texture_knots=1,
            init_spectra=None, texture_voxels=None, open_beam_obs=None, shared_open_beam=None, edge_spread=True,
@@ -4990,7 +4990,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
     the fitted full level is a check on the table, the pixel size and the data.
     normalize=True (the default) removes it instead by the volume fractions: each material's full level (full_level) is
     set to 1 at the start and after every volume step (normalize_fractions), without fraction's bound at 1; use it
-    without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit); smooth_order: its differences, second (2, the default) or first (1) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
+    without anchor_scale. strain_prior: 'qggmrf' (the default) or 'quadratic' (TomoFit), and inc_sd the incompatibility prior's standard deviation (TomoFit); smooth_order: its differences, second (2, the default) or first (1) (TomoFit). free_lattice=True (the default) lets the global step fit the lattice parameters
     (TomoFit.free_lattice), as the default zero_mean_step='full' needs.
     inflation is the variance inflation of the counts (count correlation; it scales the contamination thresholds);
     density_smooth adds the density smoothness prior. weights (views, C) select the strain model (None: a scalar
@@ -5268,7 +5268,7 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
                  cg_iters=cg_iters, support=support, precond=precond, density_prior=density_prior,
                  voxel_scale=voxel_scale, traction=traction, smooth_sd=smooth_sd, mask_method=mask_method,
                  mask_freeze=mask_freeze, fraction=fraction, eq_stencil=eq_stencil, normalize=normalize,
-                 strain_prior=strain_prior, smooth_order=smooth_order)
+                 strain_prior=strain_prior, smooth_order=smooth_order, inc_sd=inc_sd)
     if texture_knots > 1:
         tf.set_texture_basis(texture_knots)
     if texture_voxels is not None:                       # (smooth_sd, ridge_sd) of the per-voxel texture's prior
