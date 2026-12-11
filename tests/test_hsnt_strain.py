@@ -5008,7 +5008,70 @@ def test_spread_check_rejects_move_that_only_held_spread_accepts():
         assert l1 < l0 and torch.equal(tf.E, Ec)
 
 
-SCALE_TARGET_FACTOR = 2.5        # test_set_scale_anchor_targets moves the spectrum to this many times its value
+TRY_SLOPE_TOL = 0.15             # test_log_tries: a difference quotient at the shortest logged step agrees this closely
+TRY_STEP_TOL = 1e-3              # test_log_tries: the steps with and without the log agree to this share of their size
+
+
+def _spread_fit_off_truth():
+    """A TomoFit with edge_spread on, noiseless data at a random strain, and the strain at a fifth of it."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    E_true = 3e-3 * torch.randn(N, N, N, 1, 1, generator=torch.Generator().manual_seed(11)).to(dev) * (V[..., None] > 0)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_true.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data at the truth
+    tf.E = 0.2 * E_true; tf.sync(); tf.refresh_spread()
+    return tf
+
+
+def test_log_tries_keeps_the_step_and_records_the_slopes():
+    """With log_tries, volume_step moves the volumes as it does without it, and last_tries holds one record per try. A
+    rejected try's record gives the loss at short steps with the rays' strain spread held and refreshed. The refreshed
+    loss falls at the rate of the Newton decrement, and the two losses part at the rate of spread_slope."""
+    import json
+    _spread_fit_off_truth().volume_step()                  # the projection kernels compile before the two steps compared
+    plain, logged = _spread_fit_off_truth(), _spread_fit_off_truth()
+    logged.log_tries = True
+    out_plain, out_logged = plain.volume_step(), logged.volume_step()
+    assert plain.last_tries is None and len(logged.last_tries) >= 1
+    assert all(math.isclose(p, q, rel_tol=TRY_STEP_TOL) for p, q in zip(out_plain, out_logged))
+    assert float((plain.V - logged.V).abs().max()) <= TRY_STEP_TOL * float(plain.V.abs().max())
+    assert float((plain.E - logged.E).abs().max()) <= TRY_STEP_TOL * float(plain.E.abs().max())
+    assert logged.last_tries[-1]['accepted'] is not None and logged.last_tries[-1]['trials']
+    json.dumps(logged.last_tries)
+    # every try rejected: each record then holds the loss at the shorter steps
+    tf = _spread_fit_off_truth()
+    tf.log_tries = True
+    V0, E0 = tf.V.clone(), tf.E.clone()
+    tf._spread_check = lambda V, E, Vn, En, l0, mask: (math.inf, None, V, E, None)
+    u, gain = tf.volume_step()
+    assert math.isnan(u) and gain == 0.0 and torch.equal(tf.V, V0) and torch.equal(tf.E, E0)
+    rec = tf.last_tries[0]
+    assert rec['accepted'] is None and rec['decrement'] > 0 and rec['strain_rms'] > 0
+    assert abs(rec['data'] + sum(rec['prior_parts'].values()) - rec['loss']) <= 1e-9 * abs(rec['loss'])
+    a_ = rec['refreshed'][-1]['alpha']
+    held = {t_['alpha']: t_['loss'] for t_ in rec['held'] + [t_ for t_ in rec['trials'] if not t_['beta']]}
+    slope_refreshed = (rec['refreshed'][-1]['loss'] - rec['loss']) / a_
+    assert abs(slope_refreshed / -rec['decrement'] - 1) < TRY_SLOPE_TOL
+    parted = (rec['refreshed'][-1]['loss'] - held[a_]) / a_
+    assert rec['spread_slope'] != 0 and abs(parted - rec['spread_slope']) < TRY_SLOPE_TOL * abs(rec['spread_slope'])
+
+
+SCALE_TARGET_FACTOR = 2.5       # test_set_scale_anchor_targets moves the spectrum to this many times its value
 
 
 def test_set_scale_anchor_targets():

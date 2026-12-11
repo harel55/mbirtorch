@@ -72,7 +72,8 @@ VOLUME_PROJ_CHANNELS = 3        # with TomoFit.low_memory, _fwd and _back projec
 WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
-RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
+TRY_LOG_ALPHAS = (0.25, 0.0625, 0.015625)   # with log_tries: the step lengths at which a rejected try's loss is also taken
+RAY_SYMBOL_REFRESH = 5         # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
                                 # part (else as complex).  Double-precision FFT rounding gives about 1e-16.
@@ -1110,6 +1111,10 @@ class TomoFit:
         # iterations, so the spectrum and the density settle before the strain is fitted
         self.hold_strain = False
         self.pull_request = False        # True: the next volume step also computes the pull map (last_pull)
+        # log_tries=True makes each volume step record every try of its damping loop in last_tries (see volume_step).
+        # A rejected try then costs further passes over the rays.
+        self.log_tries = False
+        self.last_tries = None
         # hold_volume=True keeps the volume fractions where they are (the volume steps move the strain only), e.g. to
         # test how much of a strain error comes from errors in the volume fractions
         self.hold_volume = False
@@ -2641,8 +2646,12 @@ class TomoFit:
 
     def volume_step(self):
         """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units).
-        With time_parts on, last_volume_parts holds the seconds of the step's parts."""
+        With time_parts on, last_volume_parts holds the seconds of the step's parts. With log_tries on, last_tries
+        holds one record per try of the damping loop (_try_record lists its entries). The records do not change the
+        step. A rejected try's record costs further passes over the rays."""
         self._part()
+        tries = [] if getattr(self, 'log_tries', False) else None
+        self.last_tries = tries
         self.refresh_spread()                                  # the rays' strain spread at the current volumes
         self.fit.refresh_open_beam()                           # a shared open beam: the bound at the current state
         self._part('spread')
@@ -2666,11 +2675,21 @@ class TomoFit:
         fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))     # the deviance at this synced state
         self._part('ray_system')
         spread_V = spread_E = None
+        G_before = None
         if spreads and spreads[0] is not None:
+            if tries is not None:                  # log_tries: the gradient without the part through the spread
+                G_before = G[:, :2 * R].clone()
             with torch.no_grad():
                 spread_V, spread_E = self._spread_chain(torch.cat(spreads, 0), G)
             del spreads
             self._part('spread_gradient')
+        spread_grad = None                         # log_tries: the gradient's part through the spread, in V and in E
+        if G_before is not None:
+            with torch.no_grad():
+                dG = (G[:, :2 * R] - G_before).float()
+                sW, sU = self._back(dG[:, :R], dG[:, R:], torch.zeros_like(dG[:, :R]) if self.anisotropic else None)
+                spread_grad = (sW + (self.E * sU).sum(-1) + spread_V, self.V[..., None] * sU + spread_E)
+            del G_before, dG, sW, sU
         G, F = G.float(), F.float()
         Ffull, F = F, F[:, :2 * R, :2 * R].contiguous()            # the preconditioners use the (W, U) part
         gT = G[:, 2 * R:] if self.anisotropic else None
@@ -2841,6 +2860,10 @@ class TomoFit:
                 if self._eq_residual_rms(E, mask) > HARD_EQ_TOL:          # the current strain, once (then it stays)
                     E = self._project_equilibrium(E, mask); self.E = E
                 xE = self._project_equilibrium(xE, mask)                    # the update, so every trial stays in it
+            rec = None
+            if tries is not None:
+                rec = self._try_record(lam_, dec, l0, V, E, xV, xE, fE, spread_grad, mask)
+                tries.append(rec)
 
             def at(alpha, beta=0.0):
                 Vn, En = V + alpha * xV, E + alpha * xE
@@ -2909,6 +2932,10 @@ class TomoFit:
                 # the same key, so the trial is made again.
                 chosen = at(alpha, beta)
             l_best, d1, Vn, En = chosen[:4]
+            self._check_log = None
+            if rec is not None:
+                rec['trials'] = [dict(alpha=k[0], beta=k[1], loss=v[0], data=v[1]) for k, v in tried.items()]
+                rec['spread_check'] = self._check_log = []
             if l_best < l0 and getattr(self, 'edge_spread', False) and SPREAD_CHECK_TRIES > 0:
                 l_best, d1, Vn, En, f_ = self._spread_check(V, E, Vn, En, l0, mask)
                 chosen = (l_best, d1, Vn, En, None)
@@ -2916,6 +2943,8 @@ class TomoFit:
                 alpha, beta = alpha * (f_ or 0.0), beta * (f_ or 0.0)
             self._part('spread_check')
             if l_best < l0:
+                if rec is not None:
+                    rec['accepted'] = dict(alpha=alpha, beta=beta, loss=l_best, data=d1)
                 self.last_line['alpha'] = alpha; self.last_line['beta'] = beta
                 self.last_step_se = self._step_se(alpha * alpha * dec)
                 # the previous step serves momentum and cg_warm only; without them it is not kept (volume-sized)
@@ -2935,9 +2964,57 @@ class TomoFit:
                         and self._volume_steps % MASK_CHECK_EVERY == 0):
                     self.last_line['remask'] = self.refresh_mask()
                 return math.sqrt(max(dec, 0.0) / (V.numel() + E.numel())), l0 - l_best
+            if rec is not None:                    # a rejected try: the loss at shorter steps, the spread held and refreshed
+                rec['accepted'] = None
+                rec['held'] = [dict(alpha=a_, loss=t_[0], data=t_[1]) for a_ in TRY_LOG_ALPHAS
+                               if (a_, 0.0) not in tried for t_ in (at(a_),)]
+                rec['refreshed'] = self._refreshed_losses(V, E, xV, xE, TRY_LOG_ALPHAS, mask)
             self.damp *= 10
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _prior_parts(self, V, E, mask=None):
+        """Return the prior's terms at (V, E) by name: ridge, smoothness, density and equilibrium (with the traction).
+        Without a d0 field their sum is prior(V, E)."""
+        parts = dict(ridge=self.lam_E * float((E.double() ** 2 * self._scale_E()).sum()),
+                     smoothness=float(self._strain_prior_value(E)), density=float(self._dens_prior_value(V)))
+        if self.elastic is not None:
+            mask = self._eq_mask() if mask is None else mask
+            parts['equilibrium'] = 0.5 * self.eq_w * float((self._eq_residual(self._elastic(E), mask).double() ** 2).sum())
+        return parts
+
+    def _try_record(self, damp, dec, l0, V, E, xV, xE, fE, spread_grad, mask):
+        """Return the record of one try of volume_step's damping loop, for log_tries.
+
+        The record holds the damping (damp) and the Newton decrement squared (decrement). The loss's slope along the
+        step is minus the decrement. spread_slope is the part of that slope that comes through the rays' strain spread.
+        The line search holds the spread, so its loss has the slope -decrement - spread_slope. The record also holds
+        the loss, the data loss and the prior's parts at the start. strain_rms and volume_rms are the full step's RMS
+        over the free strains and over the voxels with material. volume_step adds the line search's losses (trials),
+        the spread check's losses (spread_check) and the accepted move (accepted, None for a rejected try). For a
+        rejected try it adds the loss at TRY_LOG_ALPHAS times the full step, with the spread held (held) and with the
+        spread refreshed (refreshed)."""
+        parts = self._prior_parts(V, E, mask)
+        prior = self.prior(V, E, mask)
+        inside = V > 0
+        rec = dict(damp=float(damp), decrement=float(dec), loss=float(l0), data=float(l0) - prior, prior=prior, prior_parts=parts,
+                   strain_rms=float(xE[fE].double().pow(2).mean().sqrt()) if bool(fE.any()) else 0.0,
+                   volume_rms=float(xV[inside].double().pow(2).mean().sqrt()) if bool(inside.any()) else 0.0)
+        if spread_grad is not None:
+            rec['spread_slope'] = float((spread_grad[0].double() * xV).sum() + (spread_grad[1].double() * xE).sum())
+        return rec
+
+    def _refreshed_losses(self, V, E, xV, xE, alphas, mask):
+        """Return the loss at (V + alpha xV, E + alpha xE) for each alpha, with the rays' strain spread refreshed at that
+        state, for log_tries. Each entry holds alpha, loss and data. The volumes and the spread return to (V, E)."""
+        out = []
+        for a_ in alphas:
+            Vt, Et = (V + a_ * xV).clamp(0, self.v_max), E + a_ * xE
+            self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
+            d1 = self.data_loss(Vt, Et)
+            out.append(dict(alpha=a_, loss=d1 + self.prior(Vt, Et, mask), data=d1))
+        self.V, self.E = V, E; self.sync(); self.refresh_spread()
+        return out
 
     def _spread_chain(self, gs, G):
         """The data loss's gradient through the rays' strain spread (edge_spread), for volume_step. gs (rays, R) is the
@@ -2986,6 +3063,8 @@ class TomoFit:
             self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
             d1 = self.data_loss(Vt, Et)
             l1 = d1 + self.prior(Vt, Et, mask)
+            if getattr(self, '_check_log', None) is not None:      # log_tries: every checked move
+                self._check_log.append(dict(fraction=f_, loss=l1, data=d1))
             if l1 < l0:
                 return l1, d1, Vt, Et, f_
         self.V, self.E = V, E; self.sync(); self.refresh_spread()
