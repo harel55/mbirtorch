@@ -73,6 +73,8 @@ WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid 
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
 TRY_LOG_ALPHAS = (0.25, 0.0625, 0.015625)   # with log_tries: the step lengths at which a rejected try's loss is also taken
+TRY_LOG_THIN = 0.1              # with log_tries: a voxel counts as thin when its volume fraction is below this share of
+                                # the largest volume fraction
 RAY_SYMBOL_REFRESH = 5         # precond='fft_ray': the data's strain symbol is recomputed every this many volume steps
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
@@ -2647,8 +2649,8 @@ class TomoFit:
     def volume_step(self):
         """One Gauss-Newton step on (V, E). Returns the step's Newton decrement per volume parameter (noise units).
         With time_parts on, last_volume_parts holds the seconds of the step's parts. With log_tries on, last_tries
-        holds one record per try of the damping loop (_try_record lists its entries). The records do not change the
-        step. A rejected try's record costs further passes over the rays."""
+        holds one record per try of the damping loop. _try_record, _try_parts, _spread_state_record and _path_probe
+        list its entries. The records do not change the step. Each record costs further passes over the rays."""
         self._part()
         tries = [] if getattr(self, 'log_tries', False) else None
         self.last_tries = tries
@@ -2676,12 +2678,15 @@ class TomoFit:
         self._part('ray_system')
         spread_V = spread_E = None
         G_before = None
+        spread_state = None                        # log_tries: the rays' spread and the loss's pull on it
         if spreads and spreads[0] is not None:
+            gs = torch.cat(spreads, 0)
             if tries is not None:                  # log_tries: the gradient without the part through the spread
                 G_before = G[:, :2 * R].clone()
+                spread_state = self._spread_state_record(gs)
             with torch.no_grad():
-                spread_V, spread_E = self._spread_chain(torch.cat(spreads, 0), G)
-            del spreads
+                spread_V, spread_E = self._spread_chain(gs, G)
+            del spreads, gs
             self._part('spread_gradient')
         spread_grad = None                         # log_tries: the gradient's part through the spread, in V and in E
         if G_before is not None:
@@ -2863,6 +2868,10 @@ class TomoFit:
             rec = None
             if tries is not None:
                 rec = self._try_record(lam_, dec, l0, V, E, xV, xE, fE, spread_grad, mask)
+                rec.update(self._try_parts(V, xV, xE, -gV * free * xV, bE * xE))
+                if spread_state is not None:
+                    rec['spread'] = spread_state
+                rec['probe'] = self._path_probe(V, E, xV, xE, TRY_LOG_ALPHAS[-1], mask)
                 tries.append(rec)
 
             def at(alpha, beta=0.0):
@@ -3013,6 +3022,66 @@ class TomoFit:
             self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
             d1 = self.data_loss(Vt, Et)
             out.append(dict(alpha=a_, loss=d1 + self.prior(Vt, Et, mask), data=d1))
+        self.V, self.E = V, E; self.sync(); self.refresh_spread()
+        return out
+
+    def _spread_state_record(self, gs):
+        """Return the state of the rays' strain spread, for log_tries. gs (rays, R) is the data loss's gradient with
+        respect to the spread (fit.eps_sd). pull is the sum over the rays of gs times the spread. It is the loss's
+        derivative with respect to the logarithm of a common factor on every ray's spread, so a negative pull means
+        that the loss falls when the spreads grow. wider and narrower are the negative and the positive parts of that
+        sum. rms is the spread's root mean square over the rays that cross material, and rays is their number."""
+        fit = self.fit
+        sd = fit.eps_sd.double()
+        each = gs * sd
+        live = fit.W > EPS_W_MIN
+        n = all_sum_float(float(live.sum()), fit.device)
+        return dict(pull=all_sum_float(float(each.sum()), fit.device),
+                    wider=all_sum_float(float(each.clamp(max=0).sum()), fit.device),
+                    narrower=all_sum_float(float(each.clamp(min=0).sum()), fit.device),
+                    rms=math.sqrt(all_sum_float(float((sd ** 2 * live).sum()), fit.device) / max(n, 1.0)), rays=int(n))
+
+    def _try_parts(self, V, xV, xE, dec_V, dec_E):
+        """Return where one try's step and its Newton decrement lie, for log_tries. dec_V and dec_E hold each volume
+        fraction's and each strain's share of the decrement, and decrement_volume and decrement_strain are their sums.
+
+        The entries empty, thin and body split the voxels by their volume fraction: zero, below TRY_LOG_THIN times the
+        largest, and the rest. Each holds the number of voxels, the full step's RMS in the volume fraction and in the
+        strain, and the voxels' shares of the decrement. The entries clamped and clamped_short hold the voxels whose
+        volume fraction the full step and the shortest logged step (TRY_LOG_ALPHAS) would take past a bound, with
+        their share of the decrement. A trial holds those voxels at the bound, so it cannot earn that share."""
+        top = float(V.max())
+        classes = dict(empty=V <= 0, thin=(V > 0) & (V < TRY_LOG_THIN * top), body=(V > 0) & (V >= TRY_LOG_THIN * top))
+        out = dict(decrement_volume=float(dec_V.double().sum()), decrement_strain=float(dec_E.double().sum()))
+        for name, m in classes.items():
+            n = int(m.sum())
+            out[name] = dict(voxels=n, volume_rms=float(xV[m].double().pow(2).mean().sqrt()) if n else 0.0,
+                             strain_rms=float(xE[m].double().pow(2).mean().sqrt()) if n else 0.0,
+                             decrement_volume=float(dec_V[m].double().sum()),
+                             decrement_strain=float(dec_E[m].double().sum()))
+        for name, a_ in (('clamped', 1.0), ('clamped_short', TRY_LOG_ALPHAS[-1])):
+            Vt = V + a_ * xV
+            m = (Vt < 0) | (Vt > self.v_max)
+            out[name] = dict(alpha=a_, voxels=int(m.sum()), decrement_volume=float(dec_V[m].double().sum()))
+        return out
+
+    def _path_probe(self, V, E, xV, xE, alpha, mask):
+        """Return the loss at (V + alpha xV, E + alpha xE) under three states of the ray maps that follow the volumes,
+        for log_tries. held keeps the rays' strain spread and the texture's ray weights of (V, E). spread refreshes
+        the spread alone, and it is present only when the fit has a texture. refreshed refreshes both. The volume
+        step's gradient has the path through the spread and none through the texture's ray weights. The volumes, the
+        spread and the weights return to (V, E)."""
+        fit = self.fit
+        Vt, Et = (V + alpha * xV).clamp(0, self.v_max), E + alpha * xE
+        prior = self.prior(Vt, Et, mask)
+        out = dict(alpha=alpha, held=self._loss_and_rays(Vt, Et)[0] + prior)
+        old_Q = fit.tex_Q
+        self.V, self.E = Vt, Et; self.sync(); self.refresh_spread()
+        out['refreshed'] = self.data_loss(Vt, Et) + prior
+        if old_Q is not None:
+            new_Q, fit.tex_Q = fit.tex_Q, old_Q
+            out['spread'] = self._loss_and_rays(Vt, Et)[0] + prior
+            fit.tex_Q = new_Q
         self.V, self.E = V, E; self.sync(); self.refresh_spread()
         return out
 
