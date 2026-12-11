@@ -3520,21 +3520,29 @@ class FitB:
             if self.eps is not None:
                 self.eps[sl] = V[:, R:]
 
-    def ray_system(self, sl, cache, deviance=None, spread=None):
+    def ray_system(self, sl, cache, deviance=None, spread=None, spread_fisher=None):
         """Gradient (Pc, 2R) and Fisher information (Pc, 2R, 2R) of the deviance of the rays sl with respect to
         (W, U), where U = W * eps is the projected strain (the ray's mean strain times its projected density). Used by
         a tomographic fit, where W and U are projections of volumes. Needs per-ray strain (eps not None). deviance: a
         list to which the rays' deviance at the current state is appended (it costs nothing extra here). The value is
         a Python float, or a 0-dim tensor on the device with lean_syncs (_chunk_total). spread: a list to which the
-        gradient (Pc, R) of the deviance with respect to each ray's strain spread (eps_sd) is appended, or None."""
+        gradient (Pc, R) of the deviance with respect to each ray's strain spread (eps_sd) is appended, or None.
+        spread_fisher: a list to which the Fisher information that involves the strain spread is appended, or None.
+        Each entry is a pair. Its first part (Pc, nc, R) couples the gradient's nc ray quantities with the spread. Its
+        second part (Pc, R, R) is the spread's own. An entry is None when the rays have no spread."""
         M = self.M
-        Jac, m, *Js = self.ray_jacobian(sl, cache, with_sd=spread is not None)
+        Jac, m, *Js = self.ray_jacobian(sl, cache, with_sd=spread is not None or spread_fisher is not None)
+        Js = Js[0] if Js else None
         mm = m.clamp_min(1e-12); T = self.T_chunk(sl)
         res = self.residual(sl, T, mm)
         if spread is not None:
-            spread.append(None if Js[0] is None else torch.einsum('pk,pkn->pn', res, Js[0]).double())
+            spread.append(None if Js is None else torch.einsum('pk,pkn->pn', res, Js).double())
         grad = torch.einsum('pk,pkn->pn', res, Jac).double()
-        F = torch.einsum('pk,pka,pkb->pab', self.weight(sl, mm), Jac, Jac).double()
+        weight = self.weight(sl, mm)
+        F = torch.einsum('pk,pka,pkb->pab', weight, Jac, Jac).double()
+        if spread_fisher is not None:
+            spread_fisher.append(None if Js is None else (torch.einsum('pk,pka,pkn->pan', weight, Jac, Js).double(),
+                                                          torch.einsum('pk,pkm,pkn->pmn', weight, Js, Js).double()))
         if deviance is not None:
             deviance.append(self._chunk_total(self.deviance_sum(sl, m, T)))
         return grad, F

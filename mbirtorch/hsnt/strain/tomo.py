@@ -72,6 +72,14 @@ VOLUME_PROJ_CHANNELS = 3        # with TomoFit.low_memory, _fwd and _back projec
 WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
                                 # strain spread refreshed at the moved state (the line search holds the spread fixed)
+DAMP_TRIES = 6                  # volume_step, joint_step: the tries of a step's damping loop
+DAMP_ACCEPT = 3.0               # volume_step, joint_step: an accepted move divides the damping (TomoFit.damp) by this
+DAMP_REJECT = 10.0              # volume_step, joint_step: a rejected try multiplies the damping by this
+DAMP_MIN = 1e-6                 # volume_step, joint_step: the damping's lower bound
+GAIN_NEUTRAL = 0.5              # damp_rule='gain': the damping keeps its value at this gain ratio. The gain ratio is the
+                                # loss's fall at the full step over the fall that the step's quadratic model predicts.
+GAIN_POWER = 3                  # damp_rule='gain': an accepted move multiplies the damping by 1 - ((ratio - GAIN_NEUTRAL)
+                                # / (1 - GAIN_NEUTRAL)) to this odd power, kept between 1 / DAMP_ACCEPT and DAMP_REJECT
 TRY_LOG_ALPHAS = (0.25, 0.0625, 0.015625)   # with log_tries: the step lengths at which a rejected try's loss is also taken
 TRY_LOG_THIN = 0.1              # with log_tries: a voxel counts as thin when its volume fraction is below this share of
                                 # the largest volume fraction
@@ -918,6 +926,17 @@ def _weight_product(w, cs, k):
     return out
 
 
+def _gain_factor(ratio):
+    """Returns the factor that TomoFit.damp_rule 'gain' applies to the volume step's damping after an accepted move.
+    ratio is the step's gain ratio, or None when the step has none. The factor is 1 at GAIN_NEUTRAL and without a
+    ratio. It falls to 1 / DAMP_ACCEPT as the ratio nears 1. It rises to DAMP_REJECT when the full step raised the
+    loss by much."""
+    if ratio is None or math.isnan(ratio):
+        return 1.0
+    factor = 1.0 - ((ratio - GAIN_NEUTRAL) / (1.0 - GAIN_NEUTRAL)) ** GAIN_POWER
+    return min(max(factor, 1.0 / DAMP_ACCEPT), DAMP_REJECT)
+
+
 def _otsu_threshold(x):
     """Otsu's threshold of the values x: the cut of their histogram (OTSU_BINS bins) that maximizes the variance
     between the two classes."""
@@ -1029,6 +1048,24 @@ class TomoFit:
         # spread_gradient: with edge_spread, the volume step's gradient includes how the rays' strain spread changes with
         # the volumes (_spread_chain). On by default. Off holds the spread fixed in the gradient, as fits before 12-07 did.
         self.spread_gradient = True
+        # spread_curvature: with edge_spread and spread_gradient, the volume step's curvature also includes how the rays'
+        # strain spread changes with the volumes (_spread_blocks). The step's quadratic model then describes the loss
+        # whose spread follows the volumes, as the gradient does. Each conjugate-gradient product then projects 21 more
+        # channels per material each way. The uncertainty probes and the pull map use the same curvature. Off by
+        # default.
+        self.spread_curvature = False
+        # spread_trials: with edge_spread, the volume step's line search refreshes the rays' strain spread at every
+        # trial. Each trial's loss is then the loss of its volumes, and the chosen move needs no separate check
+        # (_spread_check). A trial also refreshes what else follows the volumes and has no path in the gradient: the
+        # texture's ray weights, the third cumulant of edge_skew and the traction's fill fractions. None, the
+        # default, takes spread_curvature's value.
+        self.spread_trials = None
+        # damp_rule: how the volume step's damping changes after an accepted move. 'fixed', the default, divides it by
+        # DAMP_ACCEPT. 'gain' sets the factor from the gain ratio (GAIN_NEUTRAL, GAIN_POWER), so a step whose model
+        # predicted the loss poorly raises the damping. 'gain' needs trials that give the loss of their volumes, which
+        # is the case without edge_spread or with spread_trials. It does not work with hard_equilibrium. joint_step
+        # shares the damping and keeps the fixed rule.
+        self.damp_rule = 'fixed'
         # support=True: MONSTR's support prior in place of the weak strain ridge (strain held at 0 outside the sample)
         self.support = support
         self.R = fit.M.R
@@ -2671,9 +2708,40 @@ class TomoFit:
         devs = []
         spreads = [] if (getattr(self, 'spread_gradient', True) and getattr(self, 'edge_spread', False)
                          and fit.eps_sd is not None) else None
+        # spread_curvature: the rays' Fisher blocks with the spread as a function of the ray's sums (_spread_blocks)
+        curved = spreads is not None and getattr(self, 'spread_curvature', False)
+        blocks = [] if curved else None
+        Fx = torch.zeros(P, nc + R, nc + R, device=fit.device, dtype=torch.float32) if curved else None
+        # spread_trials: the line search's trials refresh the rays' strain spread
+        follow = getattr(self, 'spread_trials', None)
+        follow = bool(getattr(self, 'edge_spread', False)) and (curved if follow is None else bool(follow))
+        rule = getattr(self, 'damp_rule', 'fixed')
+        if rule not in ('fixed', 'gain'):
+            raise ValueError(f'damp_rule is {rule!r}; it must be fixed or gain')
+        gain_rule = rule == 'gain'
+        if gain_rule and getattr(self, 'edge_spread', False) and not (follow and getattr(self, 'spread_gradient', True)):
+            raise ValueError('damp_rule gain with edge_spread needs spread_trials and spread_gradient: the gain ratio '
+                             'compares the loss whose spread follows the volumes with the gradient\'s model of it')
+        if gain_rule and getattr(self, 'hard_equilibrium', False) and self.elastic is not None:
+            raise ValueError('damp_rule gain does not work with hard_equilibrium: the projected step is not the one '
+                             'that the model\'s prediction is made for. Use damp_rule fixed.')
+        own = torch.zeros(P, R, device=fit.device, dtype=torch.float64) if (curved and tries is not None) else None
+        more = {}                                  # the spread's arguments, passed only when they are used
+        if spreads is not None:
+            more['spread'] = spreads
+        if blocks is not None:
+            more['spread_fisher'] = blocks
         with torch.no_grad():
             for sl in fit.chunks():
-                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs, spread=spreads)
+                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs, **more)
+                if blocks:
+                    part = blocks.pop()
+                    if part is None:                                      # no spread: the curvature stays as it is
+                        curved, Fx, own = False, None, None
+                    elif Fx is not None:
+                        Fx[sl] = self._spread_blocks(sl, F[sl], *part).float()
+                        if own is not None:                               # log_tries: the spread's own information
+                            own[sl] = torch.diagonal(part[1], dim1=1, dim2=2)
         fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))     # the deviance at this synced state
         self._part('ray_system')
         spread_V = spread_E = None
@@ -2683,11 +2751,12 @@ class TomoFit:
             gs = torch.cat(spreads, 0)
             if tries is not None:                  # log_tries: the gradient without the part through the spread
                 G_before = G[:, :2 * R].clone()
-                spread_state = self._spread_state_record(gs)
+                spread_state = self._spread_state_record(gs, own)
             with torch.no_grad():
                 spread_V, spread_E = self._spread_chain(gs, G)
             del spreads, gs
             self._part('spread_gradient')
+        del own
         spread_grad = None                         # log_tries: the gradient's part through the spread, in V and in E
         if G_before is not None:
             with torch.no_grad():
@@ -2697,6 +2766,10 @@ class TomoFit:
             del G_before, dG, sW, sU
         G, F = G.float(), F.float()
         Ffull, F = F, F[:, :2 * R, :2 * R].contiguous()            # the preconditioners use the (W, U) part
+        Fplain = Ffull if (curved and tries is not None) else None    # log_tries: the blocks without the spread
+        if curved:
+            Ffull = Fx                                             # the curvature's blocks carry the spread
+        del Fx, blocks
         gT = G[:, 2 * R:] if self.anisotropic else None
         V, E = self.V, self.E
         mask = self._eq_mask() if self.elastic is not None else None
@@ -2741,14 +2814,7 @@ class TomoFit:
         self.last_diagonal = (dV_, dE_) if getattr(self, 'keep_diagonal', False) else None
 
         def H_data(xV, xE):                                                        # the data's curvature alone
-            # With the rays split, each process projects the vector onto its own rays, and the back-projection sums
-            # the processes' parts. That sum is the curvature times the vector only when every process holds the
-            # same vector, so every process takes process 0's (in place; the CG's direction stays consistent).
-            agree_(xV, xE)
-            z = self._fwd(xV, E * xV[..., None] + V[..., None] * xE, trace=self.anisotropic)
-            y = torch.einsum('pab,pb->pa', Ffull, torch.cat(z, 1))
-            bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:] if self.anisotropic else None)
-            return bW + (E * bU).sum(-1), V[..., None] * bU
+            return self._data_curvature(Ffull, V, E, xV, xE)
 
         H_data = self._timed('cg_data', H_data)
 
@@ -2767,7 +2833,7 @@ class TomoFit:
         probes_due = evidence_due or bool(getattr(self, '_uncertainty_probes', 0))
         bE = None
         self._part('gradient')
-        for _ in range(6):
+        for _ in range(DAMP_TRIES):
             # A retry frees the last pass's preconditioner and solver arrays before it builds its own.
             prec = xV = xE = rV = rE = zV = zE = dV = dE = hV = hE = None
             lam_ = self.damp
@@ -2865,6 +2931,23 @@ class TomoFit:
                 if self._eq_residual_rms(E, mask) > HARD_EQ_TOL:          # the current strain, once (then it stays)
                     E = self._project_equilibrium(E, mask); self.E = E
                 xE = self._project_equilibrium(xE, mask)                    # the update, so every trial stays in it
+            d0 = self.data_loss() if follow else None      # spread_trials: the data loss at the start, for a return to it
+            # The quadratic model, without the damping, at the move of the full step's trial. The trial clamps the
+            # volume fractions, so its move can differ from the step.
+            model = None
+            if gain_rule or tries is not None:
+                mV = (V + xV).clamp(0, self.v_max) - V
+                hV, hE = H(mV, xE)
+                slope = agree_float(float(-(gV * free * mV).sum() + (bE * xE).sum()), V.device)
+                quad = agree_float(float((mV * hV).sum() + (xE * hE).sum()), V.device)
+                model = dict(slope=slope, curvature=quad, predicted=slope - 0.5 * quad)
+                if Fplain is not None:                     # log_tries: the part of that curvature through the spread
+                    hV, hE = self._data_curvature(Ffull, V, E, mV, xE)
+                    cV, cE = self._data_curvature(Fplain, V, E, mV, xE)
+                    model['spread_curvature'] = agree_float(float((mV * (hV - cV)).sum() + (xE * (hE - cE)).sum()),
+                                                            V.device)
+                    cV = cE = None
+                mV = hV = hE = None
             rec = None
             if tries is not None:
                 rec = self._try_record(lam_, dec, l0, V, E, xV, xE, fE, spread_grad, mask)
@@ -2874,11 +2957,23 @@ class TomoFit:
                 rec['probe'] = self._path_probe(V, E, xV, xE, TRY_LOG_ALPHAS[-1], mask)
                 tries.append(rec)
 
+            def held(alpha):
+                # The loss at alpha times the step with the ray maps that the fit holds, as (loss, data loss).
+                Vt, Et = (V + alpha * xV).clamp(0, self.v_max), E + alpha * xE
+                d1 = self._loss_and_rays(Vt, Et)[0]
+                return d1 + self.prior(Vt, Et, mask), d1
+
             def at(alpha, beta=0.0):
                 Vn, En = V + alpha * xV, E + alpha * xE
                 if beta:
                     Vn, En = Vn + beta * pV, En + beta * pE
                 Vn = Vn.clamp(0, self.v_max)
+                if follow:                        # spread_trials: the fit takes the trial's volumes, maps and spread
+                    self.V, self.E = Vn, En; self.sync(); self.refresh_spread()
+                    d1 = self.data_loss()
+                    if not math.isfinite(d1):     # a trial with a non-finite loss is never the best one
+                        d1 = math.inf
+                    return d1 + self.prior(Vn, En, mask), d1, Vn, En
                 if lean:                          # lean_passes: the trial's ray maps also, for the sync after the step
                     d1, Wn, en = self._loss_and_rays(Vn, En)
                     return d1 + self.prior(Vn, En, mask), d1, Vn, En, (Wn, en)
@@ -2941,11 +3036,25 @@ class TomoFit:
                 # the same key, so the trial is made again.
                 chosen = at(alpha, beta)
             l_best, d1, Vn, En = chosen[:4]
+            # The gain ratio: the loss's fall at the full step over the fall that the quadratic model predicts there.
+            # A model that predicts no fall gives no ratio. A full step with a non-finite loss gives the lowest ratio.
+            ratio = None
+            if model is not None:
+                l_full = tried[(1.0, 0.0)][0]
+                if math.isfinite(model['predicted']) and model['predicted'] > 0 and math.isfinite(l0):
+                    ratio = (l0 - l_full) / model['predicted'] if math.isfinite(l_full) else -math.inf
+                self.last_line['gain_ratio'] = ratio
             self._check_log = None
             if rec is not None:
                 rec['trials'] = [dict(alpha=k[0], beta=k[1], loss=v[0], data=v[1]) for k, v in tried.items()]
                 rec['spread_check'] = self._check_log = []
-            if l_best < l0 and getattr(self, 'edge_spread', False) and SPREAD_CHECK_TRIES > 0:
+                rec['gain'] = dict(model, ratio=ratio, spread_trials=follow)
+            if follow:                                 # spread_trials: the fit holds the last trial's state
+                if not l_best < l0:                    # no trial lowered the loss, so the fit returns to the start
+                    self.V, self.E = V, E; self.sync(); self.refresh_spread(); fit.remember_data_loss(d0)
+                elif not (self.V is Vn and self.E is En):
+                    self.V, self.E = Vn, En; self.sync(); self.refresh_spread(); fit.remember_data_loss(d1)
+            elif l_best < l0 and getattr(self, 'edge_spread', False) and SPREAD_CHECK_TRIES > 0:
                 l_best, d1, Vn, En, f_ = self._spread_check(V, E, Vn, En, l0, mask)
                 chosen = (l_best, d1, Vn, En, None)
                 self.last_line['spread_check'] = f_
@@ -2959,13 +3068,18 @@ class TomoFit:
                 # the previous step serves momentum and cg_warm only; without them it is not kept (volume-sized)
                 self._prev_step = (Vn - V, En - E) if (self.momentum or self.cg_warm) else None
                 self._last_rel_step = float((En - E).norm() / E.norm().clamp_min(1e-30))   # the strain's relative move
-                if not lean:
+                if follow:
+                    pass                              # spread_trials: the fit holds the chosen trial's state already
+                elif not lean:
                     self.V, self.E = Vn, En; self.sync(); fit.remember_data_loss(d1)
                 elif getattr(self, 'normalize', False):
                     self.V, self.E = Vn, En           # normalize_fractions below projects the maps, so none is made here
                 else:
                     self.V, self.E = Vn, En; self.sync(rays=chosen[4] if len(chosen) > 4 else None); fit.remember_data_loss(d1)
-                self.damp = max(self.damp / 3, 1e-6)
+                if gain_rule:
+                    self.damp = max(self.damp * _gain_factor(ratio), DAMP_MIN)
+                else:
+                    self.damp = max(self.damp / DAMP_ACCEPT, DAMP_MIN)
                 if getattr(self, 'normalize', False):
                     self.normalize_fractions()
                 self._volume_steps = getattr(self, '_volume_steps', 0) + 1
@@ -2975,12 +3089,34 @@ class TomoFit:
                 return math.sqrt(max(dec, 0.0) / (V.numel() + E.numel())), l0 - l_best
             if rec is not None:                    # a rejected try: the loss at shorter steps, the spread held and refreshed
                 rec['accepted'] = None
+                # With spread_trials the line search's trials refresh the spread, so the held losses are taken apart.
                 rec['held'] = [dict(alpha=a_, loss=t_[0], data=t_[1]) for a_ in TRY_LOG_ALPHAS
-                               if (a_, 0.0) not in tried for t_ in (at(a_),)]
+                               if follow or (a_, 0.0) not in tried for t_ in ((held if follow else at)(a_),)]
                 rec['refreshed'] = self._refreshed_losses(V, E, xV, xE, TRY_LOG_ALPHAS, mask)
-            self.damp *= 10
+            self.damp *= DAMP_REJECT
         self.last_step_se = 0.0
         return float('nan'), 0.0
+
+    def _data_curvature(self, Ffull, V, E, xV, xE):
+        """Returns the data's Gauss-Newton curvature at the volumes (V, E) times the vector (xV, xE), for volume_step.
+        Ffull holds the rays' Fisher blocks. With the blocks of _spread_blocks, the product includes how the rays'
+        strain spread changes with the volumes."""
+        R = self.R
+        nc = 3 * R if self.anisotropic else 2 * R
+        curved = Ffull.shape[1] > nc
+        # With the rays split, each process projects the vector onto its own rays, and the back-projection sums
+        # the processes' parts. That sum is the curvature times the vector only when every process holds the
+        # same vector, so every process takes process 0's (in place; the CG's direction stays consistent).
+        agree_(xV, xE)
+        z = self._fwd(xV, E * xV[..., None] + V[..., None] * xE, trace=self.anisotropic)
+        if curved:                                     # the change of the rays' second-moment sums
+            z = z + (self._moment_fwd(V, E, xV, xE),)
+        y = torch.einsum('pab,pb->pa', Ffull, torch.cat(z, 1))
+        bW, bU = self._back(y[:, :R], y[:, R:2 * R], y[:, 2 * R:nc] if self.anisotropic else None)
+        if not curved:
+            return bW + (E * bU).sum(-1), V[..., None] * bU
+        sV, sE = self._moment_back(V, E, y[:, nc:].contiguous())
+        return bW + (E * bU).sum(-1) + sV, V[..., None] * bU + sE
 
     def _prior_parts(self, V, E, mask=None):
         """Return the prior's terms at (V, E) by name: ridge, smoothness, density and equilibrium (with the traction).
@@ -3002,7 +3138,13 @@ class TomoFit:
         over the free strains and over the voxels with material. volume_step adds the line search's losses (trials),
         the spread check's losses (spread_check) and the accepted move (accepted, None for a rejected try). For a
         rejected try it adds the loss at TRY_LOG_ALPHAS times the full step, with the spread held (held) and with the
-        spread refreshed (refreshed)."""
+        spread refreshed (refreshed).
+
+        volume_step also adds gain. It holds the quadratic model, without the damping, at the move of the full step's
+        trial: the slope's size (slope), the curvature (curvature) and the predicted fall of the loss (predicted). It
+        holds the gain ratio (ratio), which is the loss's fall at the full step over the predicted fall, and whether
+        the trials refreshed the spread (spread_trials). With spread_curvature it holds the part of the curvature
+        that comes through the spread (spread_curvature)."""
         parts = self._prior_parts(V, E, mask)
         prior = self.prior(V, E, mask)
         inside = V > 0
@@ -3025,21 +3167,35 @@ class TomoFit:
         self.V, self.E = V, E; self.sync(); self.refresh_spread()
         return out
 
-    def _spread_state_record(self, gs):
+    def _spread_state_record(self, gs, own=None):
         """Return the state of the rays' strain spread, for log_tries. gs (rays, R) is the data loss's gradient with
         respect to the spread (fit.eps_sd). pull is the sum over the rays of gs times the spread. It is the loss's
         derivative with respect to the logarithm of a common factor on every ray's spread, so a negative pull means
         that the loss falls when the spreads grow. wider and narrower are the negative and the positive parts of that
-        sum. rms is the spread's root mean square over the rays that cross material, and rays is their number."""
+        sum. rms is the spread's root mean square over the rays that cross material, and rays is their number.
+
+        own (rays, R) is each ray's Fisher information on its own spread, or None. With it, information is the sum of
+        own times the spread squared. newton_gain is the sum of gs^2 / (2 own), the fall of the loss that each ray's
+        own Newton step in its spread predicts. beyond is the share of the absolute pull on rays whose Newton step is
+        larger than their spread. The first-order model of the spread does not hold for such a step."""
         fit = self.fit
         sd = fit.eps_sd.double()
         each = gs * sd
         live = fit.W > EPS_W_MIN
         n = all_sum_float(float(live.sum()), fit.device)
-        return dict(pull=all_sum_float(float(each.sum()), fit.device),
-                    wider=all_sum_float(float(each.clamp(max=0).sum()), fit.device),
-                    narrower=all_sum_float(float(each.clamp(min=0).sum()), fit.device),
-                    rms=math.sqrt(all_sum_float(float((sd ** 2 * live).sum()), fit.device) / max(n, 1.0)), rays=int(n))
+        out = dict(pull=all_sum_float(float(each.sum()), fit.device),
+                   wider=all_sum_float(float(each.clamp(max=0).sum()), fit.device),
+                   narrower=all_sum_float(float(each.clamp(min=0).sum()), fit.device),
+                   rms=math.sqrt(all_sum_float(float((sd ** 2 * live).sum()), fit.device) / max(n, 1.0)), rays=int(n))
+        if own is not None:
+            known = own > 0
+            total = all_sum_float(float(each.abs().sum()), fit.device)
+            far = all_sum_float(float((each.abs() * (gs.abs() > own * sd)).sum()), fit.device)
+            out.update(information=all_sum_float(float((own * sd ** 2).sum()), fit.device),
+                       newton_gain=all_sum_float(float(torch.where(known, gs ** 2 / (2 * own).clamp_min(
+                           torch.finfo(own.dtype).tiny), torch.zeros_like(gs)).sum()), fit.device),
+                       beyond=far / total if total > 0 else 0.0)
+        return out
 
     def _try_parts(self, V, xV, xE, dec_V, dec_E):
         """Return where one try's step and its Newton decrement lie, for log_tries. dec_V and dec_E hold each volume
@@ -3091,7 +3247,7 @@ class TomoFit:
         V (sum_c w_c E_c)^2 (refresh_spread) and eps = U / W. The parts through W and U are added to G's columns
         (rays, 2R) in place, and the part through acc2 is returned as the volumes' gradients (gV, gE). Without it, the
         fit's fixed point is not a stationary point of its loss. With edge_skew, the third cumulant is held fixed."""
-        fit, R, C = self.fit, self.R, self.C
+        fit, R = self.fit, self.R
         W, eps, sd = fit.W.double(), fit.eps[:, :R].double(), fit.eps_sd.double()
         live = (W > EPS_W_MIN) & (sd > 0)
         Wc = W.clamp_min(EPS_W_MIN)
@@ -3101,23 +3257,76 @@ class TomoFit:
         G[:, R:2 * R] += gv * (-2 * eps / Wc)
         gA = (gv / Wc).to(self.V.dtype)                                                    # d loss / d acc2
         del gv, m2, live, Wc, W, eps, sd
-        V, E, P = self.V, self.E, gA.shape[0]
-        iu, mult = _spread_monomials(C, 2)
-        per = max(1, (VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else self.proj.Q) // R)
+        return self._moment_back(self.V, self.E, gA)
+
+    def _moment_groups(self):
+        """Returns the products of two strain components (_spread_monomials) in the groups that one projection takes,
+        as a list of lists of (index pair, multiplicity). _moment_fwd and _moment_back project one group at a time."""
+        pairs = list(zip(*_spread_monomials(self.C, 2)))
+        per = max(1, (VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else self.proj.Q) // self.R)
+        return [pairs[j0:j0 + per] for j0 in range(0, len(pairs), per)]
+
+    def _moment_back(self, V, E, gA):
+        """Returns the volumes' gradients (gV, gE) from gA (rays, R), a gradient with respect to each ray's second-moment
+        sum. That sum is the projection of V (sum_c w_c E_c)^2 (refresh_spread's acc2). It is the adjoint of _moment_fwd
+        at the volumes (V, E)."""
+        R, P = self.R, gA.shape[0]
         gV, gE = torch.zeros_like(V), torch.zeros_like(E)
-        for j0 in range(0, len(iu), per):
-            js = range(j0, min(j0 + per, len(iu)))
-            ww = torch.stack([_weight_product(self.w_ray, iu[j], mult[j]) for j in js], -1)             # (rays, k)
-            B = self.proj.with_q(R * len(js)).back((gA[:, :, None] * ww[:, None, :]).reshape(P, -1).contiguous())
-            B = B.reshape(*V.shape[:3], R, len(js))
+        for group in self._moment_groups():
+            ww = torch.stack([_weight_product(self.w_ray, cs, k) for cs, k in group], -1)                # (rays, k)
+            B = self.proj.with_q(R * len(group)).back((gA[:, :, None] * ww[:, None, :]).reshape(P, -1).contiguous())
+            B = B.reshape(*V.shape[:3], R, len(group))
             del ww
-            for k, j in enumerate(js):
-                c, d = iu[j]; b = B[..., k]
+            for k, ((c, d), _) in enumerate(group):
+                b = B[..., k]
                 gV += b * E[..., c] * E[..., d]
                 gE[..., c] += V * b * E[..., d]
                 gE[..., d] += V * b * E[..., c]
             del B
         return gV, gE
+
+    def _moment_fwd(self, V, E, xV, xE):
+        """Returns the first-order change (rays, R) of each ray's second-moment sum (refresh_spread's acc2) when the
+        volumes (V, E) change by (xV, xE)."""
+        R, n = self.R, V.shape[0]
+        out = None
+        for group in self._moment_groups():
+            vols = torch.stack([xV * E[..., c] * E[..., d] + V * (xE[..., c] * E[..., d] + E[..., c] * xE[..., d])
+                                for (c, d), _ in group], -1)                                             # (n, n, n, R, k)
+            rays = self.proj.with_q(R * len(group)).fwd(vols.reshape(n, n, n, R * len(group)).contiguous())
+            del vols
+            ww = torch.stack([_weight_product(self.w_ray, cs, k) for cs, k in group], -1)                # (rays, k)
+            part = (rays.reshape(-1, R, len(group)) * ww[:, None, :]).sum(-1)
+            out = part if out is None else out + part
+            del rays, ww
+        return out
+
+    def _spread_blocks(self, sl, F, Fqs, Fss):
+        """Returns the Fisher blocks of the rays sl with each ray's strain spread taken as a function of the ray's sums,
+        for volume_step's curvature (spread_curvature). F (Pc, nc, nc) is the Fisher information of the ray quantities
+        (W, U and, with elastic anisotropy, the projected trace). Fqs (Pc, nc, R) and Fss (Pc, R, R) are the blocks
+        that involve the spread (FitB.ray_system's spread_fisher). The result (Pc, nc + R, nc + R) is the Fisher
+        information of the ray quantities and the second-moment sums (refresh_spread's acc2), in that order. The
+        spread's first-order change is the one whose adjoint _spread_chain applies to the gradient. A ray with no
+        material or no spread gets no part through its spread."""
+        fit, R = self.fit, self.R
+        nc = F.shape[1]
+        W, eps, sd = fit.W[sl].to(F.dtype), fit.eps[sl, :R].to(F.dtype), fit.eps_sd[sl].to(F.dtype)
+        live = (W > EPS_W_MIN) & (sd > 0)
+        D = torch.where(live, 1 / (2 * sd * W), torch.zeros_like(sd))                      # d sd / d acc2
+        # The spread's change is B (dW, dU) + D d acc2, since sd^2 = acc2 / W - eps^2 and eps = U / W.
+        B = torch.zeros(F.shape[0], R, nc, dtype=F.dtype, device=F.device)
+        idx = torch.arange(R, device=F.device)
+        B[:, idx, idx] = D * (eps ** 2 - sd ** 2)
+        B[:, idx, R + idx] = -2 * D * eps
+        out = torch.zeros(F.shape[0], nc + R, nc + R, dtype=F.dtype, device=F.device)
+        FB = torch.einsum('pan,pnb->pab', Fqs, B)
+        out[:, :nc, :nc] = F + FB + FB.transpose(1, 2) + torch.einsum('pna,pnm,pmb->pab', B, Fss, B)
+        cross = (Fqs + torch.einsum('pna,pnm->pam', B, Fss)) * D[:, None, :]
+        out[:, :nc, nc:] = cross
+        out[:, nc:, :nc] = cross.transpose(1, 2)
+        out[:, nc:, nc:] = D[:, :, None] * Fss * D[:, None, :]
+        return out
 
     def _spread_check(self, V, E, Vn, En, l0, mask):
         """The volume step's line search holds the rays' strain spread (edge_spread) at the step's start, so a move that
@@ -4964,7 +5173,7 @@ class TomoFit:
                 fit.g = g_keep
 
         l0 = total(V, E, fit.g)
-        for _ in range(6):
+        for _ in range(DAMP_TRIES):
             lam_ = self.damp
             Ag = Fg + lam_ * torch.diag(torch.diagonal(Fg))
             Ag_inv = torch.linalg.inv(Ag)
@@ -5003,9 +5212,9 @@ class TomoFit:
                 l1 = total(Vn, En, gn)
                 if l1 < l0:
                     self.V, self.E, fit.g = Vn, En, gn; self.sync()
-                    self.damp = max(self.damp / 3, 1e-6)
+                    self.damp = max(self.damp / DAMP_ACCEPT, DAMP_MIN)
                     return math.sqrt(max(dec, 0.0) / (V.numel() + E.numel() + len(idx))), l0 - l1
-            self.damp *= 10
+            self.damp *= DAMP_REJECT
         return float('nan'), 0.0
 
 
