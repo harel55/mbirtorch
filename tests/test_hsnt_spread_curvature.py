@@ -20,6 +20,7 @@ MODEL_TOL = 1e-4                          # a number of the step's quadratic mod
 LOW_FILL = 0.9                            # the factor on the volume fractions in the test whose step is held at a bound
 BOUND_ROOM = 1.02                         # that test's upper bound, relative to the largest volume fraction
 PENALTY = 1e30                            # the loss added to every moved state, in the test that turns all tries down
+MODEL_CURVATURE_FACTOR = 100.0            # the factor on the model's data curvature, in the test whose model predicts a rise
 
 
 def _anisotropic(tf):
@@ -292,6 +293,58 @@ def test_a_full_step_with_a_non_finite_loss_counts_as_the_worst():
     assert tf.last_line['alpha'] != 1.0
     assert math.isclose(tf.damp, damp * DAMP_REJECT)
     assert tf.loss() < l0 and _state_is_current(tf)
+
+
+def test_gain_factor_for_a_model_that_predicts_no_fall():
+    """The gain rule raises the damping by DAMP_REJECT when the step's model predicts no fall of the loss at the full
+    step. With a predicted fall, or without a finite prediction, the factor is the gain ratio's."""
+    assert _gain_factor(None, 0.0) == DAMP_REJECT
+    assert _gain_factor(None, -1.0) == DAMP_REJECT
+    assert _gain_factor(1.0, -1.0) == DAMP_REJECT
+    assert _gain_factor(None, math.nan) == 1.0
+    assert _gain_factor(None, 1.0) == 1.0
+    assert _gain_factor(1.0, 1.0) == 1.0 / DAMP_ACCEPT
+
+
+def test_gain_rule_raises_the_damping_when_the_model_predicts_a_rise():
+    """With damp_rule 'gain', an accepted move multiplies the damping by DAMP_REJECT when the step's model predicts
+    no fall of the loss at the full step. The step then has no gain ratio. The test takes a step that follows steps
+    with high gain ratios, so the gain ratio alone would lower the damping."""
+    tf = _fit()
+    tf.spread_trials = True
+    tf.damp_rule = 'gain'
+    tf.log_tries = True
+    for _ in range(STEPS):
+        tf.volume_step()
+    assert tf.last_line['gain_ratio'] > GAIN_NEUTRAL
+    damp = tf.damp
+    loss, curvature = tf.loss, tf._data_curvature
+    state = dict(armed=False, scaled=0)
+
+    # The step takes its starting loss after its solve and before its model. So the first curvature product after
+    # that loss is the model's. The test multiplies that product, and the model's curvature then exceeds twice its
+    # slope.
+    def loss_then_arm(*args, **kwargs):
+        state['armed'] = state['scaled'] == 0
+        return loss(*args, **kwargs)
+
+    def inflated(*args):
+        out = curvature(*args)
+        if state['armed']:
+            state['armed'] = False
+            state['scaled'] += 1
+            out = tuple(MODEL_CURVATURE_FACTOR * o for o in out)
+        return out
+    l0 = loss()
+    tf.loss, tf._data_curvature = loss_then_arm, inflated
+    tf.volume_step()
+    tf.loss, tf._data_curvature = loss, curvature
+    assert state['scaled'] == 1 and len(tf.last_tries) == 1
+    gain = tf.last_tries[0]['gain']
+    assert gain['predicted'] <= 0 and gain['ratio'] is None and tf.last_line['gain_ratio'] is None
+    assert tf.last_tries[0]['accepted'] is not None and tf.loss() < l0
+    assert math.isclose(tf.damp, damp * DAMP_REJECT)
+    assert _state_is_current(tf)
 
 
 def test_gain_rule_needs_trials_with_the_spread_refreshed():

@@ -926,11 +926,15 @@ def _weight_product(w, cs, k):
     return out
 
 
-def _gain_factor(ratio):
+def _gain_factor(ratio, predicted=None):
     """Returns the factor that TomoFit.damp_rule 'gain' applies to the volume step's damping after an accepted move.
     ratio is the step's gain ratio, or None when the step has none. The factor is 1 at GAIN_NEUTRAL and without a
     ratio. It falls to 1 / DAMP_ACCEPT as the ratio nears 1. It rises to DAMP_REJECT when the full step raised the
-    loss by much."""
+    loss by much. predicted is the fall of the loss that the step's quadratic model predicts at the full step, or
+    None when it is not known. The factor is DAMP_REJECT when predicted is zero or negative, because the full step
+    is then too long by its own model."""
+    if predicted is not None and predicted <= 0:
+        return DAMP_REJECT
     if ratio is None or math.isnan(ratio):
         return 1.0
     factor = 1.0 - ((ratio - GAIN_NEUTRAL) / (1.0 - GAIN_NEUTRAL)) ** GAIN_POWER
@@ -1062,7 +1066,8 @@ class TomoFit:
         self.spread_trials = None
         # damp_rule: how the volume step's damping changes after an accepted move. 'fixed', the default, divides it by
         # DAMP_ACCEPT. 'gain' sets the factor from the gain ratio (GAIN_NEUTRAL, GAIN_POWER), so a step whose model
-        # predicted the loss poorly raises the damping. 'gain' needs trials that give the loss of their volumes, which
+        # predicted the loss poorly raises the damping. A step whose model predicts no fall of the loss at the full
+        # step multiplies the damping by DAMP_REJECT. 'gain' needs trials that give the loss of their volumes, which
         # is the case without edge_spread or with spread_trials. It does not work with hard_equilibrium. joint_step
         # shares the damping and keeps the fixed rule.
         self.damp_rule = 'fixed'
@@ -3077,7 +3082,7 @@ class TomoFit:
                 else:
                     self.V, self.E = Vn, En; self.sync(rays=chosen[4] if len(chosen) > 4 else None); fit.remember_data_loss(d1)
                 if gain_rule:
-                    self.damp = max(self.damp * _gain_factor(ratio), DAMP_MIN)
+                    self.damp = max(self.damp * _gain_factor(ratio, model['predicted']), DAMP_MIN)
                 else:
                     self.damp = max(self.damp / DAMP_ACCEPT, DAMP_MIN)
                 if getattr(self, 'normalize', False):
