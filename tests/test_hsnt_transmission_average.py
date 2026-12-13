@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
-from mbirtorch.hsnt.strain.tomo import FineProjector, MultiProjector, TomoFit
+from mbirtorch.hsnt.strain.tomo import DetectorSubRays, FineProjector, MultiProjector, TomoFit
 
 G = 4                     # rays per detector pixel (a fine grid of factor 2)
 PIXELS = 24               # detector pixels in the FitB tests
@@ -206,26 +206,44 @@ def test_unsupported_steps_refuse():
         plain.set_transmission_average()
 
 
-def _mounted_fit(series=MOUNTED, rows=None, seed=6):
-    """A TomoFit with transmission averaging on the mounted series, with Poisson data from a nearby volume (the same
-    data for any rows: rows picks this process's detector pixels of the full data)."""
-    gen = torch.Generator().manual_seed(seed)
-    n = 2 * N_DET
-    V = torch.zeros(n, n, n, 1); V[3:9, 2:10, 3:8] = 0.08; V[5:7, 4:6, 4:6] = 0.0
+def _grid_proj(grid, series):
+    """The projector of a test grid: 'fine' (a FineProjector, volume side 2 N_DET) or 'detector' (a MultiProjector of
+    side N_DET, averaged over 2 x 2 native pixels by set_transmission_average(factor=2))."""
+    if grid == 'fine':
+        return FineProjector(N_DET, series, 2, ror_mask=False, factor=2)
+    return MultiProjector(N_DET, series, 2, ror_mask=False)
+
+
+def _grid_volumes(grid, gen):
+    """A cube-like volume with a hole for the test grid, and a strain field on it."""
+    if grid == 'fine':
+        n = 2 * N_DET
+        V = torch.zeros(n, n, n, 1); V[3:9, 2:10, 3:8] = 0.08; V[5:7, 4:6, 4:6] = 0.0
+    else:
+        n = N_DET
+        V = torch.zeros(n, n, n, 1); V[1:5, 1:5, 1:4] = 0.08; V[2, 2, 2] = 0.0
     E = 1e-4 * torch.randn(n, n, n, 1, 6, generator=gen) * V[..., None]
-    full = _tomo(FineProjector(N_DET, MOUNTED, 2, ror_mask=False, factor=2), V * 1.05, E)
-    full.set_transmission_average()
+    return V, E
+
+
+def _mounted_fit(series=MOUNTED, rows=None, seed=6, grid='fine'):
+    """A TomoFit with transmission averaging on the mounted series, with Poisson data from a nearby volume (the same
+    data for any rows: rows picks this process's detector pixels of the full data). grid: 'fine' or 'detector'."""
+    gen = torch.Generator().manual_seed(seed)
+    V, E = _grid_volumes(grid, gen)
+    factor = None if grid == 'fine' else 2
+    full = _tomo(_grid_proj(grid, MOUNTED), V * 1.05, E)
+    full.set_transmission_average(factor)
     fit = full.fit; P = fit.P // G
     m = torch.cat([fit.mean(s_)[0] for s_ in fit.chunks()]).reshape(P, G, -1).mean(1)
     T = (torch.poisson(DOSE * m.double(), generator=gen) / DOSE).clamp_min(1.0 / DOSE).float()
+    tf = _tomo(_grid_proj(grid, series), V, E)
     if rows is None:
-        tf = _tomo(FineProjector(N_DET, series, 2, ror_mask=False, factor=2), V, E)
         tf.fit.T = T
     else:
-        tf = _tomo(FineProjector(N_DET, series, 2, ror_mask=False, factor=2), V, E)
         tf.fit.T = T[torch.as_tensor(rows)]
         tf.fit.ray_index = np.asarray(rows)
-    tf.set_transmission_average()
+    tf.set_transmission_average(factor)
     return tf
 
 
@@ -253,12 +271,13 @@ def _loss_at(tf, put, x):
     return v
 
 
-def test_mount_and_view_offset_gradients():
+@pytest.mark.parametrize('grid', ['fine', 'detector'])
+def test_mount_and_view_offset_gradients(grid):
     """With transmission averaging, the gradient the mount and per-view steps use (the rays' gradient times the
     projections' derivative) matches finite differences of the averaged loss for a mount shift, a rotation, the
     centre-of-rotation offset and one view's channel offset; and the loss after a mount change equals the sub-ray
-    reference."""
-    tf = _mounted_fit()
+    reference. On the fine grid and on the detector grid (DetectorSubRays)."""
+    tf = _mounted_fit(grid=grid)
     proj = tf.proj
     (_, _, sh0, ro0), _ = proj.parts[1]
     off0 = proj.offsets[1]
@@ -286,9 +305,10 @@ def test_mount_and_view_offset_gradients():
     assert abs(fit.data_loss() - want) <= 1e-5 * abs(want)
 
 
-def test_mount_and_view_steps_lower_the_loss():
+@pytest.mark.parametrize('grid', ['fine', 'detector'])
+def test_mount_and_view_steps_lower_the_loss(grid):
     """mount_step and view_offset_step run with transmission averaging and do not raise the loss."""
-    tf = _mounted_fit()
+    tf = _mounted_fit(grid=grid)
     l0 = tf.loss()
     tf.mount_step()
     l1 = tf.loss()
@@ -316,27 +336,93 @@ def _split_numbers(tf):
                 pixels=fit.fisher_subset_info['pixels'])
 
 
-def _split_worker(rank, world, init_file, out_file):
+def _split_worker(rank, world, init_file, out_file, grid):
     dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world)
     try:
         views, rows = _split_rows(rank, world)
         series = [(tr, ANGLES[views]) for tr, _ in MOUNTED]
-        out = _split_numbers(_mounted_fit(series, rows))
+        out = _split_numbers(_mounted_fit(series, rows, grid=grid))
         if rank == 0:
             np.savez(out_file, **out)
     finally:
         dist.destroy_process_group()
 
 
-def test_split_matches_unsplit():
+@pytest.mark.parametrize('grid', ['fine', 'detector'])
+def test_split_matches_unsplit(grid):
     """With transmission averaging and the rays split over processes by views, the data loss, the global gradient and
-    the Fisher information from the pixel subset equal the unsplit fit's."""
-    one = _split_numbers(_mounted_fit())
+    the Fisher information from the pixel subset equal the unsplit fit's, on the fine grid and on the detector grid."""
+    one = _split_numbers(_mounted_fit(grid=grid))
     with tempfile.TemporaryDirectory() as d:
         init_file, out_file = os.path.join(d, 'init'), os.path.join(d, 'out.npz')
-        mp.spawn(_split_worker, args=(WORLD, init_file, out_file), nprocs=WORLD, join=True)
+        mp.spawn(_split_worker, args=(WORLD, init_file, out_file, grid), nprocs=WORLD, join=True)
         two = dict(np.load(out_file))
     assert int(two['pixels']) == one['pixels']
     assert abs(float(two['loss']) - one['loss']) <= SPLIT_TOL * abs(one['loss'])
     np.testing.assert_allclose(two['grad'], one['grad'], rtol=SPLIT_TOL, atol=SPLIT_GRAD_TOL * np.abs(one['grad']).max())
     np.testing.assert_allclose(two['fisher'], one['fisher'], rtol=SPLIT_TOL, atol=SPLIT_TOL * np.abs(one['fisher']).max())
+
+
+def _up(x, f=2):
+    """x (n, n, n, ...) made block-constant on a grid f times finer."""
+    return x.repeat_interleave(f, 0).repeat_interleave(f, 1).repeat_interleave(f, 2)
+
+
+def test_detector_sub_rays_match_fine_grid():
+    """DetectorSubRays projects a detector-grid volume exactly as a FineProjector with sub-rays projects the same volume
+    made block-constant on its fine grid, with the mounts and per-view offsets; its back projection is the adjoint."""
+    gen = torch.Generator().manual_seed(9)
+    n, Q = N_DET, 3
+    extra = [None, 0.1 * torch.randn(len(ANGLES), generator=gen).numpy()]
+    det = DetectorSubRays(n, MOUNTED, Q, [0.0, 0.2], False, 2, extra)
+    fine = FineProjector(n, MOUNTED, Q, [0.0, 0.2], False, 2, extra, sub_rays=True)
+    x = torch.rand(n, n, n, Q, generator=gen)
+    a, b = det.fwd(x), fine.fwd(_up(x))
+    assert torch.allclose(a, b, rtol=PROJ_TOL, atol=PROJ_TOL * float(b.abs().max()))
+    y = torch.rand(a.shape, generator=gen)
+    lhs, rhs = float((a.double() * y.double()).sum()), float((x.double() * det.back(y).double()).sum())
+    assert abs(lhs - rhs) <= PROJ_TOL * abs(lhs), (lhs, rhs)
+    s1 = det.project_series(1, x)
+    assert torch.allclose(s1, fine.project_series(1, _up(x)), rtol=PROJ_TOL, atol=PROJ_TOL * float(s1.abs().max()))
+
+
+def test_detector_grid_average_matches_fine_grid_and_reference():
+    """On the detector grid, set_transmission_average(factor=2) gives the fine grid's averaged loss for the same volume
+    made block-constant (the same data), equals the sub-ray reference (each pixel's mean over its sub-rays' full model),
+    differs from the mean path's loss at edge pixels, and a volume step lowers the objective."""
+    gen = torch.Generator().manual_seed(10)
+    V, E = _grid_volumes('detector', gen)
+    det = _tomo(MultiProjector(N_DET, MOUNTED, 2, ror_mask=False), V, E)
+    mean_path = _tomo(MultiProjector(N_DET, MOUNTED, 2, ror_mask=False), V, E)
+    fine = _tomo(FineProjector(N_DET, MOUNTED, 2, ror_mask=False, factor=2), _up(V), _up(E))
+    det.set_transmission_average(2)
+    fine.set_transmission_average()
+    assert isinstance(det.proj, DetectorSubRays) and det.fit.group == G
+    fit, M = det.fit, det.fit.M
+    P = fit.P // G
+    m = torch.cat([fit.mean(s_)[0] for s_ in fit.chunks()]).reshape(P, G, -1).mean(1)
+    T = (torch.poisson(DOSE * m.double(), generator=gen) / DOSE).clamp_min(1.0 / DOSE).float()
+    for t_ in (det, fine, mean_path):
+        t_.fit.T = T
+    got, other = det.fit.data_loss(), fine.fit.data_loss()
+    assert abs(got - other) <= 1e-5 * abs(other), (got, other)
+    ref = FitB(M, T.repeat_interleave(G, 0), fit.g, fit.W, fit.f, eps=fit.eps, chunk=64)
+    mr = torch.cat([ref.mean(s_)[0] for s_ in ref.chunks()]).reshape(P, G, -1).mean(1)
+    from mbirtorch.hsnt.strain.model import deviance_terms
+    want = float(deviance_terms(mr.double(), T.double(), M.d.double(), None).sum())
+    assert abs(got - want) <= 1e-5 * abs(want), (got, want)
+    Wg = fit.W.reshape(P, G, -1)
+    assert float((Wg.amax(1) - Wg.amin(1)).max()) > 0                      # pixels whose sub-rays differ (edges)
+    assert abs(mean_path.fit.data_loss() - got) > 1e-6 * abs(got)
+    det.V = (det.V * 0.9).contiguous(); det.sync()
+    before = det.loss()
+    det.volume_step()
+    assert det.loss() < before
+
+
+def test_detector_grid_needs_a_factor():
+    """On the detector grid, set_transmission_average needs the binning factor."""
+    V, E = _grid_volumes('detector', torch.Generator().manual_seed(11))
+    tf = _tomo(MultiProjector(N_DET, MOUNTED, 2, ror_mask=False), V, E)
+    with pytest.raises(ValueError):
+        tf.set_transmission_average()
