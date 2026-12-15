@@ -28,8 +28,6 @@ MOUNTED = [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), ANGLES),
            (((1, 2, 0), (1, 1, 1), (0.3, -0.2, 0.4), (0.8, -0.5, 0.3)), ANGLES)]
 GEOM_TOL = 3e-2           # the mount and view-offset gradients against finite differences of the loss (single precision)
 SPLIT_TOL = 1e-5          # split against unsplit sums (single-precision rays summed in another order)
-SPLIT_GRAD_TOL = 1e-4     # ... for the global gradient, relative to its largest component: without averaging the split
-                          # already moves the lattice parameter's component by 4e-5 of it (single-precision model)
 WORLD = 2                 # processes in the split test
 FISHER_PIXELS = 30        # the global step's Fisher subset in the split test, in detector pixels
 REF_FACTOR = 8            # the sub-ray reference: the volume block-constant on a grid this many times finer
@@ -156,15 +154,20 @@ def test_gradients_by_finite_differences():
         assert abs(float(gg[k]) - fd) <= FD_TOL * max(abs(fd), 1.0), (i, float(gg[k]), fd)
 
 
-def _tomo(proj, V, E=None, seed=0):
-    """A single-precision TomoFit on proj with flat data, for the volume fractions V (and strain E), with random view
-    weights."""
+def _view_weights(views, seed=0):
+    """Random strain weights (views, 6) for a projector with this many views."""
+    return 2 * torch.rand(views, 6, generator=torch.Generator().manual_seed(seed)) - 1
+
+
+def _tomo(proj, V, E=None, seed=0, weights=None):
+    """A single-precision TomoFit on proj with flat data, for the volume fractions V (and strain E). weights holds the
+    views' strain weights (views, 6), and by default they are random (_view_weights)."""
     M, g = _model(torch.float32)
     P = sum(proj.counts)
     fit = FitB(M, torch.ones(P, M.K), g, torch.ones(P, 1), torch.zeros(M.J, M.K), eps=torch.zeros(P, 1), chunk=64)
     n, C = V.shape[0], 6
     E = torch.zeros(n, n, n, 1, C) if E is None else E
-    w = 2 * torch.rand(proj.V, C, generator=torch.Generator().manual_seed(seed)) - 1
+    w = _view_weights(proj.V, seed) if weights is None else weights
     return TomoFit(fit, proj, V, E, weights=w, elastic=[(211e9, 0.29)])
 
 
@@ -232,18 +235,22 @@ def _grid_volumes(grid, gen):
     return V, E
 
 
-def _mounted_fit(series=MOUNTED, rows=None, seed=6, grid='fine'):
+def _mounted_fit(series=MOUNTED, rows=None, seed=6, grid='fine', views=None):
     """A TomoFit with transmission averaging on the mounted series, with Poisson data from a nearby volume (the same
-    data for any rows: rows picks this process's detector pixels of the full data). grid: 'fine' or 'detector'."""
+    data for any rows: rows picks this process's detector pixels of the full data). views lists this process's views
+    of each series, and those views keep the strain weights that they have in the full fit. grid: 'fine' or
+    'detector'."""
     gen = torch.Generator().manual_seed(seed)
     V, E = _grid_volumes(grid, gen)
     factor = None if grid == 'fine' else 2
-    full = _tomo(_grid_proj(grid, MOUNTED), V * 1.05, E)
+    w_full = _view_weights(len(MOUNTED) * len(ANGLES))
+    w = w_full if views is None else w_full.reshape(len(MOUNTED), len(ANGLES), -1)[:, views].reshape(-1, w_full.shape[1])
+    full = _tomo(_grid_proj(grid, MOUNTED), V * 1.05, E, weights=w_full)
     full.set_transmission_average(factor)
     fit = full.fit; P = fit.P // G
     m = torch.cat([fit.mean(s_)[0] for s_ in fit.chunks()]).reshape(P, G, -1).mean(1)
     T = (torch.poisson(DOSE * m.double(), generator=gen) / DOSE).clamp_min(1.0 / DOSE).float()
-    tf = _tomo(_grid_proj(grid, series), V, E)
+    tf = _tomo(_grid_proj(grid, series), V, E, weights=w)
     if rows is None:
         tf.fit.T = T
     else:
@@ -347,7 +354,7 @@ def _split_worker(rank, world, init_file, out_file, grid):
     try:
         views, rows = _split_rows(rank, world)
         series = [(tr, ANGLES[views]) for tr, _ in MOUNTED]
-        out = _split_numbers(_mounted_fit(series, rows, grid=grid))
+        out = _split_numbers(_mounted_fit(series, rows, grid=grid, views=views))
         if rank == 0:
             np.savez(out_file, **out)
     finally:
@@ -365,7 +372,7 @@ def test_split_matches_unsplit(grid):
         two = dict(np.load(out_file))
     assert int(two['pixels']) == one['pixels']
     assert abs(float(two['loss']) - one['loss']) <= SPLIT_TOL * abs(one['loss'])
-    np.testing.assert_allclose(two['grad'], one['grad'], rtol=SPLIT_TOL, atol=SPLIT_GRAD_TOL * np.abs(one['grad']).max())
+    np.testing.assert_allclose(two['grad'], one['grad'], rtol=SPLIT_TOL, atol=SPLIT_TOL * np.abs(one['grad']).max())
     np.testing.assert_allclose(two['fisher'], one['fisher'], rtol=SPLIT_TOL, atol=SPLIT_TOL * np.abs(one['fisher']).max())
 
 
