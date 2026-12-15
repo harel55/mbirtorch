@@ -5121,7 +5121,19 @@ def _spread_fit_off_truth():
 def test_log_tries_keeps_the_step_and_records_the_slopes():
     """With log_tries, volume_step moves the volumes as it does without it, and last_tries holds one record per try. A
     rejected try's record gives the loss at short steps with the rays' strain spread held and refreshed. The refreshed
-    loss falls at the rate of the Newton decrement, and the two losses part at the rate of spread_slope."""
+    loss falls at the rate of the Newton decrement, and the two losses part at the rate of spread_slope. The test runs
+    on one CPU thread. Sums over several threads vary in the last bits from run to run, and such a difference can turn
+    one of the two fits' damping loops to another try."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        _check_log_tries_step()
+    finally:
+        torch.set_num_threads(threads)
+
+
+def _check_log_tries_step():
+    """The checks of test_log_tries_keeps_the_step_and_records_the_slopes."""
     import json
     _spread_fit_off_truth().volume_step()                  # the projection kernels compile before the two steps compared
     plain, logged = _spread_fit_off_truth(), _spread_fit_off_truth()
