@@ -33,6 +33,7 @@ from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, 
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 from .incompat import INC_NORM_WEIGHTS, incompatibility, incompatibility_T, incompatibility_rows
+from .memory import chunk_items, host_slab_bytes, invert_bytes, ray_sum_bytes, texture_ray_bytes
 
 STRAIN_PRIOR_SD = 1e-2          # standard deviation of the weak strain prior
 STRAIN_SMOOTH_SD = 3e-4         # standard deviation of the strain difference between neighbouring voxels
@@ -71,7 +72,7 @@ PULL_TERMS = ('data', 'density', 'ridge', 'smoothness', 'equilibrium', 'traction
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
 TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
-TEXTURE_RAY_CHUNK = 2 ** 20     # the texture step gathers each view's harmonics for this many rays at a time (memory)
+TEXTURE_RAY_CHUNK = 2 ** 20     # the texture step gathers each view's harmonics for at most this many rays at a time
 VOLUME_PROJ_CHANNELS = 3        # with TomoFit.low_memory, _fwd and _back project the strain this many channels at a time
 WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
@@ -94,11 +95,14 @@ SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is sto
 SYMBOL_GRID = 32                # fft_compact: the strain priors' impulse responses are computed on a cube with this many
                                 # voxels per side (the volume's side, if that is smaller).  The priors are stencils that
                                 # reach a few voxels, so the responses are the same as on the whole volume.
-FFT_HOST_SLAB = 32              # low_memory: the preconditioner's symbol, kept in host memory, is applied this many planes at a time
-FFT_INVERT_BATCH = 2 ** 17      # fft_compact: the spatial frequencies whose blocks are inverted at once (this bounds
+FFT_HOST_SLAB = 32              # low_memory: the preconditioner's symbol, kept in host memory, is applied at most this
+                                # many planes at a time
+FFT_INVERT_BATCH = 2 ** 17      # fft_compact: the most spatial frequencies whose blocks are inverted at once (this bounds
                                 # the inversion's temporary memory)
-RAY_SUM_CHUNK = 2 ** 20         # fft_compact: the rays summed at once for the data's strain block (this bounds its
+RAY_SUM_CHUNK = 2 ** 20         # fft_compact: the most rays summed at once for the data's strain block (this bounds its
                                 # temporary memory)
+# TEXTURE_RAY_CHUNK, FFT_HOST_SLAB, FFT_INVERT_BATCH and RAY_SUM_CHUNK are the most items a loop takes at once.
+# memory.chunk_items takes fewer when the GPU has less memory free.
 FULL_QUANTILE, FULL_REL = 0.99, 0.5  # normalize: a material's full level is the median volume fraction of the voxels above
                                     # FULL_REL of its FULL_QUANTILE quantile (the voxels that clearly hold it)
 FREE_LATTICE_RANGE = 0.01       # free_lattice: each lattice parameter may move this fraction either way in the global step
@@ -1669,8 +1673,11 @@ class TomoFit:
             return torch.stack([self._texture_back(Vt[..., i], Z[:, i, :]) for i in range(nt)], -2)
 
         # Ym (views, no, nc): row o holds the view's harmonics of order o, so that Ym C gives a ray's texture term per
-        # order and material.  It is kept per view, and each use gathers it for TEXTURE_RAY_CHUNK rays at a time.
+        # order and material.  It is kept per view, and each use gathers it for ray_chunk rays at a time.  ray_chunk is
+        # TEXTURE_RAY_CHUNK, or fewer when the GPU has less memory free.
         Ym = torch.zeros(Y.shape[0], no, nc, device=Y.device, dtype=Y.dtype)
+        ray_chunk = chunk_items(Y.device, texture_ray_bytes(Y.element_size(), nt, no, nc), TEXTURE_RAY_CHUNK,
+                                owner=self, what='The texture step\'s gather of harmonics')
         if no == 1:
             Ym[:, 0] = Y
         elif high:                       # row o holds degree o's harmonics
@@ -1681,15 +1688,15 @@ class TomoFit:
 
         def terms(C):                                    # (P, nt, nc) -> each ray's texture terms (P, nt, no)
             out = torch.empty(P, nt, no, device=C.device, dtype=C.dtype)
-            for i in range(0, P, TEXTURE_RAY_CHUNK):
-                s = slice(i, i + TEXTURE_RAY_CHUNK)
+            for i in range(0, P, ray_chunk):
+                s = slice(i, i + ray_chunk)
                 out[s] = torch.einsum('poj,prj->pro', Ym[views[s]], C[s])
             return out
 
         def spread(c):                                   # the adjoint of terms: (P, nt, no) -> (P, nt, nc)
             out = torch.empty(P, nt, nc, device=c.device, dtype=c.dtype)
-            for i in range(0, P, TEXTURE_RAY_CHUNK):
-                s = slice(i, i + TEXTURE_RAY_CHUNK)
+            for i in range(0, P, ray_chunk):
+                s = slice(i, i + ray_chunk)
                 out[s] = c[s] @ Ym[views[s]]
             return out
 
@@ -3722,11 +3729,18 @@ class TomoFit:
             add[r] = B[r] + torch.diag(lam_ * dE_[..., r, :][ins].double().mean(0))
         inv = self._invert_blocks(self._prior_symbol_half(), add)          # the symbol's storage now holds the inverse
         host = getattr(self, 'low_memory', False)
-        if host:          # low_memory: the inverse waits in host memory, and each use copies FFT_HOST_SLAB planes at a time
+        slab = FFT_HOST_SLAB
+        if host:          # low_memory: the inverse waits in host memory, and each use copies slab planes at a time
             dev = inv.device
             h = pinned_empty(inv.shape, inv.dtype, device=dev if dev.type == 'cuda' else 'cpu')
             h.copy_(inv); inv = h
             del h
+            single = inv.dtype in (torch.float32, torch.complex64)
+            f_dtype = torch.complex64 if single else torch.complex128                # rfftn's output in apply
+            slab = chunk_items(dev, host_slab_bytes(inv.shape[1] * inv.shape[2], inv.element_size(), f_dtype.itemsize,
+                                                    R, C),
+                               FFT_HOST_SLAB, agree=True, owner=self,
+                               what='The preconditioner\'s copies from host memory')
 
         def mul(blk, f):
             if blk.is_complex():
@@ -3737,9 +3751,8 @@ class TomoFit:
             f = torch.fft.rfftn(rE.float() if inv.dtype in (torch.float32, torch.complex64) else rE.double(),
                                 dim=(0, 1, 2))                                                # (n, n, n // 2 + 1, R, C)
             if host:
-                for i0 in range(0, f.shape[0], FFT_HOST_SLAB):
-                    f[i0:i0 + FFT_HOST_SLAB] = mul(inv[i0:i0 + FFT_HOST_SLAB].to(f.device, non_blocking=True),
-                                                   f[i0:i0 + FFT_HOST_SLAB])
+                for i0 in range(0, f.shape[0], slab):
+                    f[i0:i0 + slab] = mul(inv[i0:i0 + slab].to(f.device, non_blocking=True), f[i0:i0 + slab])
             else:
                 f = mul(inv, f)
             z = torch.fft.irfftn(f, s=rE.shape[:3], dim=(0, 1, 2))
@@ -3831,9 +3844,11 @@ class TomoFit:
         del vol
         dUU = torch.diagonal(F[:, R:, R:], dim1=1, dim2=2)
         out = torch.zeros(R, C, C, device=V.device, dtype=torch.float64)
-        for i in range(0, a.shape[0], RAY_SUM_CHUNK):
-            w = self.w_ray[i:i + RAY_SUM_CHUNK].double()
-            h = a[i:i + RAY_SUM_CHUNK].double() * dUU[i:i + RAY_SUM_CHUNK].double()
+        n = chunk_items(V.device, ray_sum_bytes(R, C), RAY_SUM_CHUNK, owner=self,
+                        what='The sum for the preconditioner\'s data strain block')
+        for i in range(0, a.shape[0], n):
+            w = self.w_ray[i:i + n].double()
+            h = a[i:i + n].double() * dUU[i:i + n].double()
             for r in range(R):
                 out[r] += (w * h[:, r, None]).T @ w
         all_sum(out)                                             # with the rays split over processes, sum their shares
@@ -3843,11 +3858,15 @@ class TomoFit:
     def _invert_blocks(sym, add):
         """Overwrites sym (..., R, C, C), float64 or complex128, with the inverse of sym + add at every frequency, and
         returns it.  add (R, C, C) float64 is the block that is added at every frequency.  The blocks are inverted
-        FFT_INVERT_BATCH frequencies at a time.  The inverse is by LU, as in _fft_preconditioner, and not by Cholesky,
-        because a symbol built from single-precision responses is symmetric only to single-precision rounding."""
+        FFT_INVERT_BATCH frequencies at a time, or fewer when the GPU has less memory free.  The inverse is by LU, as in
+        _fft_preconditioner, and not by Cholesky, because a symbol built from single-precision responses is symmetric
+        only to single-precision rounding."""
         flat = sym.view(-1, *sym.shape[-3:])
-        for i in range(0, flat.shape[0], FFT_INVERT_BATCH):
-            flat[i:i + FFT_INVERT_BATCH] = torch.linalg.inv(flat[i:i + FFT_INVERT_BATCH] + add)
+        R, C = sym.shape[-3], sym.shape[-1]
+        n = chunk_items(sym.device, invert_bytes(sym.element_size(), R, C), FFT_INVERT_BATCH, agree=True,
+                        what='The inversion of the preconditioner\'s blocks')
+        for i in range(0, flat.shape[0], n):
+            flat[i:i + n] = torch.linalg.inv(flat[i:i + n] + add)
         return sym
 
     def _ray_symbol(self, F):

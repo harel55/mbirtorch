@@ -34,6 +34,15 @@ def all_max(t):
     return t
 
 
+def all_min_int(x, device):
+    """Returns the smallest value of the Python integer x over the processes, and x itself without a process group."""
+    if not active():
+        return int(x)
+    t = torch.tensor([int(x)], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return int(t)
+
+
 def all_sum_float(x, device):
     """Sum a Python number over the processes."""
     if not active():

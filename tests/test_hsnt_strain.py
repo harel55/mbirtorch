@@ -4824,6 +4824,84 @@ def test_texture_system_ray_chunks(monkeypatch):
     assert torch.equal(g0, g1) and torch.equal(F0, F1)
 
 
+CHUNK_TEST_DEFAULT = 1000        # test_chunk_items_*: the loop's default number of items
+CHUNK_TEST_ITEM_BYTES = 64       # test_chunk_items_*: the bytes per item
+CHUNK_TEST_FIT = 10              # test_chunk_items_from_free_memory: the items that the free memory's share holds
+CHUNK_TEST_OTHER = 7             # test_chunk_items_agree: another process's number of items
+FORCED_CHUNK = 3                 # test_small_chunks_keep_the_results: every chunked loop takes this many items
+DATA_BLOCK_REL_TOL = 1e-13       # the data strain block's float64 sums, taken in other chunks, agree to this
+
+
+def _fake_budget(monkeypatch, free):
+    """Makes memory.chunk_items read `free` bytes as the GPU's free memory."""
+    from mbirtorch.hsnt.strain import memory
+    monkeypatch.setattr(memory, 'device_budget_bytes', lambda device: free)
+
+
+def test_chunk_items_from_free_memory(monkeypatch):
+    """chunk_items gives the default on a CPU and on a GPU with room. On a GPU with less room it gives the items that
+    CHUNK_MEMORY_SHARE of the free memory holds, and at least one. It warns once, for its owner, when it gives fewer
+    than the default."""
+    from mbirtorch.hsnt.strain.memory import CHUNK_MEMORY_SHARE, chunk_items
+    d, b = CHUNK_TEST_DEFAULT, CHUNK_TEST_ITEM_BYTES
+    assert chunk_items('cpu', b, d) == d
+    _fake_budget(monkeypatch, 10 * d * b / CHUNK_MEMORY_SHARE)
+    assert chunk_items('cuda:0', b, d) == d
+    _fake_budget(monkeypatch, CHUNK_TEST_FIT * b / CHUNK_MEMORY_SHARE)
+    owner = types.SimpleNamespace()
+    with pytest.warns(FallbackWarning, match='items at a time'):
+        assert chunk_items('cuda:0', b, d, owner=owner, what='a loop') == CHUNK_TEST_FIT
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert chunk_items('cuda:0', b, d, owner=owner, what='a loop') == CHUNK_TEST_FIT
+    _fake_budget(monkeypatch, 0)
+    assert chunk_items('cuda:0', b, d) == 1
+
+
+def test_chunk_items_agree(monkeypatch):
+    """With agree and the rays split over processes, chunk_items takes the smallest number over the processes."""
+    from mbirtorch.hsnt.strain import memory
+    d, b = CHUNK_TEST_DEFAULT, CHUNK_TEST_ITEM_BYTES
+    _fake_budget(monkeypatch, d * b / memory.CHUNK_MEMORY_SHARE)
+    monkeypatch.setattr(memory, 'all_min_int', lambda x, device: min(int(x), CHUNK_TEST_OTHER))
+    assert memory.chunk_items('cuda:0', b, d, agree=True) == CHUNK_TEST_OTHER
+    assert memory.chunk_items('cuda:0', b, d) == d
+
+
+def test_small_chunks_keep_the_results(monkeypatch):
+    """With every chunked loop taking a few items at a time, as chunk_items does on a GPU with little memory free, the
+    texture step's gradient and Fisher information, the inverted preconditioner blocks and the preconditioner's output
+    from host memory (low_memory) are the same, and the data strain block agrees to float64 rounding."""
+    from mbirtorch.hsnt.strain import tomo
+    tf = _voxel_fit46()
+    with torch.no_grad():
+        C = torch.randn(tf.fit.P, len(tf.tex_r), tf.Tx.shape[-1], generator=torch.Generator().manual_seed(7),
+                        dtype=torch.float64)
+        g0, _, _, f0 = tf._texture_system(); F0 = f0(C)
+    n, R = 12, 2
+    pf, args = _fft_fit(n, R)
+    pf.fft_compact, pf.low_memory = True, True
+    own = pf.material_voxels()
+    B0 = pf._data_strain_block(args[0], own)
+    sym = torch.randn(n, n, n // 2 + 1, R, 6, 6, generator=torch.Generator().manual_seed(5), dtype=torch.float64)
+    add = 10 * torch.eye(6, dtype=torch.float64).expand(R, 6, 6)
+    I0 = tf._invert_blocks(sym.clone(), add)
+    rV = torch.randn(n, n, n, R, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+    rE = torch.randn(n, n, n, R, 6, generator=torch.Generator().manual_seed(2), dtype=torch.float64)
+    z0 = pf._fft_preconditioner(*args)(rV, rE)[1]
+    # the copies from host memory alone first: the preconditioner's blocks then come from the same data strain block
+    monkeypatch.setattr(tomo, 'chunk_items', lambda device, b, default, **kw:
+                        min(int(default), FORCED_CHUNK) if default == tomo.FFT_HOST_SLAB else int(default))
+    assert torch.equal(pf._fft_preconditioner(*args)(rV, rE)[1], z0)
+    monkeypatch.setattr(tomo, 'chunk_items', lambda device, b, default, **kw: min(int(default), FORCED_CHUNK))
+    with torch.no_grad():
+        g1, _, _, f1 = tf._texture_system(); F1 = f1(C)
+    assert torch.equal(g0, g1) and torch.equal(F0, F1)
+    B1 = pf._data_strain_block(args[0], own)
+    assert float((B1 - B0).abs().max()) <= DATA_BLOCK_REL_TOL * float(B0.abs().max())
+    assert torch.equal(tf._invert_blocks(sym.clone(), add), I0)
+
+
 def test_texture_block():
     """With a texture block of 2 (set_texture_voxels' block), the per-voxel texture lives on a grid 2 times coarser:
     texture_fine and its adjoint agree, the prior and its Hessian equal the one-per-voxel prior of the block-constant
