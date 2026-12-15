@@ -32,6 +32,12 @@ SPLIT_GRAD_TOL = 1e-4     # ... for the global gradient, relative to its largest
                           # already moves the lattice parameter's component by 4e-5 of it (single-precision model)
 WORLD = 2                 # processes in the split test
 FISHER_PIXELS = 30        # the global step's Fisher subset in the split test, in detector pixels
+REF_FACTOR = 8            # the sub-ray reference: the volume block-constant on a grid this many times finer
+REF_MAX_ATTENUATION = 2.0  # ... with the attenuation scaled so that its longest path has this attenuation
+CUBE_HALF = 2.5           # the reference test's cube: half its side, in voxels
+EDGE_T_MARGIN = 1e-3      # the pixels compared: the reference transmission at least this far below 1
+MEAN_PATH_GAIN = 0.5      # DetectorSubRays' transmission error: below this fraction of the mean path's ...
+FINE_ERROR_RATIO = 1.5    # ... and below this multiple of a FineProjector's sub-rays' error
 
 
 def _model(dtype=torch.float64):
@@ -368,44 +374,64 @@ def _up(x, f=2):
     return x.repeat_interleave(f, 0).repeat_interleave(f, 1).repeat_interleave(f, 2)
 
 
-def test_detector_sub_rays_match_fine_grid():
-    """DetectorSubRays projects a detector-grid volume exactly as a FineProjector with sub-rays projects the same volume
-    made block-constant on its fine grid, with the mounts and per-view offsets; its back projection is the adjoint."""
+def test_detector_sub_rays_projector():
+    """DetectorSubRays: its back projection is the adjoint, project_series gives fwd's rows of that series, sub_rays=False
+    gives each pixel's mean over its sub-rays, and the size of the projections follows the binning."""
     gen = torch.Generator().manual_seed(9)
     n, Q = N_DET, 3
     extra = [None, 0.1 * torch.randn(len(ANGLES), generator=gen).numpy()]
     det = DetectorSubRays(n, MOUNTED, Q, [0.0, 0.2], False, 2, extra)
-    fine = FineProjector(n, MOUNTED, Q, [0.0, 0.2], False, 2, extra, sub_rays=True)
     x = torch.rand(n, n, n, Q, generator=gen)
-    a, b = det.fwd(x), fine.fwd(_up(x))
-    assert torch.allclose(a, b, rtol=PROJ_TOL, atol=PROJ_TOL * float(b.abs().max()))
+    a = det.fwd(x)
+    assert a.shape == (len(MOUNTED) * len(ANGLES) * n * n * G, Q) and det.rays_per_view == n * n * G
     y = torch.rand(a.shape, generator=gen)
     lhs, rhs = float((a.double() * y.double()).sum()), float((x.double() * det.back(y).double()).sum())
     assert abs(lhs - rhs) <= PROJ_TOL * abs(lhs), (lhs, rhs)
     s1 = det.project_series(1, x)
-    assert torch.allclose(s1, fine.project_series(1, _up(x)), rtol=PROJ_TOL, atol=PROJ_TOL * float(s1.abs().max()))
+    assert torch.allclose(s1, a[det.counts[0]:], rtol=PROJ_TOL, atol=PROJ_TOL * float(s1.abs().max()))
+    mean = det.with_sub_rays(False).fwd(x)
+    assert torch.allclose(mean, a.reshape(-1, G, Q).mean(1), rtol=PROJ_TOL, atol=PROJ_TOL * float(mean.abs().max()))
 
 
-def test_detector_grid_average_matches_fine_grid_and_reference():
-    """On the detector grid, set_transmission_average(factor=2) gives the fine grid's averaged loss for the same volume
-    made block-constant (the same data), equals the sub-ray reference (each pixel's mean over its sub-rays' full model),
-    differs from the mean path's loss at edge pixels, and a volume step lowers the objective."""
+def test_detector_sub_rays_match_a_finer_reference():
+    """On a cube, each detector pixel's mean sub-ray transmission from DetectorSubRays is close to that of a reference
+    made from the volume block-constant on a grid REF_FACTOR times finer (each sub-pixel the mean of its finest rays), much
+    closer than the transmission of the pixel's mean path, and about as close as a FineProjector's sub-rays."""
+    n, f, k = N_DET + 2, 2, REF_FACTOR // 2
+    series = [MOUNTED[0], (MOUNTED[1][0][:3] + ((0.0, 0.0, 0.0),), ANGLES)]        # the mounts without the rotation
+    c = torch.arange(n, dtype=torch.float32) - (n - 1) / 2
+    X, Y, Z = torch.meshgrid(c, c, c, indexing='ij')
+    x = ((X.abs() <= CUBE_HALF) & (Y.abs() <= CUBE_HALF) & (Z.abs() <= CUBE_HALF)).float()[..., None]
+    ref = FineProjector(n, series, 1, [0.0, 0.2], False, REF_FACTOR, sub_rays=True).fwd(_up(x, REF_FACTOR))
+    ref = ref.reshape(-1, f, k, f, k).mean((2, 4)).reshape(-1, f * f)
+    mu = REF_MAX_ATTENUATION / float(ref.max())
+    T = lambda L: torch.exp(-mu * L).mean(1)
+    Tr = T(ref)
+    edge = Tr < 1 - EDGE_T_MARGIN
+    err = lambda L: float((T(L) - Tr)[edge].pow(2).mean().sqrt())
+    det = err(DetectorSubRays(n, series, 1, [0.0, 0.2], False, f).fwd(x).reshape(-1, f * f))
+    fine = err(FineProjector(n, series, 1, [0.0, 0.2], False, f, sub_rays=True).fwd(_up(x)).reshape(-1, f * f))
+    mean_path = err(MultiProjector(n, series, 1, [0.0, 0.2], False).fwd(x))
+    assert det < MEAN_PATH_GAIN * mean_path, (det, mean_path)
+    assert det < FINE_ERROR_RATIO * fine, (det, fine)
+
+
+def test_detector_grid_average_matches_reference():
+    """On the detector grid, set_transmission_average(factor=2) equals the sub-ray reference (each pixel's mean over its
+    sub-rays' full model), differs from the mean path's loss at edge pixels, and a volume step lowers the objective."""
     gen = torch.Generator().manual_seed(10)
     V, E = _grid_volumes('detector', gen)
     det = _tomo(MultiProjector(N_DET, MOUNTED, 2, ror_mask=False), V, E)
     mean_path = _tomo(MultiProjector(N_DET, MOUNTED, 2, ror_mask=False), V, E)
-    fine = _tomo(FineProjector(N_DET, MOUNTED, 2, ror_mask=False, factor=2), _up(V), _up(E))
     det.set_transmission_average(2)
-    fine.set_transmission_average()
     assert isinstance(det.proj, DetectorSubRays) and det.fit.group == G
     fit, M = det.fit, det.fit.M
     P = fit.P // G
     m = torch.cat([fit.mean(s_)[0] for s_ in fit.chunks()]).reshape(P, G, -1).mean(1)
     T = (torch.poisson(DOSE * m.double(), generator=gen) / DOSE).clamp_min(1.0 / DOSE).float()
-    for t_ in (det, fine, mean_path):
+    for t_ in (det, mean_path):
         t_.fit.T = T
-    got, other = det.fit.data_loss(), fine.fit.data_loss()
-    assert abs(got - other) <= 1e-5 * abs(other), (got, other)
+    got = det.fit.data_loss()
     ref = FitB(M, T.repeat_interleave(G, 0), fit.g, fit.W, fit.f, eps=fit.eps, chunk=64)
     mr = torch.cat([ref.mean(s_)[0] for s_ in ref.chunks()]).reshape(P, G, -1).mean(1)
     from mbirtorch.hsnt.strain.model import deviance_terms

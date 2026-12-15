@@ -357,30 +357,39 @@ class Projector:
     when the view offsets differ)."""
 
     def __init__(self, n, angles, Q, channel_offset=0.0, ror_mask=True, view_offsets=None, row_offset=0.0,
-                 one_model_views=True):
+                 one_model_views=True, sub=1):
         """channel_offset: the projector's det_channel_offset (the rotation axis's offset from the detector centre);
         ror_mask=False lets the volume fill its square, for objects that reach past the inscribed circle.
         one_model_views=True projects views with their own channel offsets by one model for all views
         (MultiAxisModelWithViewOffsets) instead of one model per view. The projections are the same up to float
         rounding, and they take less time when there are many views. It is on by default. It applies only to views
-        with their own channel offsets."""
+        with their own channel offsets.
+        sub > 1 gives the detector sub times as many rows and channels, each 1/sub of a voxel wide, so that each view
+        has (sub n)^2 rays, ordered (detector row, channel). Lengths and offsets stay in voxels."""
         import mbirtorch
-        self.n, self.V, self.Q = n, len(angles), Q
+        self.n, self.V, self.Q, self.sub = n, len(angles), Q, int(sub)
         self.angles, self.channel_offset, self.ror_mask = np.asarray(angles), float(channel_offset), ror_mask
         self.view_offsets = None if view_offsets is None or not np.any(view_offsets) else np.asarray(view_offsets, float)
         self.row_offset = float(row_offset)
         self.one_model_views = bool(one_model_views)
-        self.kind = self._kind(self.view_offsets, self.row_offset)
+        self.kind = self._kind(self.view_offsets, self.row_offset, self.sub)
         self.gap = 0 if self.kind == 'plain' else STACK_GAP
         h = n + self.gap
+        rows, chans = Q * h * self.sub, n * self.sub
         if self.kind == 'plain':
             self.models = [mbirtorch.ParallelBeamModel((self.V, Q * n, n), angles)]
         elif self.kind == 'rows':
-            self.models = [mbirtorch.MultiAxisParallelModel((self.V, Q * h, n), np.stack([angles, np.zeros(self.V)], 1))]
+            self.models = [mbirtorch.MultiAxisParallelModel((self.V, rows, chans), np.stack([angles, np.zeros(self.V)], 1))]
         elif self.one_model_views:
-            self.models = [MultiAxisModelWithViewOffsets((self.V, Q * h, n), self._view_params(np.zeros(self.V)))]
+            self.models = [MultiAxisModelWithViewOffsets((self.V, rows, chans), self._view_params(np.zeros(self.V)))]
         else:
-            self.models = [mbirtorch.MultiAxisParallelModel((1, Q * h, n), np.array([[a, 0.0]])) for a in angles]
+            self.models = [mbirtorch.MultiAxisParallelModel((1, rows, chans), np.array([[a, 0.0]])) for a in angles]
+        if self.sub > 1:
+            # The detector's pitch is 1/sub of a voxel. The volume keeps its grid (side n, voxel 1), which the models
+            # would otherwise derive from the detector.
+            for m in self.models:
+                m.set_params(delta_det_channel=1.0 / self.sub, delta_det_row=1.0 / self.sub, delta_voxel=1.0,
+                             recon_shape=(n, n, Q * h))
         if active() and torch.cuda.is_available():
             # With the rays split, each process projects on its own GPU only: the models' automatic device choice
             # would otherwise spread a large volume over every visible GPU, the other processes' too.
@@ -391,7 +400,7 @@ class Projector:
     def set_angles(self, angles, channel_offset, view_offsets=None, row_offset=0.0):
         """Rebuild the projector with new view angles (radians) and offsets. Returns self."""
         self.__init__(self.n, angles, self.Q, channel_offset, self.ror_mask, view_offsets, row_offset,
-                      self.one_model_views)
+                      self.one_model_views, self.sub)
         return self
 
     def _view_params(self, offsets):
@@ -399,10 +408,10 @@ class Projector:
         return np.stack([self.angles, np.zeros(self.V), np.asarray(offsets, float)], 1)
 
     @staticmethod
-    def _kind(view_offsets, row_offset):
-        """'plain' (one parallel-beam model), 'rows' (one multi-axis model: a row offset) or 'views' (a model per view,
-        or one model with one_model_views)."""
-        return 'views' if view_offsets is not None else ('rows' if row_offset else 'plain')
+    def _kind(view_offsets, row_offset, sub=1):
+        """'plain' (one parallel-beam model), 'rows' (one multi-axis model: a row offset, or a detector finer than the
+        voxels) or 'views' (a model per view, or one model with one_model_views)."""
+        return 'views' if view_offsets is not None else ('rows' if row_offset or sub > 1 else 'plain')
 
     def _set_offsets(self):
         if self.kind == 'plain':
@@ -425,15 +434,15 @@ class Projector:
         if Q == self.Q:
             return self
         args = (self.n, self.angles, Q, self.channel_offset, self.ror_mask, self.view_offsets, self.row_offset,
-                self.one_model_views)
+                self.one_model_views, self.sub)
         return _with_q_cached(self, Q, args, lambda: Projector(*args))
 
     def set_geometry(self, channel_offset, view_offsets=None, row_offset=0.0):
         """Change the offsets: in place when the kind of model stays the same, else by rebuilding. Returns self."""
         vo = None if view_offsets is None or not np.any(view_offsets) else np.asarray(view_offsets, float)
-        if self._kind(vo, row_offset) != self.kind:
+        if self._kind(vo, row_offset, self.sub) != self.kind:
             self.__init__(self.n, self.angles, self.Q, channel_offset, self.ror_mask, vo, row_offset,
-                          self.one_model_views)
+                          self.one_model_views, self.sub)
             return self
         self.channel_offset, self.view_offsets, self.row_offset = float(channel_offset), vo, float(row_offset)
         self._set_offsets()
@@ -449,7 +458,8 @@ class Projector:
         return torch.cat(parts, 2).contiguous()
 
     def fwd(self, vols):
-        n, Q, h = self.n, self.Q, self.n + self.gap
+        k = self.sub
+        n, Q, h = self.n * k, self.Q, (self.n + self.gap) * k                       # detector rows per volume: h
         stack = self._stack(vols)
         if len(self.models) == 1:
             s = self.models[0].forward_project(stack, output_sharded=True)          # (views, Q h, n)
@@ -459,11 +469,13 @@ class Projector:
         return s.permute(1, 0, 2, 3).reshape(Q, -1).T.contiguous()
 
     def back(self, rays):
+        k = self.sub
         n, Q, h = self.n, self.Q, self.n + self.gap
-        s = rays.T.reshape(Q, self.V, n, n).permute(1, 0, 2, 3)
+        nk = n * k                                                                  # detector rows and channels
+        s = rays.T.reshape(Q, self.V, nk, nk).permute(1, 0, 2, 3)
         if self.gap:
-            s = torch.cat([s, torch.zeros(self.V, Q, self.gap, n, device=s.device, dtype=s.dtype)], 2)
-        s = s.reshape(self.V, Q * h, n).contiguous()
+            s = torch.cat([s, torch.zeros(self.V, Q, self.gap * k, nk, device=s.device, dtype=s.dtype)], 2)
+        s = s.reshape(self.V, Q * h * k, nk).contiguous()
         if len(self.models) == 1:
             b = self.models[0].back_project(s, output_sharded=True)                  # (n, n, Q h)
         else:
@@ -493,7 +505,7 @@ class MultiProjector:
     back-projections, permuted back to the sample frame. One series with the identity permutation is a Projector."""
 
     def __init__(self, n, series, Q, channel_offsets=None, ror_mask=True, view_extra=None, view_angle_extra=None,
-                 one_model_views=True):
+                 one_model_views=True, sub=1):
         """series: a list of (axis, angles), axis a key of beam_geometry.PERMS, or (transform, angles) with transform =
         (perm, signs, shift[, rot]): the series' volume is the sample volume permuted (frame axis i = sample axis
         perm[i]), flipped where signs < 0, rotated by rot (degrees about the frame's axes 0, 1, 2, as a rotation vector,
@@ -505,9 +517,11 @@ class MultiProjector:
         view_angle_extra: per series, each view's own angle offset (radians; None means zeros), for a view taken at a
         slightly different angle than its metadata says. The strain's beam-direction weights (strain_weights) include it.
         one_model_views is passed to each series' Projector, and it is on by default. It applies only to views with
-        their own channel offsets."""
+        their own channel offsets. sub is passed to each series' Projector: sub > 1 gives (sub n)^2 rays per view, on a
+        detector whose pitch is 1/sub of a voxel."""
         from .geometry import PERMS
         self.one_model_views = bool(one_model_views)
+        self.sub = int(sub)
         self.n, self.Q, self.series = n, Q, list(series)
         offs = channel_offsets or [0.0] * len(self.series)
         self.offsets, self.ror_mask = [float(o) for o in offs], ror_mask
@@ -523,15 +537,15 @@ class MultiProjector:
                  tuple(float(v) for v in ax[3]) if len(ax) > 3 else (0.0, 0.0, 0.0))
             self._dirs.append(None)
             vo, ro = self._view_offsets(len(self.parts), ang, tr[2])
-            self.parts.append((tr, Projector(n, ang, Q, off, ror_mask, vo, ro, self.one_model_views)))
-        self.counts = [p.V * n * n for _, p in self.parts]
+            self.parts.append((tr, Projector(n, ang, Q, off, ror_mask, vo, ro, self.one_model_views, self.sub)))
+        self.counts = [p.V * (n * self.sub) ** 2 for _, p in self.parts]
         self.V = sum(p.V for _, p in self.parts)
 
     def with_q(self, Q):
         if Q == self.Q:
             return self
         args = (self.n, self.series, Q, self.offsets, self.ror_mask, self.view_extra, self.view_angle_extra,
-                self.one_model_views)
+                self.one_model_views, self.sub)
         return _with_q_cached(self, Q, args, lambda: MultiProjector(*args))
 
     def _view_offsets(self, s, angles, shift):
@@ -862,16 +876,28 @@ class DetectorSubRays(FineProjector):
     """A MultiProjector's volume grid (side n, the detector grid) whose rays are each detector pixel's factor^2 sub-pixel
     rays: the rays through the native pixels that the data's binning joined (factor = the binning), through the same
     voxels. TomoFit.set_transmission_average(factor) uses it on the detector grid, so that the model averages the
-    transmission over the native pixels as the binned data do. It is a FineProjector on the volume made block-constant
-    on a grid factor times finer, which is the same volume, so its rays are exactly the fine projector's. Mount shifts,
-    channel offsets and view offsets are given as for a MultiProjector of side n. sub_rays=False gives each detector
-    pixel's mean path. The projections cost about factor^3 as much as the MultiProjector's."""
+    transmission over the native pixels as the binned data do. Its rays come from a MultiProjector of side n whose
+    detector is factor times finer (MultiProjector sub), so no finer copy of the volume is made. A mount's rotation
+    therefore interpolates the volume on its own grid. Mount shifts, channel offsets and view offsets are given as for
+    a MultiProjector of side n. sub_rays=False gives each detector pixel's mean path. The projections cost about
+    factor^2 as much as the MultiProjector's."""
 
     def __init__(self, n, series, Q, channel_offsets=None, ror_mask=True, factor=2, view_extra=None,
                  view_angle_extra=None, one_model_views=True, sub_rays=True):
-        super().__init__(n, series, Q, channel_offsets, ror_mask, factor, view_extra, view_angle_extra,
-                         one_model_views, sub_rays)
+        self.one_model_views = bool(one_model_views)
+        self.sub_rays = bool(sub_rays)
+        self.n_det, self.factor, self.Q = n, int(factor), Q
+        self.series, self.ror_mask = list(series), ror_mask
+        self.offsets = [float(o) for o in (channel_offsets or [0.0] * len(self.series))]
+        self.inner = MultiProjector(n, self.series, Q, self.offsets, ror_mask, view_extra, view_angle_extra,
+                                    self.one_model_views, sub=self.factor)
+        self.view_extra, self.view_angle_extra = self.inner.view_extra, self.inner.view_angle_extra
         self.n = n                                           # the volume's side: the detector grid's
+        self.V = self.inner.V
+        f = self.factor
+        g = f * f if self.sub_rays else 1                    # the rays per detector pixel
+        self.rays_per_view = n * n * g
+        self.counts = [c // f ** 2 * g for c in self.inner.counts]
 
     @classmethod
     def from_multi(cls, proj, factor):
@@ -881,9 +907,11 @@ class DetectorSubRays(FineProjector):
                    proj.view_angle_extra, proj.one_model_views, True)
 
     def with_q(self, Q):
-        return self if Q == self.Q else DetectorSubRays(self.n_det, self.series, Q, self.offsets, self.ror_mask,
-                                                        self.factor, self.view_extra, self.view_angle_extra,
-                                                        self.one_model_views, self.sub_rays)
+        if Q == self.Q:
+            return self
+        args = (self.n_det, self.series, Q, self.offsets, self.ror_mask, self.factor, self.view_extra,
+                self.view_angle_extra, self.one_model_views, self.sub_rays)
+        return _with_q_cached(self, Q, args, lambda: DetectorSubRays(*args))
 
     def with_sub_rays(self, on):
         if bool(on) == self.sub_rays:
@@ -891,24 +919,39 @@ class DetectorSubRays(FineProjector):
         return DetectorSubRays(self.n_det, self.series, self.Q, self.offsets, self.ror_mask, self.factor,
                                self.view_extra, self.view_angle_extra, self.one_model_views, bool(on))
 
-    def _up(self, vols):
-        """The volumes (n, n, n, Q) made block-constant on the grid factor times finer."""
-        f = self.factor
-        return vols.repeat_interleave(f, 0).repeat_interleave(f, 1).repeat_interleave(f, 2)
+    def _pool(self, rays):
+        """Returns the rays (views x n^2 x factor^2, Q) of the fine detector, which this projector returns in voxels,
+        as each detector pixel's mean, or with sub_rays every fine pixel in pixel order."""
+        n, f, q = self.n_det, self.factor, rays.shape[-1]
+        r = rays.reshape(-1, n, f, n, f, q)
+        if self.sub_rays:
+            return r.permute(0, 1, 3, 2, 4, 5).reshape(-1, q)
+        return r.mean((2, 4)).reshape(-1, q)
 
-    def _down(self, x):
-        """The adjoint of _up: each block of factor^3 fine voxels summed."""
-        n, f = self.n_det, self.factor
-        return x.reshape(n, f, n, f, n, f, *x.shape[3:]).sum((1, 3, 5))
+    def _unpool(self, rays):
+        """Returns the adjoint of _pool."""
+        n, f, q = self.n_det, self.factor, rays.shape[-1]
+        if self.sub_rays:
+            r = rays.reshape(-1, n, n, f, f, q).permute(0, 1, 3, 2, 4, 5)
+        else:
+            r = rays.reshape(-1, n, 1, n, 1, q).expand(-1, n, f, n, f, q) / f ** 2
+        return r.reshape(-1, q).contiguous()
 
-    def project_series(self, s, vols):
-        return super().project_series(s, self._up(vols))
+    @property
+    def parts(self):
+        """Each series' mount and projector, as a MultiProjector of side n gives them."""
+        return self.inner.parts
 
-    def fwd(self, vols):
-        return super().fwd(self._up(vols))
+    def set_mount(self, s, shift=None, rot=None, offset=None):
+        """Changes series s's mount and its centre-of-rotation offset, as MultiProjector.set_mount does."""
+        self.inner.set_mount(s, shift=shift, rot=rot, offset=offset)
+        if offset is not None:
+            self.offsets[s] = float(offset)
+        self.series[s] = self.inner.series[s]
 
-    def back(self, rays):
-        return self._down(super().back(rays))
+    def set_view_offsets(self, s, offsets):
+        """Set each view's own channel offset in series s (detector pixels)."""
+        self.inner.set_view_offsets(s, offsets)
 
 
 def _geometry_key(proj):
@@ -920,7 +963,8 @@ def _geometry_key(proj):
     if hasattr(proj, 'parts'):                                                    # a MultiProjector
         return tuple((tr, _geometry_key(p)) for tr, p in proj.parts)
     vo = None if proj.view_offsets is None else proj.view_offsets.tobytes()
-    return (proj.n, proj.kind, proj.angles.tobytes(), proj.channel_offset, vo, proj.row_offset, bool(proj.ror_mask))
+    return (proj.n, proj.kind, proj.angles.tobytes(), proj.channel_offset, vo, proj.row_offset, bool(proj.ror_mask),
+            getattr(proj, 'sub', 1))
 
 
 def _single_view_ops(proj, v, Q):
@@ -928,10 +972,7 @@ def _single_view_ops(proj, v, Q):
     FineProjector, with Q stacked volumes. The first projects volumes (n, n, n, Q) to that view's rays (rays per view,
     Q), as proj.fwd's rows of view v would be. The second is its adjoint. TomoFit.edge_levels uses them, because each
     view projects volumes of its own."""
-    if isinstance(proj, DetectorSubRays):                                         # the detector grid's sub-rays
-        fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
-        return (lambda vols: proj._pool(fwd_i(proj._up(vols)))), (lambda rays: proj._down(back_i(proj._unpool(rays))))
-    if hasattr(proj, 'inner'):                                                    # a FineProjector
+    if hasattr(proj, 'inner'):                                                    # a FineProjector or DetectorSubRays
         fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
         return (lambda vols: proj._pool(fwd_i(vols))), (lambda rays: back_i(proj._unpool(rays)))
     if hasattr(proj, 'parts'):                                                    # a MultiProjector
@@ -944,7 +985,7 @@ def _single_view_ops(proj, v, Q):
         raise IndexError('view out of range')
     vo = None if proj.view_offsets is None else proj.view_offsets[v:v + 1]
     sub = Projector(proj.n, proj.angles[v:v + 1], Q, proj.channel_offset, proj.ror_mask, vo, proj.row_offset,
-                    proj.one_model_views)
+                    proj.one_model_views, getattr(proj, 'sub', 1))
     return sub.fwd, sub.back
 
 
