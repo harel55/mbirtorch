@@ -824,6 +824,38 @@ def test_fft_compact_symbol_storage(monkeypatch):
     assert rel < FFT_COMPACT_REL_TOL, rel
 
 
+SMALL_CUBE_TEST_N = 36           # test_fft_compact_small_cube's volume has this side.
+SMALL_CUBE_SIDE = 16             # test_fft_compact_small_cube computes the impulse responses on a cube of this side.
+TOO_SMALL_CUBE_SIDE = 4          # A cube of this side is smaller than the priors' reach.
+SYMBOL_ATOL_REL = 1e-14          # Symbols built two ways agree to this fraction of their largest entry.
+
+
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize("inc", [False, True])
+def test_fft_compact_small_cube(order, inc, monkeypatch):
+    """The half-spectrum symbol built from impulse responses on a small cube equals the full symbol's half, which
+    _prior_symbol builds on the whole volume.  With a cube smaller than the priors' reach, the symbol is built on
+    the whole volume, a warning says so, and it is still the same.  The fit has two materials, the equilibrium prior,
+    and the incompatibility prior when inc is True.  The incompatibility prior makes the symbol complex."""
+    from mbirtorch.hsnt.strain import tomo
+    n, R = SMALL_CUBE_TEST_N, 2
+    tf, _ = _fft_fit(n, R, 'corner', order)
+    if inc:
+        tf.inc_w = 1.0 / tomo.INC_SD ** 2
+    full = tf._prior_symbol()[:, :, :n // 2 + 1]
+    full = full if inc else full.real
+    tol = SYMBOL_ATOL_REL * float(full.abs().max())
+    monkeypatch.setattr(tomo, 'SYMBOL_GRID', SMALL_CUBE_SIDE)
+    half = tf._prior_symbol_half()
+    assert tf.fft_compact_storage == ('complex' if inc else 'real')
+    assert torch.allclose(half, full, rtol=0, atol=tol)
+    assert 'symbol_grid' not in getattr(tf, '_warned', set())
+    monkeypatch.setattr(tomo, 'SYMBOL_GRID', TOO_SMALL_CUBE_SIDE)
+    with pytest.warns(UserWarning, match='reaches farther'):
+        half = tf._prior_symbol_half()
+    assert torch.allclose(half, full, rtol=0, atol=tol)
+
+
 def test_fft_compact_empty_material():
     """A material without voxels gets no data block and no damping from fft_compact, as from the default 'fft'
     preconditioner.  Here the second of two materials is empty, and the two outputs agree to rounding.  The test leaves

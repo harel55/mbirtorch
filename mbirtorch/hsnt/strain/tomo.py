@@ -79,6 +79,9 @@ RAY_SYMBOL_REFRESH = 5          # precond='fft_ray': the data's strain symbol is
 SYMBOL_IMAG_TOL = 1e-13         # fft_compact: the priors' Fourier symbol is stored as real numbers when, for every
                                 # material, its largest imaginary part is at most this fraction of its largest real
                                 # part (else as complex).  Double-precision FFT rounding gives about 1e-16.
+SYMBOL_GRID = 32                # fft_compact: the strain priors' impulse responses are computed on a cube with this many
+                                # voxels per side (the volume's side, if that is smaller).  The priors are stencils that
+                                # reach a few voxels, so the responses are the same as on the whole volume.
 FFT_HOST_SLAB = 32              # low_memory: the preconditioner's symbol, kept in host memory, is applied this many planes at a time
 FFT_INVERT_BATCH = 2 ** 17      # fft_compact: the spatial frequencies whose blocks are inverted at once (this bounds
                                 # the inversion's temporary memory)
@@ -3370,27 +3373,43 @@ class TomoFit:
         where it is largest, the
         largest imaginary part relative to that material's largest real part.  When that ratio exceeds SYMBOL_IMAG_TOL,
         the symbol is built again and stored as complex128 (complex64), which takes twice the memory.  fft_compact_storage records
-        which of the two was used."""
+        which of the two was used.  The impulse responses are computed on a cube of SYMBOL_GRID voxels per side and
+        placed in the volume's grid, so the build needs little memory besides the symbol."""
         R, C, V = self.R, self.C, self.V
-        n = V.shape[0]; c = (n // 2,) * 3
-        full = torch.ones(n, n, n, R, dtype=torch.bool, device=V.device)
-        div = lambda Y: self._div_flat(Y, full)
+        n = V.shape[0]
+
+        whole = [False]                     # once one response needs the whole volume, all later ones use it too
+
+        def response(r, k):
+            """Material r's prior response to a unit impulse in component k, with the impulse at index 0, and the
+            index that each of its positions takes in the volume's grid."""
+            out = None if whole[0] else self._prior_response(min(SYMBOL_GRID, n), r, k)
+            if out is None:                 # this response, or an earlier one, reaches the small cube's faces
+                whole[0] = True
+                _warn_once(self, 'symbol_grid',
+                           f'A strain prior reaches farther than the {SYMBOL_GRID}-voxel cube that the FFT '
+                           f'preconditioner uses for its impulse responses, so they are computed on the whole volume.  '
+                           f'The preconditioner is the same, but its build needs several more arrays the size of the '
+                           f'strain ({V.numel() * C * V.element_size() / 1e9:.1f} GB each).  Raise SYMBOL_GRID '
+                           f'to avoid this.')
+                out = self._prior_response(n, r, k)
+            m = out.shape[0]; h = m - m // 2                # positions h .. m - 1 hold the negative offsets
+            place = torch.cat([torch.arange(h), torch.arange(n - (m - h), n)]).to(V.device)
+            return out, (place[:, None, None], place[None, :, None], place[None, None, :])
 
         def build(dtype):
             out = torch.zeros(n, n, n // 2 + 1, R, C, C, dtype=dtype, device=V.device)
             imag = torch.zeros(R, dtype=torch.float64, device=V.device); real = torch.zeros_like(imag)   # per material
+            big = torch.zeros(n, n, n, dtype=torch.float64, device=V.device)
             for r in range(R):
                 for k in range(C):
-                    X = torch.zeros(n, n, n, R, C, device=V.device, dtype=V.dtype); X[c + (r, k)] = 1.0
-                    s_r = 1.0 if getattr(self, 'prior_scale', None) is None else float(self.prior_scale[r])
-                    resp = s_r * (2 * self.lam_E * X + self._smooth_impulse(X))
-                    if self.elastic is not None:
-                        resp = resp + self.eq_w * torch.func.vjp(div, X)[1](div(X))[0]
-                    resp = torch.roll(resp[..., r, :], shifts=tuple(-v for v in c), dims=(0, 1, 2)).double()
-                    f = torch.fft.rfftn(resp, dim=(0, 1, 2))
-                    imag[r] = torch.maximum(imag[r], f.imag.abs().amax())
-                    real[r] = torch.maximum(real[r], f.real.abs().amax())
-                    out[..., r, :, k] = f if dtype.is_complex else f.real
+                    resp, ix = response(r, k)
+                    for l in range(C):
+                        big[ix] = resp[..., l]
+                        f = torch.fft.rfftn(big)
+                        imag[r] = torch.maximum(imag[r], f.imag.abs().amax())
+                        real[r] = torch.maximum(real[r], f.real.abs().amax())
+                        out[..., r, l, k] = f if dtype.is_complex else f.real
             return out, float((imag / real.clamp_min(torch.finfo(torch.float64).tiny)).max())
 
         single = getattr(self, 'fft_single', False)
@@ -3400,6 +3419,25 @@ class TomoFit:
             out, _ = build(torch.complex64 if single else torch.complex128)
         self.fft_compact_storage = 'complex' if out.is_complex() else 'real'
         return out
+
+    def _prior_response(self, m, r, k):
+        """(m, m, m, C) float64: the strain priors' Hessian applied to a unit impulse in material r's component k at
+        the centre of an m-voxel cube, material r's part, rolled so that the impulse sits at index 0.  The equilibrium
+        prior's mask is taken as everywhere.  Returns None when m is less than the volume's side and the response
+        reaches the cube's faces, because the response might then differ from the one on the whole volume."""
+        R, C, V = self.R, self.C, self.V
+        c = (m // 2,) * 3
+        full = torch.ones(m, m, m, R, dtype=torch.bool, device=V.device)
+        div = lambda Y: self._div_flat(Y, full)
+        X = torch.zeros(m, m, m, R, C, device=V.device, dtype=V.dtype); X[c + (r, k)] = 1.0
+        s_r = 1.0 if getattr(self, 'prior_scale', None) is None else float(self.prior_scale[r])
+        resp = s_r * (2 * self.lam_E * X + self._smooth_impulse(X))
+        if self.elastic is not None:
+            resp = resp + self.eq_w * torch.func.vjp(div, X)[1](div(X))[0]
+        resp = resp[..., r, :]
+        if m < V.shape[0] and any(bool(resp.select(d, i).any()) for d in range(3) for i in (0, m - 1)):
+            return None
+        return torch.roll(resp, shifts=tuple(-v for v in c), dims=(0, 1, 2)).double()
 
     def _data_strain_block(self, F, own):
         """(R, C, C) float64: each material's data strain block, which the 'fft' preconditioner adds at every frequency.
