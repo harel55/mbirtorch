@@ -3418,11 +3418,12 @@ class FitB:
 
     # -- the data loss at the current state, remembered from the passes that compute it anyway (the derivative passes
     # and the accepted trials of the line searches), so a step's starting loss and a driver's log cost no pass. It is
-    # tied to the state's tensors and their version counters, so any change to them makes it stale.
+    # tied to the state's tensors and their version counters, so any change to them makes it stale. It holds the
+    # tensors by weak references, so a tensor that the fit replaces is freed.
     def _state_key(self):
         tex = tuple(self.tex_Q) if self.tex_Q is not None else (None,)     # the texture's ray weights change the loss too
         spread = (getattr(self, "eps_sd", None), getattr(self, "eps_k3", None))  # the rays' strain spread changes it too
-        return tuple((t, t._version if torch.is_tensor(t) else None)
+        return tuple((weakref.ref(t) if torch.is_tensor(t) else t, t._version if torch.is_tensor(t) else None)
                      for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex + spread)
 
     def remember_data_loss(self, value):
@@ -3436,7 +3437,8 @@ class FitB:
         if memo is None or not getattr(self, "use_memo", True):
             return None
         key, value = memo
-        same = all(a[0] is b[0] and a[1] == b[1] for a, b in zip(key, self._state_key()))
+        deref = lambda x: x() if isinstance(x, weakref.ref) else x
+        same = all(deref(a[0]) is deref(b[0]) and a[1] == b[1] for a, b in zip(key, self._state_key()))
         return value if same else None
 
     def data_loss(self, g=None, W=None, f=None, eps=None, keep=False):

@@ -1859,6 +1859,21 @@ def test_data_loss_memo():
     assert abs(a.loss() - b.loss()) <= 1e-9 * abs(b.loss())
 
 
+def test_data_loss_memo_frees_replaced_tensors():
+    """The remembered data loss does not keep a replaced state tensor alive, and it goes stale when the tensor is
+    replaced."""
+    import gc
+    import weakref
+    fit = _small_fit()
+    fit.loss()
+    assert fit.recall_data_loss() is not None
+    old = weakref.ref(fit.eps)
+    fit.eps = fit.eps.clone()
+    gc.collect()
+    assert old() is None
+    assert fit.recall_data_loss() is None
+
+
 def test_lattice_search():
     """lattice_search finds the loss minimum in the lattice parameter from a start two edge widths away, to within
     the tolerance of a fine grid around the truth, with fewer loss evaluations than the old two-scan grid."""
