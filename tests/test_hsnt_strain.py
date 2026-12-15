@@ -5084,7 +5084,118 @@ def test_spread_check_rejects_move_that_only_held_spread_accepts():
         assert l1 < l0 and torch.equal(tf.E, Ec)
 
 
-SCALE_TARGET_FACTOR = 2.5        # test_set_scale_anchor_targets moves the spectrum to this many times its value
+TRY_SLOPE_TOL = 0.15             # test_log_tries: a difference quotient at the shortest logged step agrees this closely
+TRY_STEP_TOL = 1e-3              # test_log_tries: the steps with and without the log agree to this share of their size
+TRY_SUM_TOL = 1e-4               # test_log_tries: a record's parts add up to its total, and its repeated losses agree,
+                                 # to this share
+PROBE_STEP = 0.05                # test_log_tries_splits: the random move's size in the volume fraction, and in the strain
+                                 # in units of 1e-3
+
+
+def _spread_fit_off_truth():
+    """A TomoFit with edge_spread on, noiseless data at a random strain, and the strain at a fifth of it."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, FitB
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    pr = MultiProjector(N, MOUNTS, 2, channel_offsets=[0.0, 0.3, -0.2], ror_mask=False)
+    dev = pr.fwd(torch.zeros(N, N, N, 2)).device
+    lam = np.linspace(2.0, 4.4, 80)
+    M = Hybrid2(lam, np.full_like(lam, 200.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1,
+                device=dev)
+    g = torch.zeros(M.n_global, dtype=torch.float64, device=dev); s = M.slices[0]
+    g[s['a']] = 2.8665; g[s['h'][0]:s['h'][1]] = 0.3; g[s['c'][0]] = 0.2
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64,
+                                              device=dev)
+    P = sum(pr.counts); kw = dict(device=dev)
+    V = torch.zeros(N, N, N, 1, device=dev); V[3:9, 3:9, 3:9] = 0.05
+    E_true = 3e-3 * torch.randn(N, N, N, 1, 1, generator=torch.Generator().manual_seed(11)).to(dev) * (V[..., None] > 0)
+    fit = FitB(M, torch.ones(P, M.K, **kw), g, torch.ones(P, 1, **kw), torch.zeros(1, M.K, **kw),
+               eps=torch.zeros(P, 1, **kw), chunk=512)
+    tf = TomoFit(fit, pr, V.clone(), E_true.clone())
+    tf.sync(); tf.edge_spread = True; tf.refresh_spread()
+    with torch.no_grad():
+        fit.T = torch.cat([fit.mean(c)[0] for c in fit.chunks()])                  # noiseless data at the truth
+    tf.E = 0.2 * E_true; tf.sync(); tf.refresh_spread()
+    return tf
+
+
+def test_log_tries_keeps_the_step_and_records_the_slopes():
+    """With log_tries, volume_step moves the volumes as it does without it, and last_tries holds one record per try. A
+    rejected try's record gives the loss at short steps with the rays' strain spread held and refreshed. The refreshed
+    loss falls at the rate of the Newton decrement, and the two losses part at the rate of spread_slope."""
+    import json
+    _spread_fit_off_truth().volume_step()                  # the projection kernels compile before the two steps compared
+    plain, logged = _spread_fit_off_truth(), _spread_fit_off_truth()
+    logged.log_tries = True
+    out_plain, out_logged = plain.volume_step(), logged.volume_step()
+    assert plain.last_tries is None and len(logged.last_tries) >= 1
+    assert all(math.isclose(p, q, rel_tol=TRY_STEP_TOL) for p, q in zip(out_plain, out_logged))
+    assert float((plain.V - logged.V).abs().max()) <= TRY_STEP_TOL * float(plain.V.abs().max())
+    assert float((plain.E - logged.E).abs().max()) <= TRY_STEP_TOL * float(plain.E.abs().max())
+    assert logged.last_tries[-1]['accepted'] is not None and logged.last_tries[-1]['trials']
+    json.dumps(logged.last_tries)
+    # every try rejected: each record then holds the loss at the shorter steps
+    tf = _spread_fit_off_truth()
+    tf.log_tries = True
+    V0, E0 = tf.V.clone(), tf.E.clone()
+    tf._spread_check = lambda V, E, Vn, En, l0, mask: (math.inf, None, V, E, None)
+    u, gain = tf.volume_step()
+    assert math.isnan(u) and gain == 0.0 and torch.equal(tf.V, V0) and torch.equal(tf.E, E0)
+    rec = tf.last_tries[0]
+    assert rec['accepted'] is None and rec['decrement'] > 0 and rec['strain_rms'] > 0
+    assert abs(rec['data'] + sum(rec['prior_parts'].values()) - rec['loss']) <= 1e-9 * abs(rec['loss'])
+    a_ = rec['refreshed'][-1]['alpha']
+    held = {t_['alpha']: t_['loss'] for t_ in rec['held'] + [t_ for t_ in rec['trials'] if not t_['beta']]}
+    slope_refreshed = (rec['refreshed'][-1]['loss'] - rec['loss']) / a_
+    assert abs(slope_refreshed / -rec['decrement'] - 1) < TRY_SLOPE_TOL
+    parted = (rec['refreshed'][-1]['loss'] - held[a_]) / a_
+    assert rec['spread_slope'] != 0 and abs(parted - rec['spread_slope']) < TRY_SLOPE_TOL * abs(rec['spread_slope'])
+    # where the step and its decrement lie
+    assert math.isclose(rec['decrement_volume'] + rec['decrement_strain'], rec['decrement'], rel_tol=TRY_SUM_TOL)
+    classes = [rec[k] for k in ('empty', 'thin', 'body')]
+    assert sum(c['voxels'] for c in classes) == tf.V.numel() and rec['body']['voxels'] > 0
+    assert math.isclose(sum(c['decrement_strain'] for c in classes), rec['decrement_strain'], rel_tol=TRY_SUM_TOL)
+    assert rec['clamped']['voxels'] >= rec['clamped_short']['voxels']
+    # the spread's state, and the loss at the shortest logged step under each state of the ray maps
+    spread = rec['spread']
+    assert spread['rms'] > 0 and spread['rays'] > 0 and spread['wider'] <= 0 <= spread['narrower']
+    assert math.isclose(spread['wider'] + spread['narrower'], spread['pull'], rel_tol=TRY_SUM_TOL, abs_tol=1e-12)
+    probe = rec['probe']
+    assert probe['alpha'] == a_ and 'spread' not in probe                         # this fit has no texture
+    assert math.isclose(probe['held'], held[a_], rel_tol=TRY_SUM_TOL)
+    assert math.isclose(probe['refreshed'], rec['refreshed'][-1]['loss'], rel_tol=TRY_SUM_TOL)
+
+
+def test_log_tries_splits_the_spread_from_the_texture_weights():
+    """With a per-voxel texture, a try's record gives the loss at the shortest logged step with the rays' strain spread
+    refreshed and the texture's ray weights held, between the loss with both held and the loss with both refreshed."""
+    tf = _voxel_fit46()
+    tf.edge_spread = True
+    tf.sync(); tf.refresh_spread()
+    V, E = tf.V, tf.E
+    Q0, sd0 = tf.fit.tex_Q[0].clone(), tf.fit.eps_sd.clone()
+    gen = torch.Generator().manual_seed(5)
+    inside = (V > 0).to(V.dtype)
+    xV = PROBE_STEP * torch.randn(V.shape, generator=gen, dtype=V.dtype) * inside
+    xE = PROBE_STEP * 1e-3 * torch.randn(E.shape, generator=gen, dtype=E.dtype) * inside[..., None]
+    probe = tf._path_probe(V, E, xV, xE, 1.0, None)
+    assert tf.V is V and tf.E is E
+    assert torch.allclose(tf.fit.tex_Q[0], Q0, rtol=0, atol=1e-12 * float(Q0.abs().max()))
+    assert torch.allclose(tf.fit.eps_sd, sd0, rtol=0, atol=1e-12 * float(sd0.abs().max()))
+    # the three losses, each made here from its own state of the spread and of the texture's ray weights
+    Vt, Et = (V + xV).clamp(0, tf.v_max), E + xE
+    prior = tf.prior(Vt, Et, None)
+    held = tf._loss_and_rays(Vt, Et)[0] + prior
+    tf.V, tf.E = Vt, Et; tf.sync(); tf.refresh_spread()
+    refreshed = tf.data_loss(Vt, Et) + prior
+    tf.fit.tex_Q = [Q0]
+    spread = tf._loss_and_rays(Vt, Et)[0] + prior
+    assert probe['alpha'] == 1.0
+    for name, value in (('held', held), ('spread', spread), ('refreshed', refreshed)):
+        assert math.isclose(probe[name], value, rel_tol=1e-10), name
+    assert len({probe['held'], probe['spread'], probe['refreshed']}) == 3
+
+
+SCALE_TARGET_FACTOR = 2.5       # test_set_scale_anchor_targets moves the spectrum to this many times its value
 
 
 def test_set_scale_anchor_targets():
