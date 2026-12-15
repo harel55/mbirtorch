@@ -71,6 +71,7 @@ PULL_TERMS = ('data', 'density', 'ridge', 'smoothness', 'equilibrium', 'traction
 LINE_ALPHA_RANGE = (0.05, 2.0)  # the volume step's line search: the step lengths its parabola's minimizer is clamped to
 MOMENTUM_RANGE = (-1.0, 3.0)    # with momentum=True: the multiples of the previous step the volume step may add
 TEXTURE_PROJ_CHANNELS = 13      # the per-voxel texture's projections take this many coefficients at a time (memory)
+TEXTURE_RAY_CHUNK = 2 ** 20     # the texture step gathers each view's harmonics for this many rays at a time (memory)
 VOLUME_PROJ_CHANNELS = 3        # with TomoFit.low_memory, _fwd and _back project the strain this many channels at a time
 WARP_SLAB = 32                  # MultiProjector._warp builds its sampling grid this many planes at a time (memory)
 SPREAD_CHECK_TRIES = 4          # with edge_spread: the volume step's chosen move, and then its halves, checked with the rays'
@@ -1607,7 +1608,7 @@ class TomoFit:
             B[sl] = torch.einsum('pk,pkr,pks->prs', w_, d, d).to(B.dtype)
         if devs is not None:
             fit.remember_data_loss(all_sum_float(float(sum(devs)), fit.device))
-        views = fit.ray_view; Yv = Y[views]                                         # (P, nc)
+        views = fit.ray_view
         Wt = torch.stack([fit.W[:, r] for r in self.tex_r], 1)                      # (P, nt)
         inv_w = torch.where(Wt > EPS_W_MIN, 1.0 / Wt.clamp_min(EPS_W_MIN), torch.zeros_like(Wt))
         Vt = torch.stack([self.V[..., r] for r in self.tex_r], -1)                  # (n, n, n, nt)
@@ -1618,26 +1619,36 @@ class TomoFit:
             Z = Yr * inv_w[..., None]
             return torch.stack([self._texture_back(Vt[..., i], Z[:, i, :]) for i in range(nt)], -2)
 
+        # Ym (views, no, nc): row o holds the view's harmonics of order o, so that Ym C gives a ray's texture term per
+        # order and material.  It is kept per view, and each use gathers it for TEXTURE_RAY_CHUNK rays at a time.
+        Ym = torch.zeros(Y.shape[0], no, nc, device=Y.device, dtype=Y.dtype)
         if no == 1:
-            def fisher(C):                               # (Y Y^T) x B per ray, applied to mean coefficients (P, nt, 9)
-                z = torch.einsum('pj,prj->pr', Yv, C)
-                return torch.einsum('prs,ps->pr', B, z)[..., None] * Yv[:, None, :]
-
-            return At(a[..., None] * Yv[:, None, :]), A, At, fisher
-        # cubic46: Ym (P, 2, nc) holds each ray's degree-4 harmonics in row 0 and its degree-6 harmonics in row 1, so
-        # that Ym C gives the ray's two texture terms per material
-        Ym = torch.zeros(P, no, nc, device=Yv.device, dtype=Yv.dtype)
-        if high:                         # row o holds degree o's harmonics
+            Ym[:, 0] = Y
+        elif high:                       # row o holds degree o's harmonics
             for o, (a_, b_) in enumerate(texture_blocks(M.shape_model)):
-                Ym[:, o, a_:b_] = Yv[:, a_:b_]
-        else:
-            Ym[:, 0, :CUBIC4_COEFFS] = Yv[:, :CUBIC4_COEFFS]; Ym[:, 1, CUBIC4_COEFFS:] = Yv[:, CUBIC4_COEFFS:]
+                Ym[:, o, a_:b_] = Y[:, a_:b_]
+        else:                            # cubic46: the degree-4 harmonics in row 0, the degree-6 harmonics in row 1
+            Ym[:, 0, :CUBIC4_COEFFS] = Y[:, :CUBIC4_COEFFS]; Ym[:, 1, CUBIC4_COEFFS:] = Y[:, CUBIC4_COEFFS:]
+
+        def terms(C):                                    # (P, nt, nc) -> each ray's texture terms (P, nt, no)
+            out = torch.empty(P, nt, no, device=C.device, dtype=C.dtype)
+            for i in range(0, P, TEXTURE_RAY_CHUNK):
+                s = slice(i, i + TEXTURE_RAY_CHUNK)
+                out[s] = torch.einsum('poj,prj->pro', Ym[views[s]], C[s])
+            return out
+
+        def spread(c):                                   # the adjoint of terms: (P, nt, no) -> (P, nt, nc)
+            out = torch.empty(P, nt, nc, device=c.device, dtype=c.dtype)
+            for i in range(0, P, TEXTURE_RAY_CHUNK):
+                s = slice(i, i + TEXTURE_RAY_CHUNK)
+                out[s] = c[s] @ Ym[views[s]]
+            return out
 
         def fisher(C):                                   # the Fisher information applied to mean coefficients (P, nt, nc)
-            z = torch.einsum('poj,prj->pro', Ym, C).reshape(P, nt * no)
-            return torch.einsum('pab,pb->pa', B, z).reshape(P, nt, no) @ Ym
+            z = terms(C).reshape(P, nt * no)
+            return spread(torch.einsum('pab,pb->pa', B, z).reshape(P, nt, no))
 
-        return At(a.reshape(P, nt, no) @ Ym), A, At, fisher
+        return At(spread(a.reshape(P, nt, no))), A, At, fisher
 
     def _texture_curves(self, sl, r, no):
         """Returns material r's texture curves (FitB.texture_curve) of the rays sl for the orders 0 .. no - 1, with the

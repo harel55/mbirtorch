@@ -4807,6 +4807,23 @@ def test_texture_rays_half():
         assert torch.isfinite(tf.texture_gradient()).all()
 
 
+SMALL_TEXTURE_RAY_CHUNK = 5      # test_texture_system_ray_chunks gathers the harmonics for this many rays at a time
+
+
+def test_texture_system_ray_chunks(monkeypatch):
+    """The texture step's gradient and Fisher information are the same when the harmonics are gathered for a few
+    rays at a time (TEXTURE_RAY_CHUNK) as when they are gathered for all rays at once."""
+    from mbirtorch.hsnt.strain import tomo
+    tf = _voxel_fit46()
+    with torch.no_grad():
+        C = torch.randn(tf.fit.P, len(tf.tex_r), tf.Tx.shape[-1], generator=torch.Generator().manual_seed(7),
+                        dtype=torch.float64)
+        g0, _, _, f0 = tf._texture_system(); F0 = f0(C)
+        monkeypatch.setattr(tomo, 'TEXTURE_RAY_CHUNK', SMALL_TEXTURE_RAY_CHUNK)
+        g1, _, _, f1 = tf._texture_system(); F1 = f1(C)
+    assert torch.equal(g0, g1) and torch.equal(F0, F1)
+
+
 def test_texture_block():
     """With a texture block of 2 (set_texture_voxels' block), the per-voxel texture lives on a grid 2 times coarser:
     texture_fine and its adjoint agree, the prior and its Hessian equal the one-per-voxel prior of the block-constant
