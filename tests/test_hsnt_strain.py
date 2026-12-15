@@ -4781,6 +4781,32 @@ def test_cubic46_texture_voxels_gradient():
     assert change < 0
 
 
+HALF_RAY_REL = 2 ** -10          # half precision keeps the texture's ray weights to this relative rounding
+HALF_LOSS_REL = 1e-6             # the data loss with half-precision ray weights is within this fraction of the full one
+
+
+def test_texture_rays_half():
+    """texture_rays gives each ray's weights coefficient group by coefficient group, and they equal the weights from
+    all coefficients' projections divided at once.  With texture_ray_half, the weights are half precision, they
+    equal the full weights to half-precision rounding, and the data loss changes by less than HALF_LOSS_REL."""
+    from mbirtorch.hsnt.strain.tomo import EPS_W_MIN
+    tf = _voxel_fit46()
+    fit = tf.fit
+    with torch.no_grad():
+        U = tf._texture_fwd(tf.V[..., 0], tf.Tx[..., 0, :]); Wr = fit.W[:, :1]
+        ref = torch.where(Wr > EPS_W_MIN, U / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
+        full = tf.texture_rays(tf.V, tf.Tx, fit.W)[0]
+        assert torch.equal(full, ref)
+        loss = float(fit.data_loss())
+        tf.texture_ray_half = True
+        tf.sync()
+        half = fit.tex_Q[0]
+        assert half.dtype == torch.float16
+        assert torch.allclose(half.double(), full, rtol=HALF_RAY_REL, atol=HALF_RAY_REL * float(full.abs().max()))
+        assert abs(float(fit.data_loss()) - loss) < HALF_LOSS_REL * abs(loss), (float(fit.data_loss()), loss)
+        assert torch.isfinite(tf.texture_gradient()).all()
+
+
 def test_texture_block():
     """With a texture block of 2 (set_texture_voxels' block), the per-voxel texture lives on a grid 2 times coarser:
     texture_fine and its adjoint agree, the prior and its Hessian equal the one-per-voxel prior of the block-constant

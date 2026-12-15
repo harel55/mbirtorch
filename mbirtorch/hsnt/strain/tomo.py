@@ -1119,6 +1119,10 @@ class TomoFit:
         # memory (145 of the 256^3 cube fit's bytes per voxel, q1637) and only preconditions, so the step's solution
         # differs by the conjugate gradients' path alone. Off by default.
         self.fft_single = False
+        # texture_ray_half=True stores the per-voxel texture's ray weights (texture_rays) in half precision, which halves
+        # their memory.  The weights are averages of the texture coefficients, so they keep about 3 significant
+        # digits.  Off by default.
+        self.texture_ray_half = False
         # mask_refresh: with mask_freeze, volume_step replaces a frozen mask that no longer matches the volume
         # (refresh_mask). False keeps the first mask for the whole fit.
         self.mask_refresh = True
@@ -1374,15 +1378,18 @@ class TomoFit:
     def texture_rays(self, V, Tx, W):
         """Per material, each ray's density-weighted mean texture coefficients (P, 9): projection(V_r Tx_r) /
         projection(V_r); zeros for materials without a cubic texture and where a ray misses the material. Tx is on the
-        texture's grid (set_texture_voxels)."""
+        texture's grid (set_texture_voxels).  The weights are in half precision with texture_ray_half."""
         nt = len(self.tex_r); P = W.shape[0]; nc = Tx.shape[-1]          # nc: 9 coefficients, or 22 with 'cubic46'
-        out = [torch.zeros(P, nc, device=W.device, dtype=W.dtype) for _ in range(W.shape[1])]
+        dt = torch.float16 if getattr(self, 'texture_ray_half', False) else W.dtype
+        out = [torch.zeros(P, nc, device=W.device, dtype=dt) for _ in range(W.shape[1])]
         if nt == 0:
             return out
+        k = VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else TEXTURE_PROJ_CHANNELS
         for i, r in enumerate(self.tex_r):
-            U = self._texture_fwd(V[..., r], Tx[..., i, :])        # each group of coefficients made fine on its own
-            Wr = W[:, r:r + 1]
-            out[r] = torch.where(Wr > EPS_W_MIN, U / Wr.clamp_min(EPS_W_MIN), torch.zeros_like(Wr))
+            Wr = W[:, r:r + 1]; hit = Wr > EPS_W_MIN; Wc = Wr.clamp_min(EPS_W_MIN)
+            for j0 in range(0, nc, k):                             # each group of coefficients made fine on its own
+                U = self._texture_fwd(V[..., r], Tx[..., i, j0:j0 + k])
+                out[r][:, j0:j0 + k] = torch.where(hit, U / Wc, torch.zeros_like(Wc))
         return out
 
     def _texture_fwd(self, v, X):
