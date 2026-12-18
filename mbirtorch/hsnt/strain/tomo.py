@@ -124,8 +124,8 @@ TRACTION_ALIGN_COS = 0.97        # traction_model='aligned': a face keeps its tr
 CUTCELL_SUB = 8                 # traction_model='cutcell': sub-points per voxel edge for the plane cut (volume and faces)
 CUTCELL_BISECT = 40             # traction_model='cutcell': bisection steps for the plane offset that matches a voxel's fill
 EIGEN_CG_ITERS = 20             # eigenstrain_step: conjugate-gradient iterations of each Gauss-Newton step
-EIGEN_RIDGE_SD = 1e-2           # eigenstrain_step: the eigenstrain coefficients' weak ridge (strain units); it only fixes
-                                # the eigenstrains that cause no stress (compatible ones), which the data cannot see
+EIGEN_RIDGE_SD = 1e-2           # eigenstrain_step: the damping of each step's move of the coefficients (strain units); it
+                                # keeps the step's system well conditioned and does not move the fit's fixed points
 EIGEN_LINE_ALPHAS = (1.0, 0.5)  # eigenstrain_step: the step lengths tried before the parabola's minimizer
 EIGEN_LINE_MAX = 2.0            # eigenstrain_step: the longest step the parabola's minimizer may give
 EIGEN_MIN_FILL = 0.5            # eigenstrain_step: voxels filled less than this fraction of the median carry no stiffness
@@ -4469,7 +4469,7 @@ class TomoFit:
     def _coefficient_step(self, state, J, Jt, cg_iters, P=None, Pt=None, rho=0.0, col_J=None, col_P=None, shift=None,
                           Q=None, Qt=None, rho_q=0.0, make_precond=None, strain_penalty=None):
         """One Gauss-Newton step on coefficients state['c'] whose strain is the linear J(c) (J returns
-        (n, n, n, R, 6), Jt its transpose): the data term, a weak ridge on the coefficients (EIGEN_RIDGE_SD), and, when P
+        (n, n, n, R, 6), Jt its transpose): the data term, a damping of the step (EIGEN_RIDGE_SD), and, when P
         is given, the penalty rho |P c + shift|^2 (shift is zero when not given). cg_iters conjugate-gradient iterations, then a line search. With col_J and
         col_P (the squared column norms of J and P), the conjugate gradients are preconditioned by the curvature's
         approximate diagonal: the data's curvature is taken as one factor times col_J, the factor measured with one
@@ -4480,7 +4480,12 @@ class TomoFit:
         (apply: its gradient at a strain, which is its curvature times the strain; value: its value), the penalty is
         added through J (its curvature is counted with the data's in the preconditioner's factor). With the attribute coef_cg_trace True, last_eigen also holds each iteration's relative residual and the
         quadratic model's decrease, the step length and the update's factor (cg_trace). Sets self.E and self.last_eigen. Returns the Newton decrement per
-        coefficient and the objective's decrease."""
+        coefficient and the objective's decrease.
+
+        The damping is the penalty |c - c_now|^2 / (2 EIGEN_RIDGE_SD^2) on the move from the current coefficients
+        c_now. It adds curvature to every direction, so the step's system stays well conditioned, also along the
+        coefficients whose strain is zero. Its gradient is zero at c_now, so it does not move the fit's fixed points.
+        The objective and its decrease are reported without it."""
         fit, R = self.fit, self.R
         V = self.V
         ridge = self._coef_ridge()
@@ -4505,7 +4510,7 @@ class TomoFit:
             gE = V[..., None] * bU
         c = state['c']
         sp_add = (lambda a, X: a) if strain_penalty is None else (lambda a, X: a + strain_penalty[0](X))   # a + gradient at X
-        g_c = Jt(sp_add(gE, Ec)) + 2 * ridge * c
+        g_c = Jt(sp_add(gE, Ec))                                  # the damping adds no gradient at c
         # With the rays split, each process applies J and its transpose (elastic solves) to its own copy, and the GPU's
         # rounding differs between processes. Every vector that enters a sum over the processes' rays, and every number
         # that a decision compares, is process 0's, so that the sums are the curvature times one vector and every
@@ -4571,8 +4576,8 @@ class TomoFit:
         pen = (lambda al: pen_p(al)) if Q is None else (lambda al: pen_p(al) + rho_q * float(((Qc + al * Qx) ** 2).sum()))
         data = (lambda E_: self._level_pass(V, E_)[0]) if levels else (lambda E_: float(self.data_loss(V, E_)))
         sp_value = (lambda E_: 0.0) if strain_penalty is None else strain_penalty[1]
-        obj = lambda al: agree_float(data(Jc + al * Jx) + ridge * float(((c + al * x) ** 2).sum()) + pen(al)
-                                     + sp_value(Jc + al * Jx), c.device)
+        damp = lambda al: ridge * al ** 2 * agree_float(float((x * x).sum()), c.device)   # the damping of the move al x
+        obj = lambda al: agree_float(data(Jc + al * Jx) + damp(al) + pen(al) + sp_value(Jc + al * Jx), c.device)
         if levels:
             # The line search's strains run from Jc to Jc + EIGEN_LINE_MAX Jx. The levels are set again to span them, so
             # that no trial strain leaves the grid, and every value of the search, l0 included, is on that one grid.
@@ -4595,7 +4600,7 @@ class TomoFit:
                 state['Pc'] = Pc + alpha * Px
             self.E = state['Jc'].contiguous()
             self.sync()
-            return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best
+            return math.sqrt(max(dec, 0.0) / c.numel()), l0 - l_best + damp(alpha)
         if not torch.equal(self.E, state['Jc']):                 # no step taken: the strain is still the coefficients'
             self.E = state['Jc'].contiguous()                     # (2026-11-30: without this a fit whose first step
             self.sync()                                           # failed kept the per-voxel strain for good)
@@ -5106,8 +5111,8 @@ class TomoFit:
         (eigenstrain.CoarseBasis): the strain is the elastic response of the sample to that eigenstrain
         (eigenstrain.EigenstrainMap, finite elements on the voxels, the stiffness weighted by the volume fraction over
         its median, zero below EIGEN_MIN_FILL), so it is in equilibrium and free of traction on the free surfaces by construction. The volume
-        fractions stay where they are (alternate with volume_step under hold_strain). The data term and a weak ridge on
-        the coefficients (EIGEN_RIDGE_SD, or the attribute eigen_ridge_sd) are minimized, by cg_iters conjugate-gradient iterations; the strain priors
+        fractions stay where they are (alternate with volume_step under hold_strain). The data term is minimized, with a
+        damping of each step's move (EIGEN_RIDGE_SD, or the attribute eigen_ridge_sd; see _coefficient_step), by cg_iters conjugate-gradient iterations; the strain priors
         are not used. The first step starts from the
         least-squares fit of the current strain. With the attribute eigen_smooth_sd set, a smoothness prior on the
         coefficients is added: the sum of squared differences of neighbouring grid coefficients over 2 eigen_smooth_sd^2

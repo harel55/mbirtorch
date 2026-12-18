@@ -24,6 +24,7 @@ SAME_TOL = 1e-8                                      # relative tolerance for ma
 SOLVE_REL = 10                                       # maps with elastic solves agree to this many times the solves' tolerance
 INIT_CG_ITERS = 2                                    # iterations of the eigenstrain's least-squares start (kept short)
 FD_TOL = 1e-3                                        # relative tolerance of the finite-difference derivative
+EXACT_FIT_TOL = 1e-5                                 # relative change of the coefficients allowed at an exact fit
 DECREASE_TOL = 1e-6                                  # the step's reported decrease vs the objective, relative (no elastic
                                                      # solves; with them, SOLVE_REL x tomo.EIGEN_SOLVE_TOL)
 
@@ -134,19 +135,17 @@ def test_stacked_maps_adjoint(kind):
 
 
 def _objective(tf, st, kind):
-    """The coefficient step's objective as a function of the coefficients: the data deviance, the ridge, the smoothness
-    prior and (stress function) the traction penalty, with the step's own weights."""
+    """The coefficient step's objective as a function of the coefficients: the data deviance, the smoothness prior and
+    (stress function) the traction penalty, with the step's own weights. The step's damping is not part of it."""
     from mbirtorch.hsnt.strain import tomo
     from mbirtorch.hsnt.strain.tomo import TomoFit
     scale = tf.voxel_scale ** 3
-    ridge = scale * 0.5 / tomo.EIGEN_RIDGE_SD ** 2
     rho_q = scale * 0.5 / SMOOTH_SD ** 2
     rho_p = scale * 0.5 / tomo.STRESSFN_TRACTION_SD ** 2
     Q = TomoFit._block_differences(tuple(st['c'].shape))[0]
 
     def obj(c):
-        out = float(tf.data_loss(tf.V, st['A'](c).to(tf.E.dtype))) + ridge * float((c ** 2).sum()) \
-            + rho_q * float((Q(c) ** 2).sum())
+        out = float(tf.data_loss(tf.V, st['A'](c).to(tf.E.dtype))) + rho_q * float((Q(c) ** 2).sum())
         if kind == 'stressfn':
             out += rho_p * float((st['P'](c) ** 2).sum())
         return out
@@ -206,7 +205,7 @@ INC_SD = 1e-3                                        # the incompatibility prior
 def test_eigenstrain_step_with_inc_prior_descends_and_gradient():
     """An eigenstrain step with the incompatibility prior on the elastic strain (eigen_inc_sd) and no coefficient
     smoothness lowers the objective, and its predicted first-order change matches a finite difference along the step."""
-    from mbirtorch.hsnt.strain.tomo import EIGEN_SOLVE_TOL, EIGEN_RIDGE_SD
+    from mbirtorch.hsnt.strain.tomo import EIGEN_SOLVE_TOL
     tf = _fit([0, 1])
     tf.eigen_inc_sd = INC_SD
     st = tf._eigen_state(SPACING_EIGEN)
@@ -218,15 +217,33 @@ def test_eigenstrain_step_with_inc_prior_descends_and_gradient():
     _, decrease = tf.eigenstrain_step(SPACING_EIGEN, cg_iters=CG_ITERS)
     alpha, dec = tf.last_eigen['alpha'], tf.last_eigen['decrement']
     c1 = st['c']
-    ridge = tf.voxel_scale ** 3 * 0.5 / EIGEN_RIDGE_SD ** 2
     w = tf.voxel_scale ** -1 / INC_SD ** 2
 
     def obj(c):
         E = st['A'](c).to(tf.E.dtype)
-        return float(tf.data_loss(tf.V, E)) + ridge * float((c ** 2).sum()) + tf._inc_value(E, weight=w)
+        return float(tf.data_loss(tf.V, E)) + tf._inc_value(E, weight=w)
     l0 = obj(c0)
     assert decrease > 0 and alpha > 0 and obj(c1) < l0
     assert abs((l0 - obj(c1)) - decrease) < SOLVE_REL * EIGEN_SOLVE_TOL * decrease
     x = (c1 - c0) / alpha
     fd = (obj(c0 + FD_STEP * x) - obj(c0 - FD_STEP * x)) / (2 * FD_STEP)
     assert abs(fd - (-dec)) < FD_TOL * abs(dec), (fd, -dec)
+
+
+def test_eigenstrain_step_keeps_an_exact_fit():
+    """When the data are the model's own prediction at the current coefficients, an eigenstrain step leaves the
+    coefficients where they are: the step's damping does not pull them toward zero."""
+    tf = _fit([0, 1])
+    st = tf._eigen_state(SPACING_EIGEN)
+    fit = tf.fit
+    with torch.no_grad():
+        tf.E = st['A'](st['c']).to(tf.E.dtype).contiguous()
+        st['Jc'] = None
+        tf.sync(); tf.refresh_spread(); fit.refresh_open_beam()
+        W, eps = tf.rays(tf.V, tf.E); cache = fit._state(fit.g)
+        fit.T = torch.cat([fit.mean(sl, W=W[sl], eps=eps[sl], cache=cache, eps_all=eps)[0].to(fit.T.dtype)
+                           for sl in fit.chunks()])
+    c0 = st['c'].clone()
+    assert float(c0.abs().max()) > 0
+    tf.eigenstrain_step(SPACING_EIGEN, cg_iters=CG_ITERS)
+    assert _rel(st["c"], c0) < EXACT_FIT_TOL
