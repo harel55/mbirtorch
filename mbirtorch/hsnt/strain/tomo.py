@@ -976,7 +976,10 @@ class DetectorSubRays(FineProjector):
 def _geometry_key(proj):
     """Returns a value that describes the geometry of proj, a Projector, MultiProjector or FineProjector. The value
     covers the view angles, the detector offsets and the mounts. Two projectors with equal values give equal
-    projections. TomoFit.refresh_spread uses it to tell whether the geometry has changed."""
+    projections. TomoFit.refresh_spread uses it to tell whether the geometry has changed. A RayTraced (raytrace.py)
+    gives its own value."""
+    if hasattr(proj, 'geometry_key'):                                             # a RayTraced
+        return proj.geometry_key()
     if hasattr(proj, 'inner'):                                                    # a FineProjector
         return ('fine', proj.factor, getattr(proj, 'sub_rays', False), _geometry_key(proj.inner))
     if hasattr(proj, 'parts'):                                                    # a MultiProjector
@@ -990,7 +993,9 @@ def _single_view_ops(proj, v, Q):
     """Returns two functions for view v (counted over all series) of proj, a Projector, MultiProjector or
     FineProjector, with Q stacked volumes. The first projects volumes (n, n, n, Q) to that view's rays (rays per view,
     Q), as proj.fwd's rows of view v would be. The second is its adjoint. TomoFit.edge_levels uses them, because each
-    view projects volumes of its own."""
+    view projects volumes of its own. A RayTraced (raytrace.py) gives its own functions."""
+    if hasattr(proj, 'view_ops'):                                                 # a RayTraced
+        return proj.view_ops(v, Q)
     if hasattr(proj, 'inner'):                                                    # a FineProjector or DetectorSubRays
         fwd_i, back_i = _single_view_ops(proj.inner, v, Q)
         return (lambda vols: proj._pool(fwd_i(vols))), (lambda rays: back_i(proj._unpool(rays)))
@@ -1864,10 +1869,13 @@ class TomoFit:
         steps, but not with edge levels or a shared open beam. On the detector grid (a MultiProjector), factor gives the
         data's binning: each binned pixel's model is then the mean over its factor^2 native pixels' transmissions,
         through the same voxels (DetectorSubRays).
-        On a fine grid, factor is ignored."""
+        On a fine grid, factor is ignored. It refuses a RayTraced projector (raytrace.py), which is made after this call."""
         proj, fit = self.proj, self.fit
         if getattr(proj, 'sub_rays', False):
             return
+        if getattr(proj, 'traced', False):
+            raise ValueError('set_transmission_average: make the RayTraced projector after this call, from the '
+                             'projector that it makes')
         if not hasattr(proj, 'inner'):
             if factor is None or int(factor) < 2 or not hasattr(proj, 'parts'):
                 raise ValueError('set_transmission_average needs a fine grid (a FineProjector), or a MultiProjector '
