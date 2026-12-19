@@ -1,7 +1,7 @@
 """Tests of the ray-traced projector (mbirtorch.hsnt.strain.raytrace): the plane cut's volume, the traced segments,
 agreement with the package's projectors where their footprint is exact, the mount's rotation, the adjoint, the ray
 layouts of DetectorSubRays and FineProjector, moves, shared matrices, rebuilds after a geometry change, and the plane
-cuts' paths through a sphere."""
+cuts' paths through a sphere. Also the cut volume's slope, the planes' areas and the tangent's entries."""
 import math
 import warnings
 
@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain import tomo
-from mbirtorch.hsnt.strain.raytrace import RayTraced, _segments, cut_volume, plane_cuts
+from mbirtorch.hsnt.strain.raytrace import RayTraced, _segments, cut_area, cut_slope, cut_volume, plane_cuts
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, FineProjector, MultiProjector
 
 warnings.filterwarnings('ignore', message='.*[Ss]parse.*')
@@ -22,6 +22,10 @@ MOUNTS = [((0, 1, 2), (1, 1, 1), (0.3, -0.2, 0.25)),
 OFFSETS = [0.4, -0.3]
 SAMPLES = 40                             # midpoints per axis of the sampled volumes that check the cut volume
 CUT_TOL = 2e-3                           # the sampled volumes' accuracy at that many midpoints
+SLOPE_STEP = 1e-6                        # the finite differences' step in alpha that check the cut volume's slope
+SLOPE_TOL = 1e-5                         # ... and their accuracy
+TANGENT_STEP = 1e-4                      # the finite differences' step in a voxel's fraction that check the tangent
+TANGENT_TOL = 1e-2                       # ... and their accuracy, relative to the largest entry (the rays are float32)
 
 
 def _blob(n=N, sigma=2.5, centre=(1.0, -0.5, 0.7)):
@@ -242,3 +246,78 @@ def test_transmission_average_refuses_a_traced_projector():
     fake.proj, fake.fit = RayTraced(base), None
     with pytest.raises(ValueError):
         tomo.TomoFit.set_transmission_average(fake, 2)
+
+
+def test_cut_slope_is_the_cut_volume_derivative():
+    torch.manual_seed(4)
+    m = torch.rand(60, 3, dtype=torch.float64)
+    m[0] = torch.tensor([0.0, 0.0, 1.0]); m[1] = torch.tensor([1e-9, 0.3, 0.7]); m[2] = torch.tensor([0.0, 0.5, 0.5])
+    m = m / m.sum(-1, keepdim=True)
+    alpha = 0.01 + 0.98 * torch.rand(60, dtype=torch.float64)
+    fd = (cut_volume(m, alpha + SLOPE_STEP) - cut_volume(m, alpha - SLOPE_STEP)) / (2 * SLOPE_STEP)
+    assert torch.allclose(cut_slope(m, alpha), fd, atol=SLOPE_TOL, rtol=SLOPE_TOL)
+    third = torch.full((1, 3), 1 / 3, dtype=torch.float64)
+    assert abs(float(cut_slope(third, torch.tensor([0.5], dtype=torch.float64))) - 2.25) < 1e-12
+
+
+def test_cut_area_is_the_plane_area():
+    """A face-parallel plane, a plane normal to a body diagonal and one normal to a face diagonal, each through the
+    voxel's centre or near it: a unit square, a regular hexagon and a 1 x sqrt(2) rectangle."""
+    nrm = torch.tensor([[0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]], dtype=torch.float64)
+    nrm = nrm / nrm.norm(dim=-1, keepdim=True)
+    area = cut_area(nrm, torch.tensor([0.2, 0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(area, torch.tensor([1.0, 3 * math.sqrt(3) / 4, math.sqrt(2)], dtype=torch.float64))
+
+
+def _lone_cut(n, j, w, a):
+    """Volume fractions (n, n, n) that are 1 where w . index < w . j, a at voxel j, and 0 elsewhere. Voxel j is the only
+    cut voxel, and its face neighbours are full or empty. A change of its fraction therefore moves only its own plane."""
+    idx = torch.stack(torch.meshgrid(*[torch.arange(n)] * 3, indexing='ij'), -1)
+    level = (idx * torch.tensor(w)).sum(-1)
+    V = (level < sum(wi * ji for wi, ji in zip(w, j))).float()
+    V[j] = a
+    return V
+
+
+@pytest.mark.parametrize('w,a', [((1, 1, 1), 0.08), ((1, 1, 1), 0.5), ((1, 1, 0), 0.3), ((1, 1, 0), 0.85),
+                                 ((1, 0, 0), 0.4)])
+def test_tangent_is_the_derivative_of_the_cut_rays(w, a):
+    """At a lone cut voxel, the tangent's rays of a change of its fraction are the finite difference of the rays,
+    with the cut made again at each fraction."""
+    j = (5, 6, 5)
+    base = MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False)
+    e = torch.zeros(N, N, N)
+    e[j] = 1.0
+
+    def rays(x):                                 # the rays of voxel j's material alone, with the cut at fraction x
+        V = _lone_cut(N, j, w, x)
+        return RayTraced(base, points=3, cut=V).fwd((V * e)[..., None])[:, 0]
+    fd = (rays(a + TANGENT_STEP) - rays(a - TANGENT_STEP)) / (2 * TANGENT_STEP)
+    tan = RayTraced(base, points=3, cut=_lone_cut(N, j, w, a), with_tangent=True).tangent().fwd(e[..., None])[:, 0]
+    big = float(tan.abs().max())
+    assert big > 0 and int((tan != 0).sum()) > 10
+    assert float((tan - fd).abs().max()) < TANGENT_TOL * big
+
+
+def test_tangent_adjoint_and_builds():
+    torch.manual_seed(5)
+    V = _sphere_fractions(N, 4.2)
+    base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 2, OFFSETS, False, 2, [np.linspace(-.2, .2, 5), None])
+    rt = RayTraced(base, points=2, cut=V, with_tangent=True)
+    x = torch.randn(N, N, N, 2) * (V > 0)[..., None]
+    y = torch.randn(sum(base.counts), 2)
+    plain = rt.fwd(x)
+    A0 = rt._mats[0][1]
+    tg = rt.tangent()
+    t_x = tg.fwd(x)
+    assert rt._mats[0][1] is A0                                    # one tracing made both
+    lhs, rhs = float((t_x * y).sum()), float((x * tg.back(y)).sum())
+    assert abs(lhs - rhs) < 1e-5 * abs(lhs)
+    assert not torch.allclose(t_x, plain) and torch.allclose(rt.fwd(x), plain)
+    lazy = RayTraced(base, points=2, cut=V)                       # the tangent's matrices built at its first use
+    assert torch.allclose(lazy.fwd(x), plain) and torch.allclose(lazy.tangent().fwd(x), t_x, atol=1e-5)
+    assert rt.moved((0.5, 0.0, 0.0), cut=V).with_tangent and tg.with_q(1).fwd(x[..., :1]).shape[1] == 1
+    bare = RayTraced(base, points=2)
+    assert bare.tangent() is bare
+    with pytest.raises(NotImplementedError):
+        tg.view_ops(0, 2)

@@ -5,7 +5,8 @@ keeps that projector's rays, their order and their units.
 Each ray is the mean of points x points point rays spread evenly over its detector cell. Each point ray follows the
 beam's true direction. A mount's rotation therefore turns the rays, and the volume is not interpolated. With a cut
 (the volume fractions), each partly filled voxel holds its material on one side of a plane. The plane is normal to the
-volume fractions' gradient, and the voxel's part on the material side of the plane has the voxel's volume fraction."""
+volume fractions' gradient, and the voxel's part on the material side of the plane has the voxel's volume fraction.
+RayTraced.tangent gives the projections' derivative with respect to the cut's volume fractions, for fitting them."""
 import math
 
 import numpy as np
@@ -46,6 +47,24 @@ def cut_volume(m, alpha):
     return torch.where(flip, 1 - v, v)
 
 
+def cut_slope(m, alpha):
+    """Returns the derivative of cut_volume(m, alpha) with respect to alpha, for the same m and alpha. It is the area
+    of the plane m . z = alpha inside the unit cube, divided by the length of m."""
+    m, _ = torch.sort(m, -1)
+    m1, m2, m3 = m.unbind(-1)
+    a = torch.where(alpha > 0.5, 1 - alpha, alpha)           # the slope is symmetric about alpha = 1/2
+    m12 = m1 + m2
+    d23 = (2 * m2 * m3).clamp_min(CUT_TINY)
+    d123 = (2 * m1 * m2 * m3).clamp_min(CUT_TINY)
+    s1 = a * a / d123                                        # a < m1
+    s2 = (2 * a - m1) / d23                                  # m1 <= a < m2
+    s3 = s2 - (a - m2).clamp_min(0) ** 2 / d123              # m2 <= a < min(m1 + m2, m3)
+    s4 = s3 - (a - m3).clamp_min(0) ** 2 / d123              # m3 <= a, when m3 < m1 + m2
+    s5 = 1 / m3                                              # m1 + m2 <= a, when m3 >= m1 + m2
+    return torch.where(a < m1, s1, torch.where(a < m2, s2, torch.where(a < torch.minimum(m12, m3), s3,
+                                                                    torch.where(m3 < m12, s4, s5))))
+
+
 def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
     """Returns the planes that cut the partly filled voxels of the volume fractions V (n, n, n). It returns a mask
     (n, n, n) of the cut voxels, their outward unit normals (cut voxels, 3) and their offsets (cut voxels,). A cut voxel
@@ -67,6 +86,28 @@ def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
         below = cut_volume(m, mid) < target
         lo, hi = torch.where(below, mid, lo), torch.where(below, hi, mid)
     return mask, nrm, (0.5 * (lo + hi) - 0.5) * s
+
+
+def cut_area(nrm, off):
+    """Returns the area (in voxel faces) of each plane inside its voxel, for the unit normals nrm (..., 3) and the
+    offsets off (...) that plane_cuts gives. It is also the derivative of the voxel's volume fraction with respect to
+    the plane's offset."""
+    s = nrm.abs().sum(-1)
+    return cut_slope(nrm.abs() / s[..., None], off / s + 0.5) / s
+
+
+def _assemble(rows, cols, vals, shape, device):
+    """Returns the sparse CSR matrix of the given shape on device whose entries are the concatenated lists rows, cols
+    and vals, sorted by row and then by column, and its transpose."""
+    row = torch.cat(rows) if rows else torch.zeros(0, dtype=torch.long, device=device)
+    col = torch.cat(cols) if cols else torch.zeros(0, dtype=torch.long, device=device)
+    val = (torch.cat(vals) if vals else torch.zeros(0, dtype=torch.float64, device=device)).to(torch.float32)
+    crow = torch.zeros(shape[0] + 1, dtype=torch.long, device=device)
+    crow[1:] = torch.cumsum(torch.bincount(row, minlength=shape[0]), 0)
+    del row
+    A = _csr(crow, col, val, shape)
+    crow_t, col_t, val_t = _transpose(crow, col, val, shape[1])
+    return A, _csr(crow_t, col_t, val_t, (shape[1], shape[0]))
 
 
 def _segments(O, D, lo, hi):
@@ -167,11 +208,14 @@ class RayTraced:
 
     The matrices are built at the first projection, on the input's device, and kept. They are built again when base's
     geometry changes (set_mount, set_view_offsets and set_view_angles, which go to base). The rays cannot be split over
-    processes. base must have ror_mask False."""
+    processes. base must have ror_mask False.
+
+    with_tangent: with a cut, the matrices of tangent() are built in the same tracing as the projection's. Without it,
+    tangent() builds them at its first use, and that tracing also builds the projection's matrices again."""
 
     traced = True
 
-    def __init__(self, base, points=POINTS, cut=None, support=None, move=(0.0, 0.0, 0.0)):
+    def __init__(self, base, points=POINTS, cut=None, support=None, move=(0.0, 0.0, 0.0), with_tangent=False):
         if active():
             raise NotImplementedError('RayTraced does not split its rays over processes')
         mp, g, sub_rays, scale = _layout(base)
@@ -193,8 +237,10 @@ class RayTraced:
         if list(base.counts) != [v * self.rays_per_view for v in views]:
             raise ValueError('RayTraced: the ray counts of the wrapped projector do not match its layout')
         self._views = views
-        self._mats = {}               # series -> (geometry, A, A^T), shared with the copies that with_q makes
+        self._mats = {}               # series -> (geometry, A, A^T, D, D^T), shared with the copies that with_q makes
         self._token = object()        # names this object's cut, support and move in geometry_key
+        self.with_tangent = bool(with_tangent)
+        self._tangent = False         # True in the copies that tangent() makes: they add D, the tangent's difference
 
     def __getattr__(self, name):
         if name.startswith('__') or name in ('base',) + BLOCKED:
@@ -208,7 +254,7 @@ class RayTraced:
         """Returns a RayTraced of base with this one's points, cut, support and move."""
         if base is self.base:
             return self
-        return RayTraced(base, self.points, self.cut, self.support, self.move)
+        return RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent)
 
     def with_q(self, Q):
         """Returns this projector for Q stacked volumes. The copy shares the matrices."""
@@ -222,7 +268,22 @@ class RayTraced:
     def moved(self, t, cut=None, support=None):
         """Returns a RayTraced of the same projector that sees the volume's content moved by t (voxels along the
         volume's axes) further than this one does, with its own cut and support."""
-        return RayTraced(self.base, self.points, cut, support, tuple(m + float(v) for m, v in zip(self.move, t)))
+        return RayTraced(self.base, self.points, cut, support, tuple(m + float(v) for m, v in zip(self.move, t)),
+                         self.with_tangent)
+
+    def tangent(self):
+        """Returns the derivative of this projector's rays with respect to its cut c. Let u be a value per voxel. When
+        c changes by dc, the rays of the volume c u with the cut c change by tangent().fwd(dc u) to first order. Each
+        plane's normal is held in this derivative. Use it for a fit's gradient with respect to the volume fractions.
+        An uncut voxel's entries are the projection's. A cut voxel's entry for a ray is the mean over the ray's point
+        rays of the change of each point ray's length on the material side per unit change of the voxel's volume
+        fraction. Without a cut, it returns this projector. The copy shares the matrices."""
+        if self.cut is None:
+            return self
+        other = object.__new__(RayTraced)
+        other.__dict__.update(self.__dict__)
+        other._tangent = True
+        return other
 
     def geometry_key(self):
         """Returns a value that describes this projector's geometry, as tomo._geometry_key does for the package's."""
@@ -267,8 +328,10 @@ class RayTraced:
             return None
         return torch.nonzero(self.support.reshape(-1).to(device))[:, 0]
 
-    def _build(self, s, device):
-        """Returns series s's matrix (rays, columns) and its transpose, as sparse CSR tensors on device."""
+    def _build(self, s, device, tangent=False):
+        """Returns series s's matrix (rays, columns) and its transpose, as sparse CSR tensors on device. With tangent
+        and a cut, it then returns D and its transpose: the tangent's matrix minus the projection's, with entries for
+        the cut voxels only. Otherwise those two are None."""
         mp, n = self._mp, self._mp.n
         rows_, _, _, M = self._cells
         rpv, per = self.rays_per_view, M * M
@@ -288,13 +351,28 @@ class RayTraced:
             mask, nrm, off = plane_cuts(self.cut.to(device))
             cutv = (mask.reshape(-1), torch.zeros(n ** 3, 3, dtype=torch.float64, device=device),
                     torch.zeros(n ** 3, dtype=torch.float64, device=device),
-                    self.cut.reshape(-1).to(device, torch.float64))
+                    self.cut.reshape(-1).to(device, torch.float64),
+                    torch.ones(n ** 3, dtype=torch.float64, device=device))
             cutv[1][cutv[0]] = nrm
             cutv[2][cutv[0]] = off
+            cutv[4][cutv[0]] = cut_area(nrm, off).clamp_min(CUT_TINY)     # the volume fraction's change per offset
+        tangent = tangent and cutv is not None
         crossings = sum(hi[i] - lo[i] + 2 for i in range(3)) + 2
         chunk = max(1, TRACE_CHUNK // (crossings * per)) * per       # point rays per chunk: whole rays
         weight = self._scale / per
-        R_, C_, W_ = [], [], []
+        main, diff = ([], [], []), ([], [], [])
+
+        def add(lists, v, k0, r, f, ln):
+            """Adds the pieces' lengths ln, summed per ray and column, to the entry lists."""
+            col = f if colmap is None else colmap[f]
+            keep = col >= 0
+            row = v * rpv + torch.div(k0 + r[keep], per, rounding_mode='floor')
+            key, inv = torch.unique(row * ncols + col[keep], return_inverse=True)
+            val = torch.zeros(len(key), dtype=torch.float64, device=device).index_add_(0, inv, ln[keep] * weight)
+            lists[0].append(torch.div(key, ncols, rounding_mode='floor'))
+            lists[1].append(key % ncols)
+            lists[2].append(val)
+
         for v in range(self._views[s]):
             X, D = self.point_rays(s, v)
             X = torch.as_tensor(X, device=device)
@@ -315,36 +393,38 @@ class RayTraced:
                         frac = torch.where(den > 0, ((-s0).clamp_min(0) + (-s1).clamp_min(0)) / den.clamp_min(CUT_TINY),
                                            torch.ones_like(den))
                         ln[c_] = ln[c_] * frac / cutv[3][fc]
-                col = f if colmap is None else colmap[f]
-                keep = col >= 0
-                row = v * rpv + torch.div(k0 + r[keep], per, rounding_mode='floor')
-                key, inv = torch.unique(row * ncols + col[keep], return_inverse=True)
-                val = torch.zeros(len(key), dtype=torch.float64, device=device).index_add_(0, inv, ln[keep] * weight)
-                R_.append(torch.div(key, ncols, rounding_mode='floor')); C_.append(key % ncols); W_.append(val)
-        nrows = self._views[s] * rpv
-        row = torch.cat(R_) if R_ else torch.zeros(0, dtype=torch.long, device=device)
-        col = torch.cat(C_) if C_ else torch.zeros(0, dtype=torch.long, device=device)
-        val = (torch.cat(W_) if W_ else torch.zeros(0, dtype=torch.float64, device=device)).to(torch.float32)
-        del R_, C_, W_
-        crow = torch.zeros(nrows + 1, dtype=torch.long, device=device)
-        crow[1:] = torch.cumsum(torch.bincount(row, minlength=nrows), 0)
-        del row
-        A = _csr(crow, col, val, (nrows, ncols))
-        crow_t, col_t, val_t = _transpose(crow, col, val, ncols)
-        return A, _csr(crow_t, col_t, val_t, (ncols, nrows))
+                        if tangent:
+                            # A point ray that crosses the plane inside the voxel gains 1 / |D . normal| of length on
+                            # the material side per unit of the plane's offset. The others do not change.
+                            dn = (Dt * cutv[1][fc]).sum(-1).abs()
+                            gain = torch.where((s0 * s1 < 0) & (dn > 0), 1 / dn.clamp_min(CUT_TINY),
+                                               torch.zeros_like(dn))
+                            add(diff, v, k0, r[c_], fc, gain / cutv[4][fc] - ln[c_])
+                add(main, v, k0, r, f, ln)
+        shape = (self._views[s] * rpv, ncols)
+        A, At = _assemble(*main, shape, device)
+        del main
+        if not tangent:
+            return A, At, None, None
+        return (A, At) + _assemble(*diff, shape, device)
+
+    def _entry(self, s, device):
+        """Returns series s's matrices (A, A^T, D, D^T) on device. They are built when missing, when the series'
+        geometry changed, or when this copy is a tangent and D is missing."""
+        geo = self._series_geometry(s)
+        hit = self._mats.get(s)
+        if hit is None or hit[0] != geo or (self._tangent and hit[3] is None):
+            hit = (geo,) + self._build(s, device, self.with_tangent or self._tangent)
+            self._mats[s] = hit
+        dev = torch.device(device)
+        if hit[1].device != dev:
+            hit = (geo,) + tuple(None if m is None else m.to(dev) for m in hit[1:])
+            self._mats[s] = hit
+        return hit[1:]
 
     def _matrix(self, s, device):
         """Returns series s's matrix and its transpose on device, built when missing or when its geometry changed."""
-        geo = self._series_geometry(s)
-        hit = self._mats.get(s)
-        if hit is None or hit[0] != geo:
-            A, At = self._build(s, device)
-            hit = (geo, A, At)
-            self._mats[s] = hit
-        if hit[1].device != torch.device(device) if not isinstance(device, torch.device) else hit[1].device != device:
-            hit = (geo, hit[1].to(device), hit[2].to(device))
-            self._mats[s] = hit
-        return hit[1], hit[2]
+        return self._entry(s, device)[:2]
 
     def matrix_entries(self):
         """Returns the number of stored entries of each series' matrix that has been built (its transpose holds as
@@ -358,23 +438,32 @@ class RayTraced:
         cols = self._columns(vols.device)
         return (X if cols is None else X[cols]).to(torch.float32), cols
 
+    def _apply(self, s, X):
+        """Returns series s's matrix times X (columns, Q). A tangent copy adds D times X."""
+        A, _, D, _ = self._entry(s, X.device)
+        return A @ X + D @ X if self._tangent else A @ X
+
+    def _apply_t(self, s, Y):
+        """Returns the transpose of series s's matrix times Y (series s's rays, Q). A tangent copy adds D^T times Y."""
+        _, At, _, Dt = self._entry(s, Y.device)
+        return At @ Y + Dt @ Y if self._tangent else At @ Y
+
     def project_series(self, s, vols):
         """Returns series s's rays for the volumes (n, n, n, Q)."""
         X, _ = self._gather(vols)
-        A, _ = self._matrix(s, vols.device)
-        return (A @ X).to(vols.dtype)
+        return self._apply(s, X).to(vols.dtype)
 
     def fwd(self, vols):
         """Returns the rays (rays, Q) of the volumes (n, n, n, Q), series after series."""
         X, _ = self._gather(vols)
-        return torch.cat([self._matrix(s, vols.device)[0] @ X for s in range(len(self._views))], 0).to(vols.dtype)
+        return torch.cat([self._apply(s, X) for s in range(len(self._views))], 0).to(vols.dtype)
 
     def back(self, rays):
         """Returns the adjoint of fwd applied to rays (rays, Q): volumes (n, n, n, Q)."""
         n, dev = self._mp.n, rays.device
         acc = None
         for s, r in enumerate(torch.split(rays, list(self.counts), 0)):
-            b = self._matrix(s, dev)[1] @ r.to(torch.float32).contiguous()
+            b = self._apply_t(s, r.to(torch.float32).contiguous())
             acc = b if acc is None else acc + b
         cols = self._columns(dev)
         if cols is None:
@@ -387,7 +476,9 @@ class RayTraced:
     def view_ops(self, v, Q):
         """Returns two functions for view v (counted over all series). The first projects volumes (n, n, n, Q) to that
         view's rays (rays per view, Q), and the second is its adjoint. TomoFit.edge_levels uses them
-        (tomo._single_view_ops)."""
+        (tomo._single_view_ops). A tangent copy has no such functions."""
+        if self._tangent:
+            raise NotImplementedError('RayTraced.view_ops: a tangent copy has no single-view functions')
         s = 0
         while v >= self._views[s]:
             v -= self._views[s]
