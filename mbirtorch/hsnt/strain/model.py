@@ -3388,8 +3388,11 @@ class FitB:
             for r, tgt in hp["targets"].items():
                 sl = self.M.slices[r]; h = g[sl["h"][0]:sl["h"][1]]
                 t = torch.as_tensor(tgt, dtype=h.dtype, device=h.device); live = t > 0
-                ratio = h[live] / t[live]
-                k = (ratio * t[live] ** 2).sum() / (t[live] ** 2).sum()             # the scale (least squares on h)
+                # The scale comes from the edges inside the measured range. The data say little about the edges
+                # outside it, so their heights would otherwise set the scale after a poor start.
+                inside = live & measured_edges(self.M, g, r)
+                fit_k = inside if bool(inside.any()) else live
+                k = (h[fit_k] * t[fit_k]).sum() / (t[fit_k] ** 2).sum()             # the scale (least squares on h)
                 tot = tot + 0.5 * (((h[live] - k * t[live]) / (hp["sd"] * k.clamp_min(1e-30) * t[live])) ** 2).sum()
         anchor = getattr(self, "scale_anchor", None)
         if anchor is not None:
@@ -4801,6 +4804,31 @@ def _projected_newton_mixed(V, grad, F, row_loss, nonneg):
 
 
 # ================================================================================================ starting values
+def measured_edges(M, g, r):
+    """Returns a boolean tensor that is True for each of material r's edges inside the measured wavelength range, at
+    the lattice parameter in g."""
+    ns = M.mats[r]["ns"].to(device=g.device, dtype=g.dtype)
+    e = 2.0 * g[M.slices[r]["a"]] / torch.sqrt(ns)
+    return (e >= float(M.lam_lo[0])) & (e <= float(M.lam_hi[-1]))
+
+
+def table_outside_heights(M, g, r, table):
+    """Sets material r's edge heights outside the measured range to their tabulated heights (table) times the
+    least-squares scale of the in-range heights on the table. It changes g in place. Use it after a start that fitted
+    those heights, since the data reach them only through the resolution kernel's tail. A material without a
+    tabulated in-range edge keeps its heights."""
+    sl = M.slices[r]
+    with torch.no_grad():
+        h = g[sl["h"][0]:sl["h"][1]]
+        t = torch.as_tensor(table, dtype=h.dtype, device=h.device)
+        inside = measured_edges(M, g, r)
+        fit_k = inside & (t > 0)
+        if not bool(fit_k.any()):
+            return
+        k = (h[fit_k] * t[fit_k]).sum() / (t[fit_k] ** 2).sum()
+        g[sl["h"][0]:sl["h"][1]] = torch.where(inside, h, k * t)
+
+
 def ls_init_material(M, g, r, target, a0):
     """Material r's starting coefficients (heights >= 0, c0, c1 and the smooth block) by bounded least squares of its
     instrument-smoothed spectrum on `target` (a spectrum on the measured bins), at lattice parameter a0. Writes into g (in place) and returns the residual rms."""

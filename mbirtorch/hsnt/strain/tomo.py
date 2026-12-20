@@ -27,7 +27,8 @@ import numpy as np
 import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
-from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
+from .model import (LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys,
+                    table_outside_heights)
 from .model import pinned_empty
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
 from .bragg import warm_start, BraggSpectrum
@@ -5800,6 +5801,8 @@ def warmup(T, lam, d, lattices, a0, proj, device='cuda', smooth_degree=LEGENDRE_
             g[M.kap_sl[0] + j * M.R + r] = mu_bar * (0.1 + 0.4 * j)
     for r in range(R):
         ls_init_material(M, g, r, targets[r], a0[r])
+        if r in h_tab:                       # the heights outside the measured range from the table, not the fit
+            table_outside_heights(M, g, r, h_tab[r])
         M.lb[M.slices[r]['a']] = M.ub[M.slices[r]['a']] = a0[r]                    # d0 reference
         if shape_model in VIEW_TEXTURES:                                         # a random powder: no texture term
             g[M.slices[r]['x'][0]:M.slices[r]['x'][1]] = 0.0
