@@ -1256,6 +1256,134 @@ class _Keys:
         return True
 
 
+MIX_BISECT = 80         # bisection steps for the two-point part's variance (each halves the interval)
+MIX_REACH = 10.0        # a ray whose two points lie farther than this many standard deviations from its mean takes the
+                        # Gaussian alone
+DIV_FLOOR = 1e-300      # the floor on float64 divisors whose zeros a mask already excludes
+
+
+class MixSpread:
+    """Each ray's strain along the beam as a two-point distribution plus a Gaussian (TomoFit.edge_mix). Pass it as the
+    spread sd of Hybrid2.spectra, spectra_da, spectra_de and edge_terms. A ray's attenuation is linear in its
+    distribution of strain, so its spectrum is then the sum of two Gaussian-spread spectra, one at each point, weighted
+    by the points' probabilities. The parameters are each (rays, R). p is the first point's probability. d1 and d2 are
+    the two points less the ray's mean strain. s is the first point's Gaussian standard deviation. s2 is the second
+    point's, which is s unless given (spike_and_slab). bt, or None, is the slope of the ray's strain trace on its strain
+    along the beam. Each point then moves the ray's mean trace by bt times its offset."""
+
+    def __init__(self, p, d1, d2, s, bt=None, s2=None):
+        self.p, self.d1, self.d2, self.s, self.bt = p, d1, d2, s, bt
+        self.s2 = s if s2 is None else s2
+
+    def rows(self, sl):
+        """Returns the parameters of the rays sl (a slice or an index tensor)."""
+        return MixSpread(self.p[sl], self.d1[sl], self.d2[sl], self.s[sl], None if self.bt is None else self.bt[sl],
+                         self.s2[sl])
+
+    def points(self, eps, R):
+        """Returns ((eps1, s1), (eps2, s2)): the ray strains eps (rays, R or 2R) at each point, with the point's
+        Gaussian standard deviation."""
+        return (_shifted(eps, self.d1, R, self.bt), self.s), (_shifted(eps, self.d2, R, self.bt), self.s2)
+
+    def both(self, eps, R, views):
+        """Returns the rays of both points as one batch: the strains (2 P, R or 2R), the Gaussian widths (2 P, R), the
+        views twice (_twice) and P. The first P rows are the first point's."""
+        (e1, s1), (e2, s2) = self.points(eps, R)
+        return torch.cat([e1, e2]), torch.cat([s1, s2]), _twice(views), e1.shape[0]
+
+    def mixed(self, out, P, r=None):
+        """Returns the mix of the batch out's first P rows and its other rows, with the probabilities p, or with
+        material r's p[:, r] when r is given. out is a tensor or a tuple of tensors, whose None entries stay None.
+        Returns None when out is None."""
+        if out is None:
+            return None
+        p = self.p if r is None else self.p[:, r]
+        if isinstance(out, tuple):
+            return tuple(None if x is None else _mix(p, x[:P], x[P:]) for x in out)
+        return _mix(p, out[:P], out[P:])
+
+    def tensors(self):
+        """Returns the model's tensors, with None for a missing bt (FitB._kept_items and FitB._state_key)."""
+        return [self.p, self.d1, self.d2, self.s, self.bt, self.s2]
+
+
+def mix_parameters(c2, k3, k4, live, reach=MIX_REACH):
+    """Returns MixSpread's parameters p, d1, d2 and s for rays with the strain variance c2 and the third and fourth
+    cumulants k3 and k4. All are float64 tensors of one shape, and live marks the rays that cross material. The other
+    rays get one point at their mean and no spread. The function also returns the two-point part's variance v and the
+    mask of the rays whose points lie farther than reach standard deviations from their mean. Those rays take the
+    Gaussian alone.
+
+    The two-point part has the variance v and the skewness gam. Its cumulants are k3 = gam v^1.5 and
+    k4 = (gam^2 - 2) v^2, and the Gaussian takes the rest of the variance, c2 - v. Eliminating gam gives
+    2 v^3 + k4 v - k3^2 = 0, and v is its root in [0, c2]. Moments that break Pearson's inequality
+    (k4 >= k3^2 / c2 - 2 c2^2) have no root there, and v is then c2."""
+    zero = torch.zeros_like(c2)
+    c2 = torch.where(live, c2.clamp_min(0), zero)
+    k3 = torch.where(live, k3, zero)
+    k4 = torch.where(live, k4, zero)
+    lo, hi = zero.clone(), c2.clone()
+    for _ in range(MIX_BISECT):
+        mid = 0.5 * (lo + hi)
+        up = 2 * mid ** 3 + k4 * mid - k3 * k3 > 0
+        hi = torch.where(up, mid, hi)
+        lo = torch.where(up, lo, mid)
+    v = 0.5 * (lo + hi)
+    gam = torch.where(v > 0, k3 / v.clamp_min(DIV_FLOOR) ** 1.5, zero)
+    q = 1 / (gam * gam + 4)                                   # p (1 - p) of the two points
+    p = 0.5 * (1 - torch.sign(gam) * (1 - 4 * q).clamp_min(0).sqrt())
+    d1 = v.sqrt() * (1 - p) / q.sqrt()
+    d2 = -v.sqrt() * p / q.sqrt()
+    s = (c2 - v).clamp_min(0).sqrt()
+    far = live & (torch.maximum(d1.abs(), d2.abs()) > reach * c2.sqrt())
+    p = torch.where(far, torch.ones_like(p), p)
+    d1 = torch.where(far, zero, d1)
+    d2 = torch.where(far, zero, d2)
+    s = torch.where(far, c2.sqrt(), s)
+    v = torch.where(far, zero, v)
+    return p, d1, d2, s, v, far
+
+
+def spike_and_slab(c2, k4, far, p, d1, d2, s):
+    """Returns MixSpread's p, d1, d2, s and s2, with each far ray (mix_parameters' mask far) given a spike at its mean
+    and a Gaussian about it in place of the Gaussian alone. The Gaussian has the probability p = 3 c2^2 / (k4 + 3 c2^2)
+    and the variance c2 / p, and the spike has no width. The pair matches the ray's variance c2 and fourth cumulant k4,
+    and its third cumulant is zero. A far ray with k4 <= 0, and every other ray, keeps p, d1, d2 and s, with s2 = s."""
+    use = far & (k4 > 0)
+    zero = torch.zeros_like(c2)
+    slab = 3 * c2 * c2 / (k4 + 3 * c2 * c2).clamp_min(DIV_FLOOR)
+    p = torch.where(use, slab, p)
+    s = torch.where(use, (c2 / slab.clamp_min(DIV_FLOOR)).sqrt(), s)
+    s2 = torch.where(use, zero, s)
+    return p, torch.where(use, zero, d1), torch.where(use, zero, d2), s, s2
+
+
+def _shifted(eps, d, R, bt=None):
+    """Returns eps (rays, R or 2R) with each material's strain along the beam (its first R columns) moved by d (rays,
+    R). The mean traces in columns R..2R stay. With bt (rays, R) given, they move by bt d instead."""
+    if bt is None or eps.shape[1] == R:
+        return torch.cat([eps[:, :R] + d.to(eps.dtype), eps[:, R:]], 1)
+    return torch.cat([eps[:, :R] + d.to(eps.dtype), eps[:, R:] + (bt * d).to(eps.dtype)], 1)
+
+
+def _mix(p, a, b):
+    """Returns p a + (1 - p) b, with p broadcast over a's trailing axes, or None when a is None."""
+    if a is None:
+        return None
+    p = p.to(a.dtype).reshape(tuple(p.shape) + (1,) * (a.dim() - p.dim()))
+    return p * a + (1 - p) * b
+
+
+def _twice(views):
+    """Returns the views (P,) or the RayTexture of P rays repeated once, for both points of a MixSpread. None stays
+    None."""
+    if views is None:
+        return None
+    if isinstance(views, RayTexture):
+        return RayTexture(_twice(views.views), [_twice(q) for q in views.Q])
+    return torch.cat([views, views])
+
+
 class Hybrid2:
     """Structure of the stage-B model: grids, the banded resolution operator, materials and the parameter layout.
     Global parameter vector g: per material [a, h (n_e), c0, c1, smooth block (n_smooth)], then res (s0, s1, t0, t1),
@@ -1418,7 +1546,11 @@ class Hybrid2:
         are then summed over every bin); without views the spectra are a random
         powder's. sd (Pc, R): each ray's spread of strain along the beam; each edge is then the sum of the ray's shifted
         edges (edge_step). plan is one WindowPlan per material for these rays (FitB.window_plan), or None.
-        sd may also be a pair (spread, third cumulant), both (Pc, R). The edges then carry edge_step's skew term."""
+        sd may also be a pair (spread, third cumulant), both (Pc, R). The edges then carry edge_step's skew term.
+        sd may also be a MixSpread. One call then takes both points' rays with their own plans, so plan is not used."""
+        if isinstance(sd, MixSpread):
+            e, s, v, P = sd.both(eps, self.R, views)
+            return sd.mixed(self.spectra(g, e, v, tex, s, self._mix_plans(g, e, s, views, tex, range(self.R))), P)
         x = self.lamf / self.lam_ref
         out = []
         for r, (m, sl) in enumerate(zip(self.mats, self.slices)):
@@ -1887,7 +2019,10 @@ class Hybrid2:
     def spectra_da(self, g, eps, r, views=None, sd=None, plan=None):
         """Material r's per-ray spectra and their derivative with respect to its lattice parameter a, both (Pc, Kf), in
         closed form; None when the windowed sum does not apply (see _ray_spectrum). plan has the same meaning as in
-        spectra."""
+        spectra. sd may be a MixSpread, as in spectra."""
+        if isinstance(sd, MixSpread):
+            e, s, v, P = sd.both(eps, self.R, views)
+            return sd.mixed(self.spectra_da(g, e, r, v, s, self._mix_plans(g, e, s, views, None, (r,))), P, r)
         if self.dense_spectra:
             return None
         sl = self.slices[r]
@@ -1903,7 +2038,12 @@ class Hybrid2:
         value is None when eps has no trace columns. The function returns None when the windowed sum does not apply (see
         _ray_spectrum). Use it in place of forward-mode differentiation of spectra (FitB.closed_form_strain). plan has
         the same meaning as in spectra. with_sd=True adds a fourth value: the derivative with respect to each ray's
-        strain spread sd[:, r] (None without a spread)."""
+        strain spread sd[:, r] (None without a spread). sd may be a MixSpread, as in spectra. The fourth value is then
+        None, because the model's parameters are not one spread."""
+        if isinstance(sd, MixSpread):
+            e, s, v, P = sd.both(eps, self.R, views)
+            out = sd.mixed(self.spectra_de(g, e, r, v, s, self._mix_plans(g, e, s, views, None, (r,))), P, r)
+            return out if out is None or not with_sd else out + (None,)
         if self.dense_spectra:
             return None
         sl = self.slices[r]
@@ -1976,7 +2116,11 @@ class Hybrid2:
 
     def edge_terms(self, g, eps, r, sd=None):
         """Material r's edge terms under per-pixel dilations eps (Pc, R): (Pc, n_edges, Kf) in the model's dtype, each the
-        spectrum's derivative with respect to that edge's height when there is no linked shape model."""
+        spectrum's derivative with respect to that edge's height when there is no linked shape model. sd may be a
+        MixSpread, as in spectra."""
+        if isinstance(sd, MixSpread):
+            e, s, _, P = sd.both(eps, self.R, None)
+            return sd.mixed(self.edge_terms(g, e, r, s), P, r)
         m, sl = self.mats[r], self.slices[r]
         with torch.no_grad():
             dt = self.dt
@@ -1989,6 +2133,103 @@ class Hybrid2:
                              skew=None if skew is None else skew[:, :, None])
             shape = 1 - t[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
             return x * x * step * shape
+
+    def _mix_plans(self, g, eps, sd, views, tex, materials):
+        """Returns one WindowPlan per material (None for those not in materials) for both points' rays of a MixSpread:
+        MixSpread.both's strains eps and widths sd. views are the views of one point's rays. Returns None when the
+        spectra would not use plans: with a given texture tex, with the dense sum, or with a shape model that the
+        windowed sum does not serve (as FitB.window_plan decides). FitB's plans do not cover the two points, so a call
+        with a MixSpread makes its own."""
+        if tex is not None or self.dense_spectra or self.shape_model in ('extinction', 'texture') or (
+                self.shape_model in HIGH_TEXTURES and not HIGH_WINDOWED):
+            return None
+        floors = [None if m is None else torch.cat([m, m]) for m in self._mix_floor_masks(g, views, materials)]
+        return self._mix_point_plans(g, eps, sd, floors, materials)
+
+    def _mix_floor_masks(self, g, views, materials):
+        """Returns, for each material (None for those not in materials), the mask (rays,) of the rays whose texture
+        factor could reach CUBIC4_FLOOR, or None when the rays have no view-dependent texture. The mask depends on the
+        rays' views and not on their strains, so both points of a ray share it."""
+        out = [None] * self.R
+        with torch.no_grad():
+            for r in materials:
+                A = self._texture_term(g.detach(), r, views)
+                out[r] = None if A is None else self.floor_rays(r, A)
+        return out
+
+    def _mix_point_plans(self, g, eps, sd, floors, materials):
+        """Returns one WindowPlan per material (None for those not in materials) for one call's rays: the strains eps
+        (rays, R or 2R) with the Gaussian widths sd (rays, R). floors holds _mix_floor_masks' masks, repeated for both
+        points. The plans split the rays as FitB.window_split and floor_split do. The bulk of the rays takes one
+        spectral window. It spans each edge's positions between the order statistics at the WINDOW_BULK_QUANTILE and
+        1 - WINDOW_BULK_QUANTILE shares of the rays (over at most about WINDOW_BULK_SAMPLE rays, evenly spaced), widened
+        by the upper one of their widths. A ray whose own window reaches beyond it takes its own window. A ray whose
+        texture factor could reach CUBIC4_FLOOR takes the sum over every bin, with the bulk's derivatives in closed
+        form. The plans change the spectra only by rounding. Each call adds its counts to mix_window_stats."""
+        plans = [None] * self.R
+        P = eps.shape[0]
+        if P == 0:
+            return plans
+        with torch.no_grad():
+            gd = g.detach()
+            stride = max(1, -(-P // WINDOW_BULK_SAMPLE))
+            for r in materials:
+                _, _, ee, width, _ = self._ray_edges(gd, r, eps, sd)
+                ee = ee.detach().double()
+                wd = torch.zeros_like(ee) if width is None else width.detach().double()
+                es, _ = ee[::stride].sort(0)
+                ws, _ = wd[::stride].sort(0)
+                i0 = int(WINDOW_BULK_QUANTILE * (es.shape[0] - 1))
+                i1 = es.shape[0] - 1 - i0
+                k0_b, k1_b = self._window_bins(es[i0], es[i1], ws[i1], self.f0)       # the bulk's window
+                k0, k1 = self._window_bins(ee, ee, wd, self.f0)                      # each ray's own window
+                win = ((k0 < k0_b) | (k1 > k1_b)).any(1)
+                fl = torch.zeros_like(win) if floors[r] is None else floors[r]
+                out = win | fl
+                keep = (~out)[:, None]
+                big = torch.tensor(float('inf'), dtype=ee.dtype, device=ee.device)
+                lo = torch.where(keep, ee, big).amin(0)
+                hi = torch.where(keep, ee, -big).amax(0)
+                lo, hi = torch.where(torch.isfinite(lo), lo, es[i0]), torch.where(torch.isfinite(hi), hi, es[i0])
+                wide = self.window_width(ee.amin(0), ee.amax(0), wd.amax(0))         # the window without a plan
+                bulk = self.window_width(lo, hi, torch.where(keep, wd, torch.zeros_like(wd)).amax(0))
+                n_win, n_fl, n_out, wide, bulk = torch.stack([win.sum(), fl.sum(), out.sum(), wide, bulk]).tolist()
+                self._count_mix_windows(P, n_win, n_fl, wide, bulk)
+                if n_out == 0 or n_out == P:
+                    plans[r] = WindowPlan(None, n_fl > 0)
+                    continue
+                rows_in, rows_out = (~out).nonzero().flatten(), out.nonzero().flatten()
+                order = torch.empty(P, dtype=torch.long, device=eps.device)
+                order[torch.cat([rows_in, rows_out])] = torch.arange(P, device=eps.device)
+                plans[r] = WindowPlan(None, False, None, rows_in, rows_out, order, dense_out=n_fl > 0)
+        return plans
+
+    def _count_mix_windows(self, rays, beyond, floor_rays, wide, bulk):
+        """Adds one plan's counts to the statistics that mix_window_stats returns."""
+        st = getattr(self, '_mix_windows', None) or dict(calls=0, rays=0, wide=0, bulk=0, beyond=0, floor_calls=0,
+                                                         floor_call_rays=0, floor_rays=0)
+        st['calls'] += 1
+        st['rays'] += rays
+        st['wide'] = max(st['wide'], int(wide))
+        st['bulk'] = max(st['bulk'], int(bulk))
+        st['beyond'] += int(beyond)
+        if floor_rays:
+            st['floor_calls'] += 1
+            st['floor_call_rays'] += rays
+            st['floor_rays'] += int(floor_rays)
+        self._mix_windows = st
+
+    def mix_window_stats(self):
+        """Returns the statistics of the window plans that calls with a MixSpread made since the last call, as a dict,
+        or None when none were made, and starts new ones. calls counts the plans (one per material and evaluation, over
+        both points' rays), and rays their rays. wide is the widest window, in fine bins, that an evaluation without a
+        plan would have taken, and bulk the widest window that the plans gave the bulk. beyond counts the rays whose own
+        window reached beyond the bulk's. floor_calls counts the plans with a ray whose texture factor could reach
+        CUBIC4_FLOOR. Without a plan, all floor_call_rays of those would have taken the sum over every bin, and with one
+        only the floor_rays did."""
+        st = getattr(self, '_mix_windows', None)
+        self._mix_windows = None
+        return st
 
     def _edge_offsets(self, e, eps):
         """For edges e (n_e,) under per-pixel dilations eps (Pc, 1): each dilated edge's position less each fine bin's
@@ -2236,6 +2477,9 @@ class FitB:
         # eps_k3 (rays, R) is each ray's third central moment of the strain along the beam, or None. TomoFit sets it with
         # edge_skew. The edges then carry edge_step's skew term.
         self.eps_k3 = None
+        # eps_mix (MixSpread) is each ray's two-point model of the strain along the beam, or None. TomoFit sets it with
+        # edge_mix. While eps_sd is set, it then takes the place of eps_sd and eps_k3 in the model (_sd).
+        self.eps_mix = None
         self.tex_Q = None                # texture field: per material, the rays' basis weights (rays, nb) (TomoFit.sync)
         self.chunk = chunk
         self.ridge = (1e-3 * all_sum_float(self.P, self.device) * float(model.d.mean())) if ridge is None else ridge
@@ -2492,7 +2736,7 @@ class FitB:
         if self.ray_dose is not None:
             self.ray_dose = self.ray_dose.repeat_interleave(G, 0)
         self._ray_weight = None if w is None else w.repeat_interleave(G, 0)
-        self.eps_sd = None; self.eps_k3 = None; self.tex_Q = None
+        self.eps_sd = None; self.eps_k3 = None; self.eps_mix = None; self.tex_Q = None
         self._fisher_sel = None; self._kept = None; self._pending = None; self._data_memo = None
 
     @property
@@ -2902,6 +3146,10 @@ class FitB:
         # With eps_k3, the value is the pair (spread, third cumulant), and the edges carry edge_step's skew term.
         if self.eps_sd is None:
             return None
+        # With eps_mix, the value is the rays' MixSpread, and each ray's spectrum mixes its two points' spectra.
+        mix = getattr(self, "eps_mix", None)
+        if mix is not None:
+            return mix.rows(sl)
         k3 = getattr(self, "eps_k3", None)
         return self.eps_sd[sl] if k3 is None else (self.eps_sd[sl], k3[sl])
 
@@ -3288,8 +3536,9 @@ class FitB:
     def _kept_items(self, g):
         """Returns the tensors that the model parts n and beta depend on at g, besides the model's own settings."""
         tex = list(self.tex_Q) if self.tex_Q is not None else [None]
+        mix = getattr(self, "eps_mix", None)
         return [g, self.W, self.eps, self.eps_sd, getattr(self, "eps_k3", None), self.ray_view] + tex \
-            + self._model_parts(self.M)
+            + ([None] if mix is None else mix.tensors()) + self._model_parts(self.M)
 
     def drop_kept(self):
         """Frees the model parts that lean_passes kept."""
@@ -3423,6 +3672,8 @@ class FitB:
     def _state_key(self):
         tex = tuple(self.tex_Q) if self.tex_Q is not None else (None,)     # the texture's ray weights change the loss too
         spread = (getattr(self, "eps_sd", None), getattr(self, "eps_k3", None))  # the rays' strain spread changes it too
+        mix = getattr(self, "eps_mix", None)                                       # and so does its two-point model
+        spread = spread + ((None,) if mix is None else tuple(mix.tensors()))
         return tuple((weakref.ref(t) if torch.is_tensor(t) else t, t._version if torch.is_tensor(t) else None)
                      for t in (self.g, self.W, self.eps, self.f) + self._data_tensors() + (self.ray_weight,) + tex + spread)
 
@@ -3531,7 +3782,19 @@ class FitB:
         gradient (Pc, R) of the deviance with respect to each ray's strain spread (eps_sd) is appended, or None.
         spread_fisher: a list to which the Fisher information that involves the strain spread is appended, or None.
         Each entry is a pair. Its first part (Pc, nc, R) couples the gradient's nc ray quantities with the spread. Its
-        second part (Pc, R, R) is the spread's own. An entry is None when the rays have no spread."""
+        second part (Pc, R, R) is the spread's own. An entry is None when the rays have no spread. With eps_mix set,
+        it gives no gradient or Fisher information through the spread, and the entries it appends are None."""
+        if getattr(self, "eps_mix", None) is not None and (spread is not None or spread_fisher is not None):
+            _warn_once(self, "mix_spread_gradient",
+                       "FitB.ray_system: a step asked for the data loss's gradient through the rays' strain spread, "
+                       "which the two-point model (eps_mix, TomoFit.edge_mix) does not give. The step goes on with "
+                       "each ray's spread held, as with TomoFit.spread_gradient off. Set tf.spread_gradient = False to "
+                       "make that choice explicit.")
+            out = self.ray_system(sl, cache, deviance)
+            for parts in (spread, spread_fisher):
+                if parts is not None:
+                    parts.append(None)
+            return out
         M = self.M
         Jac, m, *Js = self.ray_jacobian(sl, cache, with_sd=spread is not None or spread_fisher is not None)
         Js = Js[0] if Js else None

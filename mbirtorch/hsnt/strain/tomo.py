@@ -30,6 +30,7 @@ from ...multiaxis_parallel import MultiAxisParallelModel
 from .model import LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys
 from .model import pinned_empty
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
+from .model import DIV_FLOOR, MixSpread, mix_parameters, spike_and_slab
 from .bragg import warm_start, BraggSpectrum
 from ._dist import active, agree_, agree_float, all_sum, all_sum_float, broadcast_objects, rank
 from .incompat import INC_NORM_WEIGHTS, incompatibility, incompatibility_T, incompatibility_rows
@@ -181,6 +182,12 @@ ANDERSON_DEPTH = 5              # AndersonMixing: the past iterations it combine
 ANDERSON_RIDGE = 1e-8           # AndersonMixing: the least-squares ridge, relative to the mean squared residual change
 INIT_CG_ITERS = 40              # conjugate-gradient iterations of the warm-up reconstruction
 EPS_W_MIN = 1e-8                # rays with less projected density carry no strain
+MIX_ORDER = 4                   # edge_mix: the highest moment of the strain along the beam that the model matches
+MIX_MONOMIALS = 8               # edge_mix: products of strain components projected together (memory: voxels and rays
+                                # times this)
+MIX_FALLBACKS = ('gauss', 'scale')   # edge_mix_fallback's models of the rays beyond MIX_REACH: the Gaussian alone (the
+                                     # default), or spike_and_slab
+NORMALS = 3                     # the strain's first NORMALS components are its normal ones, and their sum is the trace
 INIT_PIXEL_STEPS = 3            # per-ray map fits in the warm-up
 MOUNT_FD = (0.05, 0.05, 0.1)    # finite-difference steps for the mount derivatives: degrees, voxels, detector channels
 MOUNT_MAX_STEP = (0.5, 0.5, 0.5) # largest change per mount step: degrees, voxels, detector channels
@@ -1039,6 +1046,97 @@ def _weight_product(w, cs, k):
     return out
 
 
+def _series_parts(tf, device):
+    """Yields (rows, project) for each part of the rays of the fit tf. project maps float64 volumes (n, n, n, Q) to
+    those rays (rows' count, Q) in float64. A RayTraced projector projects with a float64 copy of each series' matrix,
+    made when its part is reached. Another projector projects in its own precision, with a warning."""
+    proj = tf.proj
+    if hasattr(proj, '_entry') and hasattr(proj, '_columns') and not getattr(proj, '_tangent', False):
+        n, cols, start = proj._mp.n, proj._columns(device), 0
+        for s, count in enumerate(proj.counts):
+            A = proj._entry(s, device)[0].to(torch.float64)
+
+            def project(vols, A=A):
+                X = vols.reshape(n ** 3, -1)
+                return A @ (X if cols is None else X[cols])
+            yield slice(start, start + int(count)), project
+            start += int(count)
+        return
+    _warn_once(tf, 'mix_float32', 'TomoFit.edge_mix: the fit\'s projector is not a RayTraced, so the rays\' moments '
+               'come from its float32 projections. The fourth moment then loses precision on rays whose spread is '
+               'small against their mean strain. Use a RayTraced projector (raytrace.py) for float64 moments.')
+    yield slice(None), (lambda vols: proj.with_q(vols.shape[-1]).fwd(vols.float()).double())
+
+
+def _trace_terms(tr, M, w, cs, k):
+    """Adds the projection M (rays, R) of the product of the strain components cs (one or two) to the trace's sums tr
+    (3, rays, R) of ray_moments. The sums are of the trace, of its product with the strain along the beam, and of its
+    square. w (rays, C) holds the rays' view weights, and k is the product's multiplicity."""
+    if len(cs) == 1:
+        if cs[0] < NORMALS:
+            tr[0] += M
+        return
+    if len(cs) != 2:
+        return
+    na, nb = float(cs[0] < NORMALS), float(cs[1] < NORMALS)
+    if na or nb:
+        tr[1] += M * (0.5 * k * (w[:, cs[0]] * nb + w[:, cs[1]] * na))[:, None]
+        tr[2] += M * (k * na * nb)
+
+
+def ray_moments(tf, trace=False):
+    """Returns each ray's mean, variance, third and fourth central moments of the strain along the beam (rays, R) in
+    float64, as a dict, with the mask (rays, R) of the rays that cross material. They come from the fit's volume
+    fractions and strain (tf.V, tf.E) through its projector, as TomoFit.refresh_spread's do. The strain is centred on
+    its volume-weighted mean before its powers are projected. Each ray's projected volume fraction is projected again
+    in float64 for the moments' denominators, because the fit's float32 one would cost the fourth moment its
+    precision. With trace, the dict also holds bt, the slope of the regression of each ray's strain trace on its strain
+    along the beam, and r2, their squared correlation. The slope is held within the bound that a correlation of one
+    sets."""
+    fit, V, E, R, C = tf.fit, tf.V, tf.E, tf.R, tf.C
+    n = V.shape[0]
+    with torch.no_grad():
+        Vd = V.double()
+        # centre (R, C) is each material's volume-weighted mean strain.
+        centre = (Vd[..., None] * E.double()).sum((0, 1, 2)) / Vd.sum((0, 1, 2)).clamp_min(DIV_FLOOR)[:, None]
+        Ec = E.double() - centre
+        w = tf.w_ray.double()
+        W = torch.zeros(tuple(fit.W.shape), dtype=torch.float64, device=fit.W.device)
+        terms = [(cs, k, o) for o in range(1, MIX_ORDER + 1) for cs, k in zip(*_spread_monomials(C, o))]
+        acc = torch.zeros((MIX_ORDER,) + tuple(W.shape), dtype=torch.float64, device=W.device)
+        tr = torch.zeros((3,) + tuple(W.shape), dtype=torch.float64, device=W.device) if trace else None
+        for rows, project in _series_parts(tf, V.device):
+            W[rows] = project(Vd)
+            for i in range(0, len(terms), MIX_MONOMIALS):
+                part = terms[i:i + MIX_MONOMIALS]
+                vols = torch.stack([Vd * math.prod(Ec[..., c] for c in cs) for cs, _, _ in part], -1)  # (n, n, n, R, k)
+                M = project(vols.reshape(n, n, n, R * len(part))).reshape(-1, R, len(part))
+                del vols
+                for j, (cs, k, o) in enumerate(part):
+                    acc[o - 1, rows] += M[:, :, j] * _weight_product(w[rows], cs, k)[:, None]
+                    if trace:
+                        _trace_terms(tr[:, rows], M[:, :, j], w[rows], cs, k)
+                del M
+        live = (fit.W > EPS_W_MIN) & (W > EPS_W_MIN)
+        m1, m2, m3, m4 = (torch.where(live, a / W.clamp_min(EPS_W_MIN), torch.zeros_like(a)) for a in acc)
+        c2 = m2 - m1 ** 2
+        c3 = m3 - 3 * m1 * m2 + 2 * m1 ** 3
+        c4 = m4 - 4 * m1 * m3 + 6 * m1 ** 2 * m2 - 3 * m1 ** 4
+        mean = torch.where(live, m1 + w @ centre.T, torch.zeros_like(m1))
+        out = dict(mean=mean, c2=c2, c3=c3, c4=c4, live=live)
+        if trace:
+            zero = torch.zeros_like(c2)
+            mt, met, mtt = (torch.where(live, a / W.clamp_min(EPS_W_MIN), zero) for a in tr)
+            cov = met - m1 * mt
+            vt = (mtt - mt ** 2).clamp_min(0)
+            spread = live & (c2 > 0)
+            bound = (vt / c2.clamp_min(DIV_FLOOR)).sqrt()
+            bt = torch.maximum(torch.minimum(cov / c2.clamp_min(DIV_FLOOR), bound), -bound)
+            out['bt'] = torch.where(spread, bt, zero)
+            out['r2'] = torch.where(spread & (vt > 0), cov * cov / (c2 * vt).clamp_min(DIV_FLOOR), zero).clamp(max=1)
+    return out
+
+
 def _gain_factor(ratio, predicted=None):
     """Returns the factor that TomoFit.damp_rule 'gain' applies to the volume step's damping after an accepted move.
     ratio is the step's gain ratio, or None when the step has none. The factor is 1 at GAIN_NEUTRAL and without a
@@ -1324,6 +1422,20 @@ class TomoFit:
         # (fit.eps_k3). The model's edges then carry edge_step's skew term. It applies only with edge_spread. Each
         # refresh then projects 56 more products per material. It is off by default.
         self.edge_skew = False
+        # edge_mix=True makes refresh_spread also set each ray's model of its strain along the beam as a two-point
+        # distribution plus a Gaussian (fit.eps_mix, a MixSpread), matched to the strain's mean, variance, third and
+        # fourth cumulants. The model's spectra then mix the two points' spectra. The model is a distribution, so its
+        # spectra stay physical for every ray, which edge_skew's term does not promise. It applies only with
+        # edge_spread, and it takes the place of edge_skew's term. Each refresh then projects 209 products per material
+        # in float64 (ray_moments). It is off by default.
+        self.edge_mix = False
+        # edge_mix_trace=True makes each of the two points also move the ray's mean trace, by the point's offset times
+        # the slope of the trace's regression on the strain along the beam over the ray's path. It needs the elastic
+        # anisotropy (anisotropic). It is off by default.
+        self.edge_mix_trace = False
+        # edge_mix_fallback is the model of the rays whose two points would lie farther than MIX_REACH standard
+        # deviations from their mean: 'gauss' (the Gaussian alone, the default) or 'scale' (spike_and_slab).
+        self.edge_mix_fallback = MIX_FALLBACKS[0]
         # edge_levels=L (an int, or True for EDGE_LEVELS) makes eigenstrain_step and stressfn_step use the exact edge
         # model for the data term: each voxel's shifted edge is summed along each ray. Per view, each voxel's density is
         # split linearly between the two strain levels nearest its strain along that view's beam, the split densities
@@ -1737,10 +1849,14 @@ class TomoFit:
         unless edge_spread is set."""
         # With edge_skew, it also sets each ray's third central moment of that strain (fit.eps_k3, (rays, R)) from the
         # 56 products E_c E_d E_e, and the edges carry edge_step's skew term (_set_spread).
+        # With edge_mix, it then sets each ray's two-point model (fit.eps_mix) from four moments (_refresh_mix).
         if not getattr(self, 'edge_spread', False):
+            self._refresh_mix()
             return
         if getattr(self, 'spread_grouped', False):             # The option gives the same spread with less memory.
-            return self._refresh_spread_grouped()
+            self._refresh_spread_grouped()
+            self._refresh_mix()
+            return
         n, R, C = self.V.shape[0], self.R, self.C
         acc = {}
         with torch.no_grad():
@@ -1755,6 +1871,63 @@ class TomoFit:
                 acc[order] = (M * ww[:, None, :]).sum(-1)
                 del M
             self._set_spread(acc[2], acc.get(3))
+        self._refresh_mix()
+
+    def _refresh_mix(self):
+        """Sets fit.eps_mix, each ray's two-point model of its strain along the beam (MixSpread), when edge_mix and
+        edge_spread are set and fit.eps_sd is made. Otherwise it sets fit.eps_mix to None. The model matches the ray's
+        mean, variance, third and fourth cumulants (ray_moments, mix_parameters). mix_stats records the refreshes,
+        their time, the share of the variance in the two-point part (median over the rays with a spread), the share of
+        such rays that take the Gaussian alone, and the first refresh's gap between the moments' mean and the fit's
+        ray strain (micro-strain RMS). gaussian_alone counts the rays beyond MIX_REACH, which take spike_and_slab
+        instead when edge_mix_fallback is 'scale'. far_volume is their share of the projected volume fraction. shape
+        and far_shape give the median absolute skewness and the median excess kurtosis over the rays with a spread and
+        over those beyond the reach. With edge_mix_trace, trace_r2 is the median squared correlation of the trace with
+        the strain along the beam."""
+        fit = self.fit
+        if not (getattr(self, 'edge_mix', False) and getattr(self, 'edge_spread', False)) or fit.eps_sd is None:
+            fit.eps_mix = None
+            return
+        t0 = time.time()
+        fallback = getattr(self, 'edge_mix_fallback', MIX_FALLBACKS[0])
+        if fallback not in MIX_FALLBACKS:
+            raise ValueError(f'edge_mix_fallback must be one of {MIX_FALLBACKS}, not {fallback!r}')
+        trace = bool(getattr(self, 'edge_mix_trace', False))
+        if trace and not getattr(self, 'anisotropic', False):
+            _warn_once(self, 'mix_trace_isotropic',
+                       'TomoFit.edge_mix_trace is set, but the fit has no elastic anisotropy, so its rays carry no '
+                       'mean trace and the edges do not depend on the trace. The fit is the same as without '
+                       'edge_mix_trace. To use it, give the model its elastic factors (Hybrid2.set_dec).')
+            trace = False
+        mo = ray_moments(self, trace)
+        c2 = mo['c2']
+        k4 = mo['c4'] - 3 * c2 * c2
+        p, d1, d2, s, v, far = mix_parameters(c2, mo['c3'], k4, mo['live'])
+        s2 = s
+        if fallback == 'scale':
+            p, d1, d2, s, s2 = spike_and_slab(c2, k4, far, p, d1, d2, s)
+        dt = fit.eps_sd.dtype
+        fit.eps_mix = MixSpread(p.to(dt), d1.to(dt), d2.to(dt), s.to(dt), mo['bt'].to(dt) if trace else None, s2.to(dt))
+        spread = mo['live'] & (c2 > 0)
+        st = getattr(self, 'mix_stats', None) or dict(refreshes=0, seconds=0.0)
+        if st['refreshes'] == 0:
+            gap = (mo['mean'] - fit.eps[:, :self.R].double())[mo['live']]
+            st['mean_gap_ue'] = round(1e6 * float(gap.pow(2).mean().sqrt()) if gap.numel() else 0.0, 4)
+        st['refreshes'] += 1
+        st['two_point_share'] = round(float((v[spread] / c2[spread]).median()) if bool(spread.any()) else 0.0, 4)
+        st['gaussian_alone'] = round(float(far.sum()) / max(int(spread.sum()), 1), 6)
+        Wf = fit.W.double()
+        st['far_volume'] = round(float(Wf[far].sum() / Wf[spread].sum().clamp_min(DIV_FLOOR)), 6)
+        skew = mo['c3'] / c2.clamp_min(DIV_FLOOR) ** 1.5
+        kurt = k4 / (c2 * c2).clamp_min(DIV_FLOOR)
+        for key, mask in (('shape', spread), ('far_shape', far)):
+            st[key] = ([round(float(skew[mask].abs().median()), 3), round(float(kurt[mask].median()), 3)]
+                       if bool(mask.any()) else None)
+        st['fallback'] = fallback
+        if trace:
+            st['trace_r2'] = round(float(mo['r2'][spread].median()) if bool(spread.any()) else 0.0, 4)
+        st['seconds'] = round(st['seconds'] + time.time() - t0, 2)
+        self.mix_stats = st
 
     def _set_spread(self, acc2, acc3):
         """Sets fit.eps_sd from each ray's sums acc2 (rays, R) of w_c w_d proj(V E_c E_d) over the pairs (c, d). With
