@@ -10,7 +10,10 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain import tomo
-from mbirtorch.hsnt.strain.raytrace import RayTraced, _segments, cut_area, cut_slope, cut_volume, plane_cuts
+from mbirtorch.hsnt.strain import raytrace
+from mbirtorch.hsnt.strain.raytrace import (BLOCK_SHIFTS, BLOCK_WEIGHTS, RayTraced, _segments, block_fractions,
+                                            block_gradient, block_values, cut_area, cut_mask, cut_slope, cut_volume,
+                                            plane_cuts, plane_offsets)
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, FineProjector, MultiProjector
 
 warnings.filterwarnings('ignore', message='.*[Ss]parse.*')
@@ -26,6 +29,19 @@ SLOPE_STEP = 1e-6                        # the finite differences' step in alpha
 SLOPE_TOL = 1e-5                         # ... and their accuracy
 TANGENT_STEP = 1e-4                      # the finite differences' step in a voxel's fraction that check the tangent
 TANGENT_TOL = 1e-2                       # ... and their accuracy, relative to the largest entry (the rays are float32)
+PLANES = 40                              # exact planes that check the plane cuts' normals
+PLANE_CUTS_MIN = 50                      # ... the fewest cut voxels per plane, on average, that the check must see
+NORMAL_MAX_DEG = 1e-4                    # ... the normals' largest error inside the grid (measured 1.5e-6)
+NORMAL_EDGE_MEDIAN_DEG = 1e-4            # ... their error at the median in the grid's outermost layer (measured 0)
+NORMAL_EDGE_MAX_DEG = 5.0                # ... and their largest error there (measured 1.4)
+OFFSET_TOL = 1e-8                        # ... the planes' largest distance from the exact plane inside the grid, in
+#                                          voxels (measured 3.6e-11)
+BLOCK_TOL = 1e-12                        # the agreement of an exact plane's block with its volume fractions (float64)
+CHUNK = 7                                # a chunk of plane fits smaller than the test sphere's cut voxels
+CHUNK_TOL = 1e-10                        # ... and the chunked planes' agreement with one fit's (measured 1.6e-12)
+STENCIL_SHAPE = (5, 6, 7)                # the grid of the block gradient's check against the written-out stencil
+STENCIL_TOL = 1e-12                      # ... and their agreement (float64)
+STENCIL_APART = 1e-3                     # ... and the least distance from plain central differences on that grid
 
 
 def _blob(n=N, sigma=2.5, centre=(1.0, -0.5, 0.7)):
@@ -62,6 +78,131 @@ def test_cut_volume_against_sampling():
     assert torch.allclose(cut_volume(m[1:], alpha[1:]), _sampled_cut(m[1:], alpha[1:]), atol=CUT_TOL)
     assert abs(float(cut_volume(m[:1], torch.tensor([0.37], dtype=torch.float64))) - 0.37) < 1e-12
     assert abs(float(cut_volume(m[2:3], torch.tensor([0.5], dtype=torch.float64))) - 0.5) < 1e-12
+
+
+def _plane_fractions(n, nrm, d):
+    """The volume fractions (n, n, n) of the half space (x - c) . nrm <= d about the grid's centre c, by cut_volume."""
+    ax = torch.arange(n, dtype=torch.float64) - (n - 1) / 2
+    X = torch.stack(torch.meshgrid(ax, ax, ax, indexing='ij'), -1)
+    s = nrm.abs().sum()
+    return cut_volume((nrm.abs() / s).expand(n, n, n, 3), ((d - (X * nrm).sum(-1)) / s + 0.5).clamp(0, 1))
+
+
+def test_block_gradient_is_the_block_stencil():
+    """On a random grid the block's gradient equals the stencil written out voxel by voxel: the central difference
+    along one axis, weighted by BLOCK_WEIGHTS across each other axis. This holds in the outermost layer too, with
+    the grid continued by numpy's odd reflection, which is the straight line through the last two voxels."""
+    rng = np.random.default_rng(2)
+    V = rng.uniform(size=STENCIL_SHAPE)
+    P = np.pad(V, 1, mode='reflect', reflect_type='odd')
+    w = np.array(BLOCK_WEIGHTS) / np.sum(BLOCK_WEIGHTS)
+    want = np.zeros(STENCIL_SHAPE + (3,))
+    for i, j, k in np.ndindex(*STENCIL_SHAPE):
+        c = (i + 1, j + 1, k + 1)                        # the voxel in the continued grid
+        for ax in range(3):
+            o1, o2 = (a for a in range(3) if a != ax)
+            for a, b in np.ndindex(len(w), len(w)):
+                hi, lo = list(c), list(c)
+                hi[ax] += 1; lo[ax] -= 1
+                for q in (hi, lo):
+                    q[o1] += a - 1; q[o2] += b - 1
+                want[i, j, k, ax] += w[a] * w[b] * (P[tuple(hi)] - P[tuple(lo)]) / 2
+    got = block_gradient(torch.as_tensor(V)).numpy()
+    assert got.shape == want.shape and np.abs(got - want).max() < STENCIL_TOL
+    assert np.abs(got - np.stack(np.gradient(V), -1)).max() > STENCIL_APART, 'the check must tell the two apart'
+
+
+def test_block_gradient_refuses_other_grids():
+    """A grid that is not 3D, or that has one voxel along an axis, raises ValueError."""
+    for shape in ((4, 4), (1, 4, 4), (4, 4, 4, 1)):
+        with pytest.raises(ValueError):
+            block_gradient(torch.zeros(shape, dtype=torch.float64))
+
+
+def test_plane_cut_normals_of_exact_planes():
+    """The cuts of an exact plane's volume fractions have the plane's normal inside the grid, and in its outermost
+    layer at the median. The offsets put each cut on the plane."""
+    torch.manual_seed(3)
+    inner = torch.zeros(N, N, N, dtype=torch.bool)
+    inner[1:-1, 1:-1, 1:-1] = True
+    ax = torch.arange(N, dtype=torch.float64) - (N - 1) / 2
+    X = torch.stack(torch.meshgrid(ax, ax, ax, indexing='ij'), -1)
+    inside, layer, apart = [], [], []
+    for _ in range(PLANES):
+        true = torch.randn(3, dtype=torch.float64)
+        true = true / true.norm()
+        d = 2 * float(torch.rand(1)) - 1
+        mask, nrm, off = plane_cuts(_plane_fractions(N, true, d))
+        angles = torch.rad2deg(torch.acos((nrm @ true).clamp(-1, 1)))
+        inside.append(angles[inner[mask]]); layer.append(angles[~inner[mask]])
+        apart.append((off - (d - (X[mask] * true).sum(-1)))[inner[mask]].abs())
+    inside, layer = torch.cat(inside), torch.cat(layer)
+    assert len(inside) > PLANE_CUTS_MIN * PLANES and len(layer) > PLANE_CUTS_MIN * PLANES
+    assert float(inside.max()) < NORMAL_MAX_DEG
+    assert float(layer.median()) < NORMAL_EDGE_MEDIAN_DEG and float(layer.max()) < NORMAL_EDGE_MAX_DEG
+    assert float(torch.cat(apart).max()) < OFFSET_TOL
+
+
+def test_block_fractions_of_an_exact_plane_are_its_volume_fractions():
+    """For an exact plane, block_fractions with the plane's normal and each voxel's offset gives the volume fractions
+    that block_values reads from the grid, wherever the block voxel lies in the grid."""
+    true = torch.tensor([0.48, -0.6, 0.64], dtype=torch.float64)
+    d = 0.3
+    V = _plane_fractions(N, true, d)
+    mask = torch.zeros(N, N, N, dtype=torch.bool)
+    mask[::3, 1::4, ::2] = True                          # voxels inside the grid and in its outermost layer
+    idx = torch.nonzero(mask).double() - (N - 1) / 2
+    block, inside = block_values(V, mask)
+    got = block_fractions(true.expand(len(idx), 3), d - idx @ true)
+    assert block.shape == (len(idx), len(BLOCK_SHIFTS)) and bool(inside.all(-1).any()) and not bool(inside.all())
+    assert float((got - block)[inside].abs().max()) < BLOCK_TOL
+
+
+def test_plane_offsets_hold_the_fractions():
+    """plane_offsets puts each plane where its material side holds the given volume fraction."""
+    torch.manual_seed(4)
+    nrm = torch.randn(30, 3, dtype=torch.float64)
+    nrm = nrm / nrm.norm(dim=-1, keepdim=True)
+    frac = torch.rand(30, dtype=torch.float64)
+    off = plane_offsets(nrm, frac)
+    s = nrm.abs().sum(-1)
+    assert torch.allclose(cut_volume(nrm.abs() / s[:, None], off / s + 0.5), frac, atol=BLOCK_TOL)
+
+
+def test_cut_mask_is_the_mask_of_plane_cuts():
+    V = _sphere_fractions(N, 3.7)
+    assert torch.equal(cut_mask(V), plane_cuts(V)[0])
+
+
+def test_plane_cuts_in_chunks(monkeypatch):
+    """Fitting the planes in chunks gives the planes of one fit, to rounding."""
+    V = _sphere_fractions(N, 3.7)
+    whole = plane_cuts(V)
+    assert int(whole[0].sum()) > CHUNK
+    monkeypatch.setattr(raytrace, 'CUT_FIT_CHUNK', CHUNK)
+    part = plane_cuts(V)
+    assert torch.equal(whole[0], part[0])
+    assert float((whole[1] - part[1]).abs().max()) < CHUNK_TOL and float((whole[2] - part[2]).abs().max()) < CHUNK_TOL
+
+
+def test_a_traced_projector_fits_its_planes_once(monkeypatch):
+    """A traced projector with a cut finds its planes once, for all its series, copies and geometry changes."""
+    V = _sphere_fractions(N, 4.2)
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return plane_cuts(*args, **kwargs)
+    monkeypatch.setattr(raytrace, 'plane_cuts', counted)
+    base = MultiProjector(N, [(m, ANGLES[:2]) for m in MOUNTS], 1, OFFSETS, False)
+    rt = RayTraced(base, points=2, cut=V, with_tangent=True)
+    x = torch.rand(N, N, N, 1)
+    rt.fwd(x)
+    rt.with_q(2).fwd(x.expand(N, N, N, 2).contiguous())
+    rt.tangent().fwd(x)
+    base.set_view_offsets(0, np.full(len(ANGLES[:2]), 0.1))
+    rt.fwd(x)
+    assert len(calls) == 1
 
 
 def test_plane_cuts_hold_the_fractions_and_point_outward():

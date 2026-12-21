@@ -4,9 +4,11 @@ keeps that projector's rays, their order and their units.
 
 Each ray is the mean of points x points point rays spread evenly over its detector cell. Each point ray follows the
 beam's true direction. A mount's rotation therefore turns the rays, and the volume is not interpolated. With a cut
-(the volume fractions), each partly filled voxel holds its material on one side of a plane. The plane is normal to the
-volume fractions' gradient, and the voxel's part on the material side of the plane has the voxel's volume fraction.
-RayTraced.tangent gives the projections' derivative with respect to the cut's volume fractions, for fitting them."""
+(the volume fractions), each partly filled voxel holds its material on one side of a plane. The plane's volume
+fractions in the voxel's block of neighbours are nearest to the cut's in least squares, and the voxel's part on the
+material side of the plane has the voxel's volume fraction. RayTraced.tangent gives the projections' derivative with
+respect to the cut's volume fractions, for fitting them."""
+import itertools
 import math
 
 import numpy as np
@@ -21,9 +23,17 @@ TRACE_CHUNK = 2 ** 24       # RayTraced: the most plane crossings traced at once
 PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this counts as zero
 CUT_MIN = 1e-4              # plane cuts: a voxel is cut when its volume fraction lies between this and 1 minus this, ...
 CUT_GRAD_MIN = 1e-3         # ... and when the volume fractions' gradient there is at least this long
+BLOCK_WEIGHTS = (1.0, 2.0, 1.0)     # plane cuts: the gradient's weights across each other axis of a voxel's block
 CUT_BISECT = 60             # plane cuts: bisection steps for each plane's position
+CUT_FIT_ITERS = 3           # plane cuts: Gauss-Newton iterations of each plane's normal
+CUT_FIT_STEP = 1e-4         # ... the finite-difference step along each of the normal's two tangent directions
+CUT_FIT_HALVINGS = 6        # ... the most halvings of an iteration's step
+CUT_FIT_RIDGE = 1e-12       # ... added to the diagonal of each 2 x 2 system
+CUT_FIT_CHUNK = 2 ** 18     # ... the most planes fitted at once (memory)
 CUT_TINY = 1e-300           # plane cuts: the smallest denominator in the cut volume's formula
 BLOCKED = ('inner', '_pool', '_unpool')     # the wrapped projector's parts that RayTraced does not pass on
+BLOCK_SHIFTS = tuple(itertools.product(range(-(len(BLOCK_WEIGHTS) // 2), len(BLOCK_WEIGHTS) // 2 + 1), repeat=3))
+# plane cuts: the voxels of a voxel's block, as shifts along the three axes, with the voxel itself in the middle
 
 
 def cut_volume(m, alpha):
@@ -65,27 +75,138 @@ def cut_slope(m, alpha):
                                                                     torch.where(m3 < m12, s4, s5))))
 
 
-def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
-    """Returns the planes that cut the partly filled voxels of the volume fractions V (n, n, n). It returns a mask
-    (n, n, n) of the cut voxels, their outward unit normals (cut voxels, 3) and their offsets (cut voxels,). A cut voxel
-    holds its material where (x - c) . normal <= offset, with x and the voxel's centre c in voxels. The part of the voxel
-    on that side has the voxel's volume fraction. The normal points down the volume fractions' gradient (central
-    differences). A voxel is cut when its volume fraction lies between cut_min and 1 - cut_min and the gradient there is
-    at least grad_min long."""
-    Vd = V.detach().to(torch.float64)
-    g = torch.stack(torch.gradient(Vd), -1)
-    gl = g.norm(dim=-1)
-    mask = (Vd > cut_min) & (Vd < 1 - cut_min) & (gl >= grad_min)
-    nrm = -g[mask] / gl[mask][:, None]
+def block_gradient(V):
+    """Returns the gradient (n0, n1, n2, 3) of the volume fractions V (n0, n1, n2) over each voxel's block of
+    neighbours (Youngs' differences). Each component is the central difference along its axis, averaged with
+    BLOCK_WEIGHTS across each of the two other axes. Beyond the grid's edge the volume fractions continue along
+    each axis as a straight line through the last two voxels, so every axis needs at least two voxels."""
+    if V.ndim != 3 or min(V.shape) < 2:
+        raise ValueError(f'block_gradient needs a 3D grid of at least two voxels along each axis, '
+                         f'not {tuple(V.shape)}')
+    w = torch.tensor(BLOCK_WEIGHTS, dtype=V.dtype, device=V.device)
+    w = w / w.sum()
+    half = len(BLOCK_WEIGHTS) // 2                  # the block reaches this many voxels each way
+    P = V
+    for ax in range(3):                             # the grid continued beyond each face by the block's reach
+        m = P.shape[ax]
+        first, second = P.narrow(ax, 0, 1), P.narrow(ax, 1, 1)
+        last, before = P.narrow(ax, m - 1, 1), P.narrow(ax, m - 2, 1)
+        P = torch.cat([first - k * (second - first) for k in range(half, 0, -1)] + [P]
+                      + [last + k * (last - before) for k in range(1, half + 1)], ax)
+    out = []
+    for ax in range(3):
+        n = V.shape[ax]
+        d = (P.narrow(ax, 2 * half, n) - P.narrow(ax, 0, n)) / (2 * half)
+        for other in (a for a in range(3) if a != ax):
+            d = sum(w[k] * d.narrow(other, k, V.shape[other]) for k in range(len(BLOCK_WEIGHTS)))
+        out.append(d)
+    return torch.stack(out, -1)
+
+
+def _cut_voxels(Vd, cut_min, grad_min):
+    """Returns cut_mask's voxels of the float64 volume fractions Vd (n, n, n), and block_gradient of Vd."""
+    g = block_gradient(Vd)
+    return (Vd > cut_min) & (Vd < 1 - cut_min) & (g.norm(dim=-1) >= grad_min), g
+
+
+def cut_mask(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
+    """Returns the voxels (n, n, n) that plane_cuts cuts in the volume fractions V (n, n, n). A voxel is cut when its
+    volume fraction lies between cut_min and 1 - cut_min and block_gradient there is at least grad_min long. Use it
+    when only the cut voxels are needed, since it skips the planes' fit."""
+    return _cut_voxels(V.detach().to(torch.float64), cut_min, grad_min)[0]
+
+
+def plane_offsets(nrm, frac):
+    """Returns the offsets (k,) of the planes with the unit normals nrm (k, 3) whose material side holds the volume
+    fractions frac (k,) of their voxels. The offsets are those of plane_cuts."""
     s = nrm.abs().sum(-1)
     m = nrm.abs() / s[:, None]                     # the cube's corners turned so that every entry of m is positive
-    target = Vd[mask]
-    lo, hi = torch.zeros_like(target), torch.ones_like(target)
+    lo, hi = torch.zeros_like(frac), torch.ones_like(frac)
     for _ in range(CUT_BISECT):
         mid = 0.5 * (lo + hi)
-        below = cut_volume(m, mid) < target
+        below = cut_volume(m, mid) < frac
         lo, hi = torch.where(below, mid, lo), torch.where(below, hi, mid)
-    return mask, nrm, (0.5 * (lo + hi) - 0.5) * s
+    return (0.5 * (lo + hi) - 0.5) * s
+
+
+def block_fractions(nrm, off):
+    """Returns the volume fractions (k, block voxels) on the material side of the planes with the unit normals nrm
+    (k, 3) and the offsets off (k,) of plane_cuts, in each voxel of the plane's voxel's block (BLOCK_SHIFTS)."""
+    s = nrm.abs().sum(-1)
+    m = (nrm.abs() / s[:, None])[:, None, :].expand(-1, len(BLOCK_SHIFTS), -1)
+    shifts = torch.tensor(BLOCK_SHIFTS, dtype=nrm.dtype, device=nrm.device)
+    return cut_volume(m, ((off[:, None] - nrm @ shifts.T) / s[:, None] + 0.5).clamp(0, 1))
+
+
+def block_values(V, mask):
+    """Returns the volume fractions (k, block voxels) of the blocks (BLOCK_SHIFTS) of the k voxels of mask (n, n, n) in
+    V (n, n, n), and whether each block voxel lies in the grid (k, block voxels). A block voxel outside the grid gets
+    the value of the nearest voxel in the grid."""
+    idx = torch.nonzero(mask)
+    shifts = torch.tensor(BLOCK_SHIFTS, dtype=idx.dtype, device=idx.device)
+    top = torch.tensor(V.shape, dtype=idx.dtype, device=idx.device) - 1
+    at = idx[:, None, :] + shifts[None]
+    inside = ((at >= 0) & (at <= top)).all(-1)
+    at = torch.minimum(at.clamp_min(0), top)
+    return V[at[..., 0], at[..., 1], at[..., 2]], inside
+
+
+def _unit(v):
+    """Returns the vectors v (..., 3) scaled to unit length."""
+    return v / v.norm(dim=-1, keepdim=True).clamp_min(CUT_TINY)
+
+
+def fit_normals(block, inside, start):
+    """Returns the unit normals (k, 3) of the planes whose volume fractions (block_fractions) are nearest in least
+    squares to block (k, block voxels), the volume fractions of k voxels' blocks (block_values). Each plane holds its
+    own voxel's volume fraction, and the block voxels where inside (k, block voxels) is False are left out. The search
+    starts from the unit normals start (k, 3), and a plane moves only when its misfit falls."""
+    target = block[:, len(BLOCK_SHIFTS) // 2]                  # each voxel's own volume fraction
+
+    def residual(nrm):
+        r = block_fractions(nrm, plane_offsets(nrm, target)) - block
+        return torch.where(inside, r, torch.zeros_like(r))
+    nrm = start.clone()
+    res = residual(nrm)
+    err = (res ** 2).sum(-1)
+    eye = torch.eye(2, dtype=nrm.dtype, device=nrm.device)
+    axes = torch.arange(3, device=nrm.device)
+    for _ in range(CUT_FIT_ITERS):
+        least = (nrm.abs().argmin(-1, keepdim=True) == axes).to(nrm.dtype)       # the axis farthest from the normal
+        t1 = _unit(torch.linalg.cross(nrm, least))
+        t2 = torch.linalg.cross(nrm, t1)
+        J = torch.stack([(residual(_unit(nrm + CUT_FIT_STEP * t)) - res) / CUT_FIT_STEP for t in (t1, t2)], -1)
+        Jt = J.transpose(1, 2)
+        step = -torch.linalg.solve(Jt @ J + CUT_FIT_RIDGE * eye, Jt @ res[..., None])[..., 0]
+        share = torch.ones_like(err)
+        for _ in range(CUT_FIT_HALVINGS):
+            trial = _unit(nrm + (share * step[:, 0])[:, None] * t1 + (share * step[:, 1])[:, None] * t2)
+            r = residual(trial)
+            e = (r ** 2).sum(-1)
+            better = e < err
+            nrm = torch.where(better[:, None], trial, nrm)
+            res = torch.where(better[:, None], r, res)
+            err = torch.where(better, e, err)
+            share = torch.where(better, torch.zeros_like(share), 0.5 * share)    # a plane that moved waits
+            if not bool((share > 0).any()):
+                break
+    return nrm
+
+
+def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
+    """Returns the planes that cut the partly filled voxels of the volume fractions V (n, n, n). It returns a mask
+    (n, n, n) of the cut voxels (cut_mask), their outward unit normals (cut voxels, 3) and their offsets (cut voxels,).
+    A cut voxel holds its material where (x - c) . normal <= offset, with x and the voxel's centre c in voxels. The part
+    of the voxel on that side has the voxel's volume fraction. The plane's volume fractions in the voxel's block are
+    nearest to V's in least squares (fit_normals), with the block voxels outside the grid left out, so the planes of an
+    exact plane's volume fractions lie on it. The search starts from the direction down block_gradient."""
+    Vd = V.detach().to(torch.float64)
+    mask, g = _cut_voxels(Vd, cut_min, grad_min)
+    nrm = _unit(-g[mask])
+    block, inside = block_values(Vd, mask)
+    nrm = torch.cat([fit_normals(block[i:i + CUT_FIT_CHUNK], inside[i:i + CUT_FIT_CHUNK], nrm[i:i + CUT_FIT_CHUNK])
+                     for i in range(0, len(nrm), CUT_FIT_CHUNK)] or [nrm])
+    return mask, nrm, plane_offsets(nrm, Vd[mask])
 
 
 def cut_area(nrm, off):
@@ -238,6 +359,7 @@ class RayTraced:
             raise ValueError('RayTraced: the ray counts of the wrapped projector do not match its layout')
         self._views = views
         self._mats = {}               # series -> (geometry, A, A^T, D, D^T), shared with the copies that with_q makes
+        self._planes = {}             # device -> the cut's planes (_cut_planes), shared with the copies
         self._token = object()        # names this object's cut, support and move in geometry_key
         self.with_tangent = bool(with_tangent)
         self._tangent = False         # True in the copies that tangent() makes: they add D, the tangent's difference
@@ -328,6 +450,16 @@ class RayTraced:
             return None
         return torch.nonzero(self.support.reshape(-1).to(device))[:, 0]
 
+    def _cut_planes(self, device):
+        """Returns plane_cuts of the cut on device, as the flat indices of the cut voxels, their normals and their
+        offsets. They are found once for each device, so every series' matrices use the same planes."""
+        key = str(torch.device(device))
+        hit = self._planes.get(key)
+        if hit is None:
+            mask, nrm, off = plane_cuts(self.cut.to(device))
+            hit = self._planes[key] = (torch.nonzero(mask.reshape(-1))[:, 0], nrm, off)
+        return hit
+
     def _build(self, s, device, tangent=False):
         """Returns series s's matrix (rays, columns) and its transpose, as sparse CSR tensors on device. With tangent
         and a cut, it then returns D and its transpose: the tangent's matrix minus the projection's, with entries for
@@ -348,14 +480,16 @@ class RayTraced:
             lo, hi = [0, 0, 0], [n - 1] * 3
         cutv = None
         if self.cut is not None:
-            mask, nrm, off = plane_cuts(self.cut.to(device))
-            cutv = (mask.reshape(-1), torch.zeros(n ** 3, 3, dtype=torch.float64, device=device),
+            idx, nrm, off = self._cut_planes(device)
+            cutv = (torch.zeros(n ** 3, dtype=torch.bool, device=device),
+                    torch.zeros(n ** 3, 3, dtype=torch.float64, device=device),
                     torch.zeros(n ** 3, dtype=torch.float64, device=device),
                     self.cut.reshape(-1).to(device, torch.float64),
                     torch.ones(n ** 3, dtype=torch.float64, device=device))
-            cutv[1][cutv[0]] = nrm
-            cutv[2][cutv[0]] = off
-            cutv[4][cutv[0]] = cut_area(nrm, off).clamp_min(CUT_TINY)     # the volume fraction's change per offset
+            cutv[0][idx] = True
+            cutv[1][idx] = nrm
+            cutv[2][idx] = off
+            cutv[4][idx] = cut_area(nrm, off).clamp_min(CUT_TINY)     # the volume fraction's change per offset
         tangent = tangent and cutv is not None
         crossings = sum(hi[i] - lo[i] + 2 for i in range(3)) + 2
         chunk = max(1, TRACE_CHUNK // (crossings * per)) * per       # point rays per chunk: whole rays
