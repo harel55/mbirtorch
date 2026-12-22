@@ -462,3 +462,34 @@ def test_tangent_adjoint_and_builds():
     assert bare.tangent() is bare
     with pytest.raises(NotImplementedError):
         tg.view_ops(0, 2)
+
+
+FLY_N = 14              # the on-the-fly test: the grid's side
+FLY_TOL = 5e-5          # ... and the largest difference from the stored matrices, as a share of the largest value (single
+                        # precision, where a point ray crosses a plane at a shallow angle)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the on-the-fly projections need a CUDA device')
+@pytest.mark.parametrize('with_cut', [False, True])
+def test_on_the_fly_projections_equal_the_stored_ones(with_cut):
+    """The projections, their adjoint, the tangent and the single-view functions found on the fly equal those of the
+    stored matrices, for turned and shifted mounts, a moved volume and more volumes than one kernel call takes."""
+    ang = np.linspace(0, np.pi, 5, endpoint=False)
+    series = [('z', ang), (((2, 0, 1), (1, -1, 1), (0.3, -0.2, 0.4), (0.4, -0.7, 1.1)), ang + 0.1), ('y', ang)]
+    mp = MultiProjector(FLY_N, series, 1, [0.2, -0.3, 0.0], ror_mask=False)
+    x = torch.arange(FLY_N, dtype=torch.float32, device='cuda') - (FLY_N - 1) / 2
+    r = (x[:, None, None] ** 2 + x[None, :, None] ** 2 + x[None, None, :] ** 2).sqrt()
+    c = (FLY_N / 2 - 1.6 - r).clamp(0, 1)
+    g = torch.Generator(device='cuda').manual_seed(0)
+    for Q in (1, 3, 6):
+        kw = dict(points=3, cut=c if with_cut else None, with_tangent=with_cut)
+        a, b = (RayTraced(mp, on_the_fly=fly, **kw).moved((0.5, 0.0, 0.5), kw['cut']).with_q(Q) for fly in (False, True))
+        vols = torch.rand(FLY_N, FLY_N, FLY_N, Q, device='cuda', generator=g) * (c > 0)[..., None]
+        rays = torch.rand(sum(mp.counts), Q, device='cuda', generator=g)
+        pairs = [(a, b)] + ([(a.tangent(), b.tangent())] if with_cut else [])
+        for p, q in pairs:
+            for u, w in ((p.fwd(vols), q.fwd(vols)), (p.back(rays), q.back(rays))):
+                assert (u - w).abs().max() < FLY_TOL * u.abs().max()
+        (f0, b0), (f1, b1) = a.view_ops(7, Q), b.view_ops(7, Q)
+        for u, w in ((f0(vols), f1(vols)), (b0(rays[:a.rays_per_view]), b1(rays[:a.rays_per_view]))):
+            assert (u - w).abs().max() < FLY_TOL * u.abs().max()
