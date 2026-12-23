@@ -364,13 +364,19 @@ class RayTraced:
     same to single precision. Use it when the stored matrices do not fit in memory, since each projection takes longer.
     It needs a CUDA device and Triton.
 
+    group_paths: with the sub-rays of a transmission average (base.sub_rays), each of a pixel's rays is the mean of the
+    pixel's point rays with the nearest paths through the material, instead of neighbouring point rays. The number of
+    rays, their weights and each pixel's mean path stay the same. A pixel averages transmissions, so its rays' mean
+    paths should not join a short path and a long one, as neighbours do at a face almost parallel to the beam. The
+    copies that moved() makes join the same point rays. It takes one material, and it does not work with on_the_fly.
+
     with_tangent: with a cut, the matrices of tangent() are built in the same tracing as the projection's. Without it,
     tangent() builds them at its first use, and that tracing also builds the projection's matrices again."""
 
     traced = True
 
     def __init__(self, base, points=POINTS, cut=None, support=None, move=(0.0, 0.0, 0.0), with_tangent=False,
-                 on_the_fly=False):
+                 on_the_fly=False, group_paths=False):
         if active():
             raise NotImplementedError('RayTraced does not split its rays over processes')
         mp, g, sub_rays, scale = _layout(base)
@@ -397,6 +403,14 @@ class RayTraced:
         self._token = object()        # names this object's cut, support and move in geometry_key
         self.with_tangent = bool(with_tangent)
         self.on_the_fly = bool(on_the_fly)
+        self.group_paths = bool(group_paths)
+        if self.group_paths and self.on_the_fly:
+            raise NotImplementedError('RayTraced: group_paths does not work with on_the_fly')
+        if self.group_paths and not getattr(base, 'sub_rays', False):
+            raise ValueError('RayTraced: group_paths needs a projector with the sub-rays of a transmission average')
+        self._pixel_rays = base.factor ** 2 if self.group_paths else 1      # the rays that share a pixel's point rays
+        self._leader = None           # group_paths: the projector whose paths group a moved copy's point rays
+        self._groups = {}             # group_paths: (series, view) -> each point ray's ray, shared with the copies
         self._rays_ = {}              # (series, device) -> (geometry, _ray_tensors), shared with the copies
         self._box_ = None             # _box's result, once it is known
         self._tangent = False         # True in the copies that tangent() makes: they add D, the tangent's difference
@@ -414,7 +428,7 @@ class RayTraced:
         if base is self.base:
             return self
         return RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
-                         self.on_the_fly)
+                         self.on_the_fly, self.group_paths)
 
     def with_q(self, Q):
         """Returns this projector for Q stacked volumes. The copy shares the matrices."""
@@ -427,9 +441,13 @@ class RayTraced:
 
     def moved(self, t, cut=None, support=None):
         """Returns a RayTraced of the same projector that sees the volume's content moved by t (voxels along the
-        volume's axes) further than this one does, with its own cut and support."""
-        return RayTraced(self.base, self.points, cut, support, tuple(m + float(v) for m, v in zip(self.move, t)),
-                         self.with_tangent, self.on_the_fly)
+        volume's axes) further than this one does, with its own cut and support. With group_paths, the copy's rays join
+        the point rays that this projector's rays join, so the two projectors' rays can be combined."""
+        other = RayTraced(self.base, self.points, cut, support, tuple(m + float(v) for m, v in zip(self.move, t)),
+                          self.with_tangent, self.on_the_fly, self.group_paths)
+        if self.group_paths:
+            other._leader = self._leader or self
+        return other
 
     def tangent(self):
         """Returns the derivative of this projector's rays with respect to its cut c. Let u be a value per voxel. When
@@ -490,6 +508,25 @@ class RayTraced:
         across = np.stack([T @ np.array([-math.sin(a), math.cos(a), 0.0]), T @ np.array([0.0, 0.0, 1.0])], 1)
         across = torch.as_tensor(across, dtype=nrm.dtype, device=nrm.device)     # the channel and row directions
         return (0.5 * w / M * (nrm @ across).abs().amax(1)).clamp_min(STRIP_MIN)
+
+    def _group(self, s, v, k0, count, r, path):
+        """Returns the ray of view v (count,) that each of the point rays k0, k0 + 1, ... belongs to. r and path are the
+        traced pieces' point rays, counted from k0, and their lengths through the material."""
+        per = self._cells[3] ** 2
+        if self._pixel_rays == 1:
+            return torch.div(torch.arange(k0, k0 + count, device=r.device), per, rounding_mode='floor')
+        if self._leader is not None:
+            return self._leader._groups[s, v][k0:k0 + count].to(r.device).long()
+        m = self._pixel_rays * per                          # the point rays of a pixel, one after the other
+        total = torch.zeros(count, dtype=path.dtype, device=path.device).index_add_(0, r, path)
+        order = torch.argsort(total.reshape(-1, m), dim=1, stable=True)
+        place = torch.empty_like(order).scatter_(1, order, torch.arange(m, device=r.device).expand_as(order))
+        first = torch.arange(len(order), device=r.device)[:, None] * self._pixel_rays + k0 // per
+        ray = (first + torch.div(place, per, rounding_mode='floor')).reshape(-1)
+        if k0 == 0:
+            self._groups[s, v] = torch.empty(self.rays_per_view * per, dtype=torch.int32, device=r.device)
+        self._groups[s, v][k0:k0 + count] = ray.int()
+        return ray
 
     # ---- the matrices ----
     def _columns(self, device):
@@ -575,6 +612,8 @@ class RayTraced:
             colmap = torch.full((n ** 3,), -1, dtype=torch.long, device=device)
             colmap[cols] = torch.arange(len(cols), device=device)
         lo, hi = self._box()
+        if self._leader is not None:
+            self._leader._entry(s, device)                  # its rays group this copy's point rays
         cutv = None
         if self.cut is not None:
             idx, nrm, off = self._cut_planes(device)
@@ -587,17 +626,20 @@ class RayTraced:
             cutv[1][idx] = nrm
             cutv[2][idx] = off
             cutv[4][idx] = cut_area(nrm, off).clamp_min(CUT_TINY)     # the volume fraction's change per offset
+        fill = None if self.cut is None else self.cut.reshape(-1).to(device, torch.float64)
         tangent = tangent and cutv is not None
         crossings = sum(hi[i] - lo[i] + 2 for i in range(3)) + 2
-        chunk = max(1, TRACE_CHUNK // (crossings * per)) * per       # point rays per chunk: whole rays
+        whole_px = per * self._pixel_rays
+        chunk = max(1, TRACE_CHUNK // (crossings * whole_px)) * whole_px     # point rays per chunk: whole pixels
         weight = self._scale / per
         main, diff = ([], [], []), ([], [], [])
 
-        def add(lists, v, k0, r, f, ln):
-            """Adds the pieces' lengths ln, summed per ray and column, to the entry lists."""
+        def add(lists, v, ray, r, f, ln):
+            """Adds the pieces' lengths ln, summed per ray and column, to the entry lists. ray holds each point ray's
+            ray, and r the pieces' point rays."""
             col = f if colmap is None else colmap[f]
             keep = col >= 0
-            row = v * rpv + torch.div(k0 + r[keep], per, rounding_mode='floor')
+            row = v * rpv + ray[r[keep]]
             key, inv = torch.unique(row * ncols + col[keep], return_inverse=True)
             val = torch.zeros(len(key), dtype=torch.float64, device=device).index_add_(0, inv, ln[keep] * weight)
             lists[0].append(torch.div(key, ncols, rounding_mode='floor'))
@@ -617,6 +659,7 @@ class RayTraced:
                 f = (vox[:, 0] * n + vox[:, 1]) * n + vox[:, 2]
                 ln = t1 - t0
                 whole = ln.clone() if self.on_the_fly else None
+                gain = None
                 if cutv is not None:
                     c_ = torch.nonzero(cutv[0][f])[:, 0]
                     if len(c_):
@@ -626,13 +669,14 @@ class RayTraced:
                         s1 = ((base_pt + t1[c_, None] * Dt) * cutv[1][fc]).sum(-1) - cutv[2][fc]
                         chord, h = ln[c_], half[fc]
                         ln[c_] = chord * strip_share(s0, s1, h) / cutv[3][fc]
-                        if tangent:
-                            gain = chord * strip_slope(s0, s1, h)      # the length's change per unit of the plane's offset
-                            add(diff, v, k0, r[c_], fc, gain / cutv[4][fc] - ln[c_])
-                        if self.on_the_fly:
-                            add(main, v, k0, r[c_], fc, ln[c_] - whole[c_])
+                        gain = chord * strip_slope(s0, s1, h)     # the length's change per unit of the plane's offset
+                ray = self._group(s, v, k0, len(O), r, ln if self.cut is None else ln * fill[f])
+                if gain is not None and tangent:
+                    add(diff, v, ray, r[c_], fc, gain / cutv[4][fc] - ln[c_])
+                if gain is not None and self.on_the_fly:
+                    add(main, v, ray, r[c_], fc, ln[c_] - whole[c_])
                 if not self.on_the_fly:
-                    add(main, v, k0, r, f, ln)
+                    add(main, v, ray, r, f, ln)
         shape = (self._views[s] * rpv, ncols)
         A, At = _assemble(*main, shape, device)
         del main

@@ -468,6 +468,9 @@ STRIP_TILT_DEG = 1.0    # the grazing plane's tilt from the beam
 STRIP_STEP = 0.1        # ... its move (in voxels)
 STRIP_TOL = 1e-2        # ... the tangent's relative error for that move (measured 1.6e-5; 0.49 for lone point rays)
 STRIP_PATH_TOL = 1e-3   # ... and the rays' largest error (in voxels; measured 2.3e-5; 0.23 for lone point rays)
+GROUP_MU = 0.4          # the attenuation per voxel that checks the grouped rays
+GROUP_SHARE = 0.5       # ... and their transmission error over that of neighbouring point rays, at most
+GROUP_CHUNK = 2 ** 15   # plane crossings per chunk that split a view's point rays
 FLY_N = 14              # the on-the-fly test: the grid's side
 FLY_TOL = 5e-5          # ... and the largest difference from the stored matrices, as a share of the largest value (single
                         # precision, where a point ray crosses a plane at a shallow angle)
@@ -526,3 +529,45 @@ def test_a_grazing_plane_needs_few_point_rays():
     V = _half_space(0.2)
     few, many = (_grazing_rays(V, k).fwd(V[..., None]) for k in (4, 32))
     assert float((few - many).abs().max()) < STRIP_PATH_TOL
+
+
+def _grouped(V, points=4, factor=2, **kw):
+    base = DetectorSubRays.from_multi(MultiProjector(N, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES),
+                                                         (((1, 2, 0), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES)], 1, None, False), factor)
+    return RayTraced(base, points=points, cut=V, **kw)
+
+
+def test_grouped_rays_keep_the_mean_path_and_the_transmission():
+    """At a grazing plane, rays that join point rays with near paths keep each pixel's mean path, and their mean
+    transmission is much nearer to that of single point rays than neighbouring point rays' is."""
+    V = _half_space(0.2)
+    pixels = lambda p, f: p.fwd(V[..., None])[:, 0].double().reshape(-1, f * f)
+    near, grouped = pixels(_grouped(V), 2), pixels(_grouped(V, group_paths=True), 2)
+    fine = pixels(_grouped(V, points=1, factor=8), 8)
+    assert torch.allclose(near.mean(1), grouped.mean(1), atol=1e-5)
+    seen = lambda w: torch.exp(-GROUP_MU * w).mean(1)
+    err = [float((seen(w) - seen(fine)).norm()) for w in (near, grouped)]
+    assert err[1] < GROUP_SHARE * err[0], err
+
+
+def test_grouped_rays_of_a_moved_copy(monkeypatch):
+    """A moved copy joins the point rays that its projector joins, whichever is built first and whatever their chunks are."""
+    V = _sphere_fractions(N, 4.2)
+    inner = V * (torch.arange(N) < N // 2).float()              # a smaller box, so other chunks
+    want = None
+    for size in (2 ** 24, GROUP_CHUNK):
+        monkeypatch.setattr(raytrace, 'TRACE_CHUNK', size)
+        p = _grouped(V, group_paths=True, with_tangent=True)
+        far = p.moved((0.5, 0.0, 0.5), cut=inner)
+        got = far.fwd(inner[..., None]), p.fwd(V[..., None]), p.tangent().fwd(V[..., None])
+        assert torch.equal(p.moved((0.0, 0.0, 0.0), cut=V).fwd(V[..., None]), got[1])
+        assert want is None or all(torch.allclose(a, b, atol=1e-5) for a, b in zip(got, want))
+        want = got
+
+
+def test_grouped_rays_refuse_what_they_cannot_do():
+    V = _sphere_fractions(N, 4.2)
+    with pytest.raises(NotImplementedError):
+        _grouped(V, group_paths=True, on_the_fly=True)
+    with pytest.raises(ValueError):
+        RayTraced(MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False), cut=V, group_paths=True)
