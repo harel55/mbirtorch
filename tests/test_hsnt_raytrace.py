@@ -464,6 +464,10 @@ def test_tangent_adjoint_and_builds():
         tg.view_ops(0, 2)
 
 
+STRIP_TILT_DEG = 1.0    # the grazing plane's tilt from the beam
+STRIP_STEP = 0.1        # ... its move (in voxels)
+STRIP_TOL = 1e-2        # ... the tangent's relative error for that move (measured 1.6e-5; 0.49 for lone point rays)
+STRIP_PATH_TOL = 1e-3   # ... and the rays' largest error (in voxels; measured 2.3e-5; 0.23 for lone point rays)
 FLY_N = 14              # the on-the-fly test: the grid's side
 FLY_TOL = 5e-5          # ... and the largest difference from the stored matrices, as a share of the largest value (single
                         # precision, where a point ray crosses a plane at a shallow angle)
@@ -493,3 +497,32 @@ def test_on_the_fly_projections_equal_the_stored_ones(with_cut):
         (f0, b0), (f1, b1) = a.view_ops(7, Q), b.view_ops(7, Q)
         for u, w in ((f0(vols), f1(vols)), (b0(rays[:a.rays_per_view]), b1(rays[:a.rays_per_view]))):
             assert (u - w).abs().max() < FLY_TOL * u.abs().max()
+
+
+def _half_space(d):
+    """The volume fractions of the material below a plane STRIP_TILT_DEG from the beam of the view at angle 0."""
+    t = math.radians(STRIP_TILT_DEG)
+    nrm = torch.tensor([math.sin(t), math.cos(t), math.sin(t)], dtype=torch.float64)
+    return _plane_fractions(N, nrm / nrm.norm(), d).float()
+
+
+def _grazing_rays(V, points):
+    base = MultiProjector(N, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES[:1])], 1, None, False)
+    return RayTraced(base, points=points, cut=V, with_tangent=True)
+
+
+def test_a_grazing_plane_moves_the_rays_smoothly():
+    """The tangent predicts the rays' change when a plane almost parallel to the beam moves by a real step, because each
+    point ray stands for its strip of the detector cell."""
+    V0, V1 = _half_space(0.2), _half_space(0.2 + STRIP_STEP)
+    p0, p1 = _grazing_rays(V0, 4), _grazing_rays(V1, 4)
+    real = p1.fwd(V1[..., None]) - p0.fwd(V0[..., None])
+    model = p0.tangent().fwd((V1 - V0)[..., None])
+    assert float((model - real).norm() / real.norm()) < STRIP_TOL
+
+
+def test_a_grazing_plane_needs_few_point_rays():
+    """At a plane almost parallel to the beam, the rays of 4 x 4 point rays are those of many point rays."""
+    V = _half_space(0.2)
+    few, many = (_grazing_rays(V, k).fwd(V[..., None]) for k in (4, 32))
+    assert float((few - many).abs().max()) < STRIP_PATH_TOL

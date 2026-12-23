@@ -6,8 +6,9 @@ Each ray is the mean of points x points point rays spread evenly over its detect
 beam's true direction. A mount's rotation therefore turns the rays, and the volume is not interpolated. With a cut
 (the volume fractions), each partly filled voxel holds its material on one side of a plane. The plane's volume
 fractions in the voxel's block of neighbours are nearest to the cut's in least squares, and the voxel's part on the
-material side of the plane has the voxel's volume fraction. RayTraced.tangent gives the projections' derivative with
-respect to the cut's volume fractions, for fitting them."""
+material side of the plane has the voxel's volume fraction. In a cut voxel each point ray stands for its strip of the
+detector cell, so the rays change smoothly as a plane moves from one point ray to the next. RayTraced.tangent gives
+the projections' derivative with respect to the cut's volume fractions, for fitting them."""
 import itertools
 import math
 
@@ -32,6 +33,7 @@ CUT_FIT_HALVINGS = 6        # ... the most halvings of an iteration's step
 CUT_FIT_RIDGE = 1e-12       # ... added to the diagonal of each 2 x 2 system
 CUT_FIT_CHUNK = 2 ** 18     # ... the most planes fitted at once (memory)
 CUT_TINY = 1e-300           # plane cuts: the smallest denominator in the cut volume's formula
+STRIP_MIN = 1e-4            # plane cuts: the least half width (in voxels) of a point ray's strip along a plane's normal
 BLOCKED = ('inner', '_pool', '_unpool')     # the wrapped projector's parts that RayTraced does not pass on
 BLOCK_SHIFTS = tuple(itertools.product(range(-(len(BLOCK_WEIGHTS) // 2), len(BLOCK_WEIGHTS) // 2 + 1), repeat=3))
 # plane cuts: the voxels of a voxel's block, as shifts along the three axes, with the voxel itself in the middle
@@ -218,6 +220,30 @@ def cut_area(nrm, off):
     return cut_slope(nrm.abs() / s[..., None], off / s + 0.5) / s
 
 
+def _share(s0, s1):
+    """Returns the share of each segment that lies on the material side of a plane. s0 and s1 are the signed distances
+    of the segment's ends from the plane, and they are negative on the material side."""
+    den = s0.abs() + s1.abs()
+    return torch.where(den > 0, ((-s0).clamp_min(0) + (-s1).clamp_min(0)) / den.clamp_min(CUT_TINY),
+                       torch.ones_like(den))
+
+
+def strip_share(s0, s1, h):
+    """Returns _share averaged over the plane's positions within h (in voxels) of its own along its normal. A point ray
+    then stands for a strip of rays, and h is the strip's half width along the normal. s0, s1 and h have one shape."""
+    lo, d = torch.minimum(s0, s1), (s0 - s1).abs().clamp_min(CUT_TINY ** 0.5)
+
+    def total(o):                                    # the integral of the share over the plane's moves up to o
+        x = o - lo
+        return torch.where(x <= 0, torch.zeros_like(x), torch.where(x < d, 0.5 * x * x / d, x - 0.5 * d))
+    return (total(h) - total(-h)) / (2 * h)
+
+
+def strip_slope(s0, s1, h):
+    """Returns the derivative of strip_share with respect to the plane's offset."""
+    return (_share(s0 - h, s1 - h) - _share(s0 + h, s1 + h)) / (2 * h)
+
+
 def _assemble(rows, cols, vals, shape, device):
     """Returns the sparse CSR matrix of the given shape on device whose entries are the concatenated lists rows, cols
     and vals, sorted by row and then by column, and its transpose."""
@@ -323,10 +349,11 @@ class RayTraced:
 
     cut: volume fractions (n, n, n) on base's volume grid. Each partly filled voxel then holds its material on one side
     of a plane (plane_cuts), and its matrix entries are the ray's length on that side divided by the voxel's volume
-    fraction. Projections are then right only for volumes that are those fractions times a value per voxel, such as
-    the volume fractions themselves and the fractions times the strain. support: a mask (n, n, n) of the voxels that
-    the rays see (by default the voxels with cut > 0, or all voxels without a cut). The volumes must be zero outside
-    it. move: the volume's content is seen moved by this many voxels along the volume's axes.
+    fraction. Each point ray's length there is the mean over the point ray's strip of the detector cell. Projections
+    are then right only for volumes that are those fractions times a value per voxel, such as the volume fractions
+    themselves and the fractions times the strain. support: a mask (n, n, n) of the voxels that the rays see (by
+    default the voxels with cut > 0, or all voxels without a cut). The volumes must be zero outside it. move: the
+    volume's content is seen moved by this many voxels along the volume's axes.
 
     The matrices are built at the first projection, on the input's device, and kept. They are built again when base's
     geometry changes (set_mount, set_view_offsets and set_view_angles, which go to base). The rays cannot be split over
@@ -454,6 +481,16 @@ class RayTraced:
         X = (P0 - shift) @ T.T + c - np.asarray(self.move)
         return X, T @ np.array([math.cos(a), math.sin(a), 0.0])
 
+    def _strips(self, s, v, nrm):
+        """Returns the half width (k,) of a point ray's strip along each of the unit normals nrm (k, 3), in view v of
+        series s. The strip is as wide as the distance between neighbouring point rays."""
+        T, _ = self._transform(s)
+        a = float(self._mp.parts[s][1].angles[v])
+        _, _, w, M = self._cells
+        across = np.stack([T @ np.array([-math.sin(a), math.cos(a), 0.0]), T @ np.array([0.0, 0.0, 1.0])], 1)
+        across = torch.as_tensor(across, dtype=nrm.dtype, device=nrm.device)     # the channel and row directions
+        return (0.5 * w / M * (nrm @ across).abs().amax(1)).clamp_min(STRIP_MIN)
+
     # ---- the matrices ----
     def _columns(self, device):
         """Returns the volume voxels (flat indices) that are the matrices' columns, or None for all voxels."""
@@ -571,6 +608,9 @@ class RayTraced:
             X, D = self.point_rays(s, v)
             X = torch.as_tensor(X, device=device)
             Dt = torch.as_tensor(D, device=device)
+            if cutv is not None:
+                half = torch.ones(n ** 3, dtype=torch.float64, device=device)
+                half[idx] = self._strips(s, v, nrm)
             for k0 in range(0, len(X), chunk):
                 O = X[k0:k0 + chunk]
                 r, vox, t0, t1 = _segments(O, D, lo, hi)
@@ -584,16 +624,10 @@ class RayTraced:
                         base_pt = O[r[c_]] - vc
                         s0 = ((base_pt + t0[c_, None] * Dt) * cutv[1][fc]).sum(-1) - cutv[2][fc]
                         s1 = ((base_pt + t1[c_, None] * Dt) * cutv[1][fc]).sum(-1) - cutv[2][fc]
-                        den = s0.abs() + s1.abs()
-                        frac = torch.where(den > 0, ((-s0).clamp_min(0) + (-s1).clamp_min(0)) / den.clamp_min(CUT_TINY),
-                                           torch.ones_like(den))
-                        ln[c_] = ln[c_] * frac / cutv[3][fc]
+                        chord, h = ln[c_], half[fc]
+                        ln[c_] = chord * strip_share(s0, s1, h) / cutv[3][fc]
                         if tangent:
-                            # A point ray that crosses the plane inside the voxel gains 1 / |D . normal| of length on
-                            # the material side per unit of the plane's offset. The others do not change.
-                            dn = (Dt * cutv[1][fc]).sum(-1).abs()
-                            gain = torch.where((s0 * s1 < 0) & (dn > 0), 1 / dn.clamp_min(CUT_TINY),
-                                               torch.zeros_like(dn))
+                            gain = chord * strip_slope(s0, s1, h)      # the length's change per unit of the plane's offset
                             add(diff, v, k0, r[c_], fc, gain / cutv[4][fc] - ln[c_])
                         if self.on_the_fly:
                             add(main, v, k0, r[c_], fc, ln[c_] - whole[c_])
