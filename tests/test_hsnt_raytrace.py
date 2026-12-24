@@ -477,6 +477,7 @@ STRIP_TOL = 1e-2        # ... the tangent's relative error for that move (measur
 STRIP_PATH_TOL = 1e-3   # ... and the rays' largest error (in voxels; measured 2.3e-5; 0.23 for lone point rays)
 GROUP_MU = 0.4          # the attenuation per voxel that checks the grouped rays
 GROUP_SHARE = 0.5       # ... and their transmission error over that of neighbouring point rays, at most
+CUT_VOXELS_TOL = 1e-6   # the matrices traced through the cut voxels alone: their agreement (single precision)
 GROUP_CHUNK = 2 ** 15   # plane crossings per chunk that split a view's point rays
 FLY_N = 14              # the on-the-fly test: the grid's side
 FLY_TOL = 5e-5          # ... and the largest difference from the stored matrices, as a share of the largest value (single
@@ -507,6 +508,34 @@ def test_on_the_fly_projections_equal_the_stored_ones(with_cut):
         (f0, b0), (f1, b1) = a.view_ops(7, Q), b.view_ops(7, Q)
         for u, w in ((f0(vols), f1(vols)), (b0(rays[:a.rays_per_view]), b1(rays[:a.rays_per_view]))):
             assert (u - w).abs().max() < FLY_TOL * u.abs().max()
+
+
+def _tilted_box(n, half):
+    """The volume fractions of a box turned against the grid, roughly."""
+    x = torch.arange(n, dtype=torch.float64) - (n - 1) / 2
+    turn = torch.as_tensor(raytrace.rotation_matrix((3.0, -5.0, 7.0)), dtype=torch.float64)
+    g = torch.stack(torch.meshgrid(x, x, x, indexing='ij'), -1) @ turn
+    return (half + 0.5 - g.abs()).clamp(0, 1).prod(-1).float()
+
+
+@pytest.mark.parametrize('layout', ['plain', 'sub_rays', 'means'])
+def test_tracing_the_cut_voxels_alone_gives_the_same_matrices(layout, monkeypatch):
+    """With on_the_fly, the matrices traced through the cut voxels alone equal those of point rays traced through the
+    whole volume, for views along the grid's axes, turned mounts, a moved volume and every ray layout."""
+    series = [(mount, ANGLES) for mount in MOUNTS]
+    base = (MultiProjector(N, series, 1, OFFSETS, False) if layout == 'plain' else
+            DetectorSubRays(N, series, 1, OFFSETS, False, 2, sub_rays=layout == 'sub_rays'))
+    V = _tilted_box(N, 3.7)
+    make = lambda: RayTraced(base, points=2, cut=V, with_tangent=True, on_the_fly=True).moved((0.5, 0.0, 0.5), V, V > 0)
+    new = make()
+    assert new._point_grid() is not None
+    old = make()
+    monkeypatch.setattr(old, '_point_grid', lambda: None)
+    for s in range(len(MOUNTS)):
+        for a, b in zip(new._entry(s, 'cpu'), old._entry(s, 'cpu')):
+            assert a.values().numel() > PLANE_CUTS_MIN
+            a, b = a.to_dense(), b.to_dense()
+            assert (a - b).abs().max() < CUT_VOXELS_TOL * b.abs().max()
 
 
 def _half_space(d):

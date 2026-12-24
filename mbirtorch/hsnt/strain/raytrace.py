@@ -34,6 +34,7 @@ CUT_FIT_RIDGE = 1e-12       # ... added to the diagonal of each 2 x 2 system
 CUT_FIT_CHUNK = 2 ** 18     # ... the most planes fitted at once (memory)
 CUT_TINY = 1e-300           # plane cuts: the smallest denominator in the cut volume's formula
 STRIP_MIN = 1e-4            # plane cuts: the least half width (in voxels) of a point ray's strip along a plane's normal
+GRID_TOL = 1e-6             # RayTraced: the largest distance (in spacings) of a point ray from an even detector grid
 BLOCKED = ('inner', '_pool', '_unpool')     # the wrapped projector's parts that RayTraced does not pass on
 BLOCK_SHIFTS = tuple(itertools.product(range(-(len(BLOCK_WEIGHTS) // 2), len(BLOCK_WEIGHTS) // 2 + 1), repeat=3))
 # plane cuts: the voxels of a voxel's block, as shifts along the three axes, with the voxel itself in the middle
@@ -298,6 +299,24 @@ def _segments(O, D, lo, hi):
     return r, vox, t0, t1
 
 
+def _voxel_pieces(O, D, last):
+    """Returns the ray parameters t0 (S,) and t1 (S,) at which the rays O + t D enter and leave one voxel each. O (S, 3)
+    holds each ray's point relative to its voxel's centre, and D (3,) is the common unit direction. A ray that misses its
+    voxel has t1 <= t0. last (S, 3) is True where the voxel is the box's last one along an axis. As in _segments, a ray on
+    the plane between two voxels that runs along it belongs to the upper voxel, and to the box's last voxel on its face."""
+    t0 = torch.full((len(O),), -math.inf, device=O.device, dtype=O.dtype)
+    t1 = torch.full_like(t0, math.inf)
+    for i in range(3):
+        x = O[:, i]
+        if abs(float(D[i])) < PARALLEL_TOL:
+            inside = (x >= -0.5) & ((x < 0.5) | (last[:, i] & (x == 0.5)))
+            t1 = torch.where(inside, t1, torch.full_like(t1, -math.inf))
+            continue
+        a, b = (-0.5 - x) / float(D[i]), (0.5 - x) / float(D[i])
+        t0, t1 = torch.maximum(t0, torch.minimum(a, b)), torch.minimum(t1, torch.maximum(a, b))
+    return t0, t1
+
+
 def _transpose(crow, col, val, ncols):
     """Returns the CSR arrays (crow, col, val) of the transpose of the CSR matrix (crow, col, val) with ncols columns."""
     rows = torch.repeat_interleave(torch.arange(len(crow) - 1, device=col.device), crow[1:] - crow[:-1])
@@ -537,6 +556,55 @@ class RayTraced:
         self._groups[s, v][k0:k0 + count] = ray.int()
         return ray
 
+    def _point_grid(self):
+        """Returns the even detector grid that a view's point rays lie on: the first row and channel, the spacing, and
+        each grid point's point ray (rows, channels), -1 where there is none. Returns None when they lie on no such
+        grid."""
+        rows, chans, w, M = self._cells
+        step, o = w / M, ((np.arange(M) + 0.5) / M - 0.5) * w
+        first, place = [], []
+        for x in (rows, chans):
+            x = x[:, None] + o[None, :]
+            k = (x - x.min()) / step
+            if np.abs(k - np.rint(k)).max() > GRID_TOL:
+                return None
+            first.append(float(x.min()))
+            place.append(np.rint(k).astype(np.int64))
+        ray = np.full((place[0].max() + 1, place[1].max() + 1), -1, np.int64)
+        ray[place[0][:, :, None], place[1][:, None, :]] = np.arange(len(rows) * M * M).reshape(-1, M, M)
+        if (ray >= 0).sum() != len(rows) * M * M:                  # two point rays at one place
+            return None
+        return first, step, ray
+
+    def _cut_segments(self, s, v, X, D, vox, grid, last):
+        """Returns _segments' pieces of view v's point rays X inside the voxels vox (C, 3) alone. It tries only the point
+        rays near each voxel's shadow on the detector, so its cost grows with the voxels and not with the volume. grid is
+        _point_grid's result, with the point rays as a tensor. last (3,) is the box's last voxel along each axis."""
+        (row0, chan0), step, ray = grid
+        T, _ = self._transform(s)
+        a = float(self._mp.parts[s][1].angles[v])
+        axes = np.stack([T[:, 2], T @ np.array([-math.sin(a), math.cos(a), 0.0])])          # the row and channel directions
+        rows, chans, w, M = self._cells
+        o0 = (0.5 / M - 0.5) * w
+        on = lambda x: torch.as_tensor(x, dtype=X.dtype, device=X.device)
+        at = (vox.to(X.dtype) - X[0]) @ on(axes.T) + on([rows[0] + o0 - row0, chans[0] + o0 - chan0])
+        half = 0.5 * np.abs(axes).sum(1)                                     # half the shadow's width along each direction
+        near = torch.ceil((at - on(half)) / step - GRID_TOL).long()          # the first point ray that can hit each voxel
+        many = [int(2 * h / step + 2 * GRID_TOL) + 1 for h in half]          # ... and how many to try
+        shift = torch.cartesian_prod(*(torch.arange(m, device=X.device) for m in many))
+        size = torch.tensor(ray.shape, device=X.device)
+        out = []
+        for c in torch.split(torch.arange(len(vox), device=X.device), max(1, TRACE_CHUNK // len(shift))):
+            k = near[c][:, None, :] + shift[None]
+            hit = ((k >= 0) & (k < size)).all(-1)
+            which, k = c[torch.nonzero(hit)[:, 0]], k[hit]
+            r = ray[k[:, 0], k[:, 1]]
+            r, which = r[r >= 0], which[r >= 0]
+            t0, t1 = _voxel_pieces(X[r] - vox[which].to(X.dtype), D, vox[which] == last)
+            keep = t1 > t0
+            out.append((r[keep], vox[which[keep]], t0[keep], t1[keep]))
+        return tuple(torch.cat(x) for x in zip(*out))
+
     # ---- the matrices ----
     def _columns(self, device):
         """Returns the volume voxels (flat indices) that are the matrices' columns, or None for all voxels."""
@@ -642,6 +710,16 @@ class RayTraced:
         chunk = max(1, TRACE_CHUNK // (crossings * whole_px)) * whole_px     # point rays per chunk: whole pixels
         weight = self._scale / per
         main, diff = ([], [], []), ([], [], [])
+        grid = cut_vox = None
+        if self.on_the_fly and cutv is not None and len(idx):       # only the cut voxels' entries are kept: trace those alone
+            grid = self._point_grid()
+            last = torch.tensor(hi, device=device)
+            cut_vox = torch.stack([torch.div(idx, n * n, rounding_mode='floor'), torch.div(idx, n, rounding_mode='floor') % n,
+                                   idx % n], 1)
+            cut_vox = cut_vox[((cut_vox >= torch.tensor(lo, device=device)) & (cut_vox <= last)).all(1)]
+            if grid is not None:
+                grid = grid[:2] + (torch.as_tensor(grid[2], device=device),)
+                chunk = rpv * per                                   # a view at once
 
         def add(lists, v, ray, r, f, ln):
             """Adds the pieces' lengths ln, summed per ray and column, to the entry lists. ray holds each point ray's
@@ -663,7 +741,8 @@ class RayTraced:
                 half[idx] = self._strips(s, v, nrm)
             for k0 in range(0, len(X), chunk):
                 O = X[k0:k0 + chunk]
-                r, vox, t0, t1 = _segments(O, D, lo, hi)
+                r, vox, t0, t1 = (_segments(O, D, lo, hi) if grid is None else
+                                  self._cut_segments(s, v, O, D, cut_vox, grid, last))
                 f = (vox[:, 0] * n + vox[:, 1]) * n + vox[:, 2]
                 ln = t1 - t0
                 whole = ln.clone() if self.on_the_fly else None
