@@ -578,3 +578,13 @@ def test_grouped_rays_refuse_what_they_cannot_do():
         _grouped(V, group_paths=True, on_the_fly=True)
     with pytest.raises(ValueError):
         RayTraced(MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False), cut=V, group_paths=True)
+
+
+def test_point_rays_on_a_device():
+    """The point rays that point_rays computes on a device equal its numpy ones, for a turned and shifted mount with view
+    offsets and a moved volume."""
+    base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 2, OFFSETS, False, 2, [np.linspace(-.2, .2, 5), None])
+    rt = RayTraced(base, points=3).moved((0.5, 0.0, 0.5))
+    for s in range(len(MOUNTS)):
+        (X, D), (Y, E) = rt.point_rays(s, 3), rt.point_rays(s, 3, 'cpu')
+        assert Y.dtype == torch.float64 and np.allclose(X, Y.numpy(), rtol=0, atol=1e-11) and np.array_equal(D, E)

@@ -482,22 +482,31 @@ class RayTraced:
             Pi[p, i] = 1.0                           # series axis i is the volume's axis perm[i]
         return Pi @ np.diag(np.asarray(signs, float)) @ rotation_matrix(rot), np.asarray(shift, float)
 
-    def point_rays(self, s, v):
+    def point_rays(self, s, v, device=None):
         """Returns the point rays of view v of series s: their points (rays per view x points^2, 3) and their common
         unit direction (3,), in the volume's voxel index coordinates. A ray's point rays follow each other, in the order
-        (detector row, channel) of their positions in its cell."""
+        (detector row, channel) of their positions in its cell. The points are a numpy array, or with device a float64
+        tensor that is computed there."""
         mp = self._mp
         T, shift = self._transform(s)
         a = float(mp.parts[s][1].angles[v])
         off = float(mp.offsets[s]) + float(mp.view_extra[s][v])
         rows, chans, w, M = self._cells
         o = ((np.arange(M) + 0.5) / M - 0.5) * w
+        D = T @ np.array([math.cos(a), math.sin(a), 0.0])
+        if device is not None:                       # the same points as a sum of a row's, a channel's and a fixed vector
+            on = lambda x: torch.as_tensor(np.asarray(x, np.float64), device=device)
+            eu = np.array([-math.sin(a), math.cos(a), 0.0])
+            fixed = T @ (-off * eu - shift) + (mp.n - 1) / 2.0 - np.asarray(self.move)
+            J = (on(rows)[:, None] + on(o)[None, :])[:, :, None, None] * on(T[:, 2])
+            U = (on(chans)[:, None] + on(o)[None, :])[:, None, :, None] * on(T @ eu) + on(fixed)
+            return (J + U).reshape(-1, 3), D
         J = np.broadcast_to(rows[:, None, None] + o[None, :, None], (len(rows), M, M))
         U = np.broadcast_to(chans[:, None, None] + o[None, None, :], (len(rows), M, M)) - off
         P0 = np.stack([-math.sin(a) * U, math.cos(a) * U, J], -1).reshape(-1, 3)    # the series frame, centred
         c = (mp.n - 1) / 2.0
         X = (P0 - shift) @ T.T + c - np.asarray(self.move)
-        return X, T @ np.array([math.cos(a), math.sin(a), 0.0])
+        return X, D
 
     def _strips(self, s, v, nrm):
         """Returns the half width (k,) of a point ray's strip along each of the unit normals nrm (k, 3), in view v of
@@ -647,8 +656,7 @@ class RayTraced:
             lists[2].append(val)
 
         for v in range(self._views[s]):
-            X, D = self.point_rays(s, v)
-            X = torch.as_tensor(X, device=device)
+            X, D = self.point_rays(s, v, device)
             Dt = torch.as_tensor(D, device=device)
             if cutv is not None:
                 half = torch.ones(n ** 3, dtype=torch.float64, device=device)
