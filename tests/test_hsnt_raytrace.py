@@ -458,8 +458,15 @@ def test_tangent_adjoint_and_builds():
     lazy = RayTraced(base, points=2, cut=V)                       # the tangent's matrices built at its first use
     assert torch.allclose(lazy.fwd(x), plain) and torch.allclose(lazy.tangent().fwd(x), t_x, atol=1e-5)
     assert rt.moved((0.5, 0.0, 0.0), cut=V).with_tangent and tg.with_q(1).fwd(x[..., :1]).shape[1] == 1
+    u = torch.randn(N, N, N, 2) * (V > 0)[..., None]               # one split projection equals the three it replaces
+    want = plain + tg.fwd(u) - rt.fwd(u)
+    assert torch.allclose(rt.split_fwd(x, u), want, atol=1e-5) and torch.allclose(tg.split_fwd(x, u), want, atol=1e-5)
+    b, d = rt.split_back(y)
+    assert torch.allclose(b, rt.back(y), atol=1e-5) and torch.allclose(d, tg.back(y) - rt.back(y), atol=1e-5)
     bare = RayTraced(base, points=2)
     assert bare.tangent() is bare
+    with pytest.raises(ValueError):
+        bare.split_fwd(x, u)
     with pytest.raises(NotImplementedError):
         tg.view_ops(0, 2)
 

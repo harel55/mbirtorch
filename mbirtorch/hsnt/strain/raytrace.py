@@ -769,6 +769,46 @@ class RayTraced:
             out[cols] = acc
         return out.reshape(n, n, n, -1).to(rays.dtype)
 
+    def split_fwd(self, vols, extra):
+        """Returns fwd(vols) + tangent().fwd(extra) - fwd(extra) for the volumes vols and extra (n, n, n, Q). It takes
+        one projection where the three calls take three. It needs a projector with a cut. Use it for a change of the
+        volume fractions that moves a plane in part of each voxel's change only (extra)."""
+        (X, _), (Z, _) = self._gather(vols), self._gather(extra)
+        plain = self._plain()
+        return torch.cat([plain._apply(s, X) + self._difference(s, X.device)[0] @ Z
+                          for s in range(len(self._views))], 0).to(vols.dtype)
+
+    def split_back(self, rays):
+        """Returns back(rays) and tangent().back(rays) - back(rays), each (n, n, n, Q), for the cost of one
+        back-projection. It is the adjoint of split_fwd."""
+        n, dev, cols, plain = self._mp.n, rays.device, self._columns(rays.device), self._plain()
+        out = None
+        for s, r in enumerate(torch.split(rays, list(self.counts), 0)):
+            r = r.to(torch.float32).contiguous()
+            two = (plain._apply_t(s, r), self._difference(s, dev)[1] @ r)
+            out = two if out is None else tuple(a + b for a, b in zip(out, two))
+        if cols is not None:
+            full = [torch.zeros(n ** 3, rays.shape[1], device=dev, dtype=torch.float32) for _ in out]
+            for f, x in zip(full, out):
+                f[cols] = x
+            out = full
+        return tuple(x.reshape(n, n, n, -1).to(rays.dtype) for x in out)
+
+    def _plain(self):
+        """Returns this projector without the tangent. The copy shares the matrices."""
+        if self.cut is None:
+            raise ValueError('RayTraced: split_fwd and split_back need a cut')
+        if not self._tangent:
+            return self
+        other = object.__new__(RayTraced)
+        other.__dict__.update(self.__dict__)
+        other._tangent = False
+        return other
+
+    def _difference(self, s, device):
+        """Returns series s's tangent matrix minus its matrix, and the transpose, on device."""
+        return self.tangent()._entry(s, device)[2:]
+
     def view_ops(self, v, Q):
         """Returns two functions for view v (counted over all series). The first projects volumes (n, n, n, Q) to that
         view's rays (rays per view, Q), and the second is its adjoint. TomoFit.edge_levels uses them
