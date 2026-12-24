@@ -361,6 +361,7 @@ FLOOR_GRID = 1001                # their floor check: points in sin(theta) at wh
 FLOOR_GRID_MARGIN = 0.02         # their floor check: a ray within this of CUBIC4_FLOOR on the grid sums every bin
 TEXTURE_COEFFS.update({m_: sum(2 * l_ + 1 for l_ in TEXTURE_DEGREES[m_]) for m_ in HIGH_TEXTURES})
 EDGE_SPREAD_MIN = 1e-3           # edge_step: an edge spread below this share of a fine bin is a sharp step
+SLOPES_FUSED = True               # with shared_window: the spectrum and its strain derivatives from one function (_assemble_slopes)
 WINDOW_COMPILE = True             # compile the windowed spectrum's assembly on a GPU (fused passes; no-gradient evaluations)
 SHARED_WINDOW = False             # FitB.shared_window: one spectral window per material for all chunks of a pass, its fixed parts
                                   # computed once per state (rounding-level changes; needs lean_syncs)
@@ -977,6 +978,63 @@ def _assemble_kernel(on_cuda):
     if _assemble_compiled is None:
         _assemble_compiled = torch.compile(_assemble_spectrum, dynamic=True)
     return _assemble_compiled
+
+
+def _assemble_slopes(C0, Bq, q, C1, BqA, A, off, w, hf, t, ee, h, valid, kp4, idx, x2, smooth, k3, C6, BqA6, A6, kp6,
+                     edge, lw, coefs):
+    """Returns the windowed spectrum (Pc, Kf) and its derivatives with respect to each ray's strain along the beam, its
+    mean trace and its strain spread, as Hybrid2._strain_slopes gives them. The first arguments are
+    _assemble_spectrum's. edge (n_e,) holds the unstrained edges, lw (n_e, wb) the window's wavelengths, and coefs one
+    or two tensors (n_e,): each edge's strain per unit of the ray's strain, and per unit of its trace. The trace's
+    derivative is None with one tensor. The function has no other branches, so that torch.compile can fuse it."""
+    out = C0[None, :] + q @ Bq
+    if A is not None:
+        out = out + A[:, None] * C1[None, :] + (A[:, None] * q) @ BqA
+    if A6 is not None:
+        out = out + _hi_lin(A6, C6) + _hi_q(A6, q, BqA6)
+    step = edge_step(off, hf, w, where=True, skew=k3)
+    shape = 1 - t[None, :, None] * (off - 0.5 * hf) / ee[:, :, None]
+    front = h[None, :, None] * valid[None]
+    if A is not None:
+        fac = 1 + kp4[None] * A[:, None, None]
+        if A6 is not None:
+            fac = fac + _hi_fac(kp6, A6)
+        front = front * fac.clamp_min(CUBIC4_FLOOR)
+    n = off.shape[0]
+    out = x2[None, :] * out.index_add(1, idx, (front * step * shape).reshape(n, -1)) + smooth[None, :]
+    dq = -edge[None, :] * q * q                                      # d(1 / edge) per unit strain
+    s_off, s_w, *s_k = edge_step_slopes(off, hf, w, where=True, skew=k3)
+    turn = (edge[None, :] * q)[:, :, None]
+    dstep = s_off * edge[None, :, None] + s_w * (w * turn)           # the edge moves, and its spread with it
+    if k3 is not None:
+        dstep = dstep + s_k[0] * (3 * k3 * turn)                     # and its third cumulant
+    dwin = front * (dstep * shape + step * (t[None, :, None] * lw[None] * dq[:, :, None]))
+    slopes = []
+    for c in coefs:
+        dqc = dq * c[None, :]
+        d = dqc @ Bq
+        if A is not None:
+            d = d + (A[:, None] * dqc) @ BqA
+        if A6 is not None:
+            d = d + _hi_q(A6, dqc, BqA6)
+        slopes.append(x2[None, :] * d.index_add(1, idx, (dwin * c[None, :, None]).reshape(n, -1)))
+    dw = front * (s_w * (coefs[0][None, :] / q)[:, :, None] * shape)
+    d_sd = x2[None, :] * torch.zeros_like(out).index_add(1, idx, dw.reshape(n, -1))
+    return out, slopes[0], (slopes[1] if len(slopes) > 1 else None), d_sd
+
+
+_slopes_compiled = None
+
+
+def _slopes_kernel(on_cuda):
+    """The compiled _assemble_slopes on a GPU when WINDOW_COMPILE is set (compiled once, for any size), else the plain
+    function."""
+    global _slopes_compiled
+    if not (on_cuda and WINDOW_COMPILE):
+        return _assemble_slopes
+    if _slopes_compiled is None:
+        _slopes_compiled = torch.compile(_assemble_slopes, dynamic=True)
+    return _slopes_compiled
 
 
 _deviance_compiled = {}
@@ -1861,6 +1919,19 @@ class Hybrid2:
                 S["base"], S["Bqd"], q, None if A is None else S["C1"], None if A is None else S["BqA"].to(dt), Ad, off,
                 w3, float(self.hf), S["tdt"], ee, S["hdt"], S["vdt"], None if A is None else S["kp4"],
                 S["idx_flat"], S["xx"], sm, k3, *extra)
+        if width is not None and SLOPES_FUSED:                     # every part in one function, compiled on a GPU
+            sm = S.get("smooth")
+            if sm is None:
+                sm = S["smooth"] = smooth.to(dt)
+            one = [m["alpha"].to(dt) if "alpha" in m else torch.ones_like(S["tdt"])]
+            if eps.shape[1] == 2 * self.R:
+                one.append(m["beta"].to(dt) if "alpha" in m else torch.zeros_like(S["tdt"]))
+            tex = A is not None
+            hi = (None,) * 4 if A6 is None else (S["C6"], S["BqA6"].to(dt), A6.to(dt), S["kp6"])
+            return _slopes_kernel(off.is_cuda)(
+                S["base"], S["Bqd"], q.to(dt), S["C1"] if tex else None, S["BqA"].to(dt) if tex else None,
+                A.to(dt) if tex else None, off, width[:, :, None].to(dt), float(self.hf), S["tdt"], ee.to(dt), S["hdt"],
+                S["vdt"], S["kp4"] if tex else None, S["idx_flat"], S["xx"], sm, k3, *hi, e.to(dt), lw.to(dt), tuple(one))
         out = S["base"][None, :] + q @ S["Bqd"]
         if A is not None:
             Ad = A.to(dt)

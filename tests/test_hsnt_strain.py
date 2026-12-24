@@ -3301,6 +3301,10 @@ def test_deviance_terms_float64():
     assert abs(float(got.sum()) - ref) <= DEVIANCE_TEST_RTOL * ref, (float(got.sum()), ref)
 
 
+FUSED_SEED = 5        # test_fused_slopes: the random state's seed
+FUSED_TOL = 2e-5      # ... and the agreement of float32 sums taken in another order
+
+
 def _close(got, ref, tol):
     """True when got equals ref to relative tolerance tol, with an absolute floor of tol times ref's largest value.
     It is a check for the closed-form strain derivatives."""
@@ -3385,6 +3389,48 @@ def test_closed_form_strain_matches_jvp(dtype, skew):
         for (J0, m0), (J1, m1) in zip(ref, got):
             assert J1.shape == J0.shape == (J0.shape[0], M.K, 6)
             assert _close(J1, J0, tol) and _close(m1, m0, tol)
+
+
+def _fused_case(device, shape_model, skew, rays=40, bins=400):
+    """Returns spectra_de's arguments for a texture, elastic anisotropy, an edge slope and a strain spread, with a window
+    plan that every ray shares (WindowPlan's start)."""
+    from mbirtorch.hsnt.strain.model import Hybrid2, WindowPlan
+    lam = np.linspace(1.6, 4.4, bins)
+    M = Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=5, n_contam=0,
+                device=device, dtype=torch.float32, shape_model=shape_model)
+    gen = torch.Generator().manual_seed(FUSED_SEED)
+    rand = lambda *k: torch.rand(*k, generator=gen, dtype=torch.float64)
+    g = torch.zeros(M.n_global, dtype=torch.float64)
+    sl = M.slices[0]; ne = sl['h'][1] - sl['h'][0]
+    g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.2 + 0.1 * rand(ne); g[sl['c'][0]] = 0.1
+    g[sl['t'][0]:sl['t'][1]] = torch.linspace(-0.2, 0.3, ne, dtype=torch.float64)
+    g[sl['x'][0]:sl['x'][1]] = 0.02 * (rand(sl['x'][1] - sl['x'][0]) - 0.5)
+    g[M.res_sl[0]:M.res_sl[1]] = torch.tensor([0.0, 0.001, 0.002, 0.0, 0.1, 0.02, 0.0, 0.0], dtype=torch.float64)
+    d = rand(8, 3) - 0.5; M.view_dirs = (d / d.norm(dim=1, keepdim=True)).numpy()
+    M.set_dec(0, 0.8 + 0.4 * rand(ne), 0.05 * (rand(ne) - 0.5))
+    eps = (2e-3 * (rand(rays, 2) - 0.5)).float().to(device)
+    sd = (3e-4 * rand(rays, 1)).float()
+    sd = (sd.to(device), _skew_k3(sd, gen).to(device)) if skew else sd.to(device)
+    g, views = g.to(device), (torch.arange(rays) % 8).to(device)
+    k0, k1 = M._window_bins(*M.window_extent(g, 0, eps, sd), M.f0)
+    return M, (g, eps, 0, views, sd, [WindowPlan(int((k1 - k0).max()), False, k0)])
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='no GPU'))])
+@pytest.mark.parametrize('shape_model', ['cubic4', 'cubic468'])
+@pytest.mark.parametrize('skew', [False, True])
+def test_fused_slopes_equal_the_separate_ones(device, shape_model, skew, monkeypatch):
+    """With shared_window, the spectra and their strain derivatives from one function (_assemble_slopes, compiled on a
+    GPU) equal those of the separate passes."""
+    from mbirtorch.hsnt.strain import model
+    M, args = _fused_case(device, shape_model, skew)
+    with torch.no_grad():
+        monkeypatch.setattr(model, 'SLOPES_FUSED', False)
+        ref = M.spectra_de(*args, with_sd=True)
+        monkeypatch.setattr(model, 'SLOPES_FUSED', True)
+        got = M.spectra_de(*args, with_sd=True)
+    for a, b in zip(got, ref):
+        assert float(b.abs().max()) > 0 and _close(a, b, FUSED_TOL)
 
 
 @pytest.mark.parametrize('case', ['powder', 'views', 'field', 'anisotropic'])
