@@ -432,6 +432,7 @@ class RayTraced:
         self._groups = {}             # group_paths: (series, view) -> each point ray's ray, shared with the copies
         self._rays_ = {}              # (series, device) -> (geometry, _ray_tensors), shared with the copies
         self._box_ = None             # _box's result, once it is known
+        self._fly_points = self.points           # the point rays that find the uncut voxels' lengths (fewer in coarse's copy)
         self._tangent = False         # True in the copies that tangent() makes: they add D, the tangent's difference
 
     def __getattr__(self, name):
@@ -468,6 +469,20 @@ class RayTraced:
             other._leader = self._leader or self
         return other
 
+    def coarse(self, points):
+        """Returns a cheaper copy of this projector with on_the_fly. The copy finds the uncut voxels' lengths with
+        points x points point rays per ray, and it shares the matrices of the cut voxels. Its back is still the adjoint
+        of its fwd. Use it for the curvature inside a solve whose gradient and loss come from this projector. Without
+        on_the_fly it returns this projector, because the stored matrices cost the same for any number of point rays."""
+        if not 1 <= int(points) <= self.points:
+            raise ValueError(f'RayTraced.coarse takes 1 to {self.points} point rays along each axis')
+        if not self.on_the_fly or int(points) == self._fly_points:
+            return self
+        other = object.__new__(RayTraced)
+        other.__dict__.update(self.__dict__)
+        other._fly_points = int(points)
+        return other
+
     def tangent(self):
         """Returns the derivative of this projector's rays with respect to its cut c. Let u be a value per voxel. When
         c changes by dc, the rays of the volume c u with the cut c change by tangent().fwd(dc u) to first order. Each
@@ -484,7 +499,7 @@ class RayTraced:
 
     def geometry_key(self):
         """Returns a value that describes this projector's geometry, as tomo._geometry_key does for the package's."""
-        return ('traced', self.points, self.move, id(self._token), _geometry_key(self.base))
+        return ('traced', self.points, self._fly_points, self.move, id(self._token), _geometry_key(self.base))
 
     # ---- the geometry ----
     def _series_geometry(self, s):
@@ -634,12 +649,13 @@ class RayTraced:
     def _ray_tensors(self, s, device):
         """Returns what triton_raytrace.project needs of series s on device: each view's direction, row vector, channel
         vector and origin (views, 12), the rays' rows and channels, and the point rays' offsets."""
-        geo, key = self._series_geometry(s), (s, str(device))
+        geo, key = self._series_geometry(s), (s, str(device), self._fly_points)
         hit = self._rays_.get(key)
         if hit is None or hit[0] != geo:
             mp = self._mp
             T, shift = self._transform(s)
-            rows, chans, w, M = self._cells
+            rows, chans, w, _ = self._cells
+            M = self._fly_side()
             views = []
             for v, a in enumerate(mp.parts[s][1].angles):
                 a, off = float(a), float(mp.offsets[s]) + float(mp.view_extra[s][v])
@@ -650,6 +666,10 @@ class RayTraced:
             hit = (geo, (f32(views), f32(rows), f32(chans), f32(((np.arange(M) + 0.5) / M - 0.5) * w)))
             self._rays_[key] = hit
         return hit[1]
+
+    def _fly_side(self):
+        """Returns the number of point rays along each side of a ray's detector cell that _lengths takes."""
+        return self._cells[3] // self.points * self._fly_points
 
     def _lengths(self, s, X, Y=None, view=None):
         """The projections with every voxel uncut, found on the fly. It returns series s's rays of the volumes X
@@ -669,7 +689,7 @@ class RayTraced:
             a = (src if one else src[:, q:q + KERNEL_Q]).contiguous()
             b = out if one else torch.zeros(len(out), a.shape[1], device=out.device, dtype=torch.float32)
             project(*((b, a) if back else (a, b)), views, rows, chans, offs, n, lo, hi,
-                    self._scale / self._cells[3] ** 2, back)
+                    self._scale / self._fly_side() ** 2, back)
             if not one:
                 out[:, q:q + KERNEL_Q] = b
         return out

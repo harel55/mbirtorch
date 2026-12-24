@@ -477,6 +477,7 @@ STRIP_TOL = 1e-2        # ... the tangent's relative error for that move (measur
 STRIP_PATH_TOL = 1e-3   # ... and the rays' largest error (in voxels; measured 2.3e-5; 0.23 for lone point rays)
 GROUP_MU = 0.4          # the attenuation per voxel that checks the grouped rays
 GROUP_SHARE = 0.5       # ... and their transmission error over that of neighbouring point rays, at most
+COARSE_VOXELS = 1.0      # one point ray's largest error in a ray's path through a box (voxels)
 CUT_VOXELS_TOL = 1e-6   # the matrices traced through the cut voxels alone: their agreement (single precision)
 GROUP_CHUNK = 2 ** 15   # plane crossings per chunk that split a view's point rays
 FLY_N = 14              # the on-the-fly test: the grid's side
@@ -508,6 +509,28 @@ def test_on_the_fly_projections_equal_the_stored_ones(with_cut):
         (f0, b0), (f1, b1) = a.view_ops(7, Q), b.view_ops(7, Q)
         for u, w in ((f0(vols), f1(vols)), (b0(rays[:a.rays_per_view]), b1(rays[:a.rays_per_view]))):
             assert (u - w).abs().max() < FLY_TOL * u.abs().max()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the on-the-fly projections need a CUDA device')
+def test_coarse_takes_fewer_point_rays_and_keeps_the_adjoint():
+    """The coarse copy's rays equal those of a projector made with that many point rays where no voxel is cut. With a
+    cut, its back is the adjoint of its fwd, its rays are near the full projector's, and the full projector is unchanged."""
+    base = MultiProjector(FLY_N, [('z', np.linspace(0.1, np.pi, 5, endpoint=False))], 1, [0.2], ror_mask=False)
+    g = torch.Generator(device='cuda').manual_seed(0)
+    vol = torch.rand(FLY_N, FLY_N, FLY_N, 1, device='cuda', generator=g)
+    few = RayTraced(base, points=4, on_the_fly=True).coarse(2).fwd(vol)
+    assert torch.equal(few, RayTraced(base, points=2, on_the_fly=True).fwd(vol))
+    V = _tilted_box(FLY_N, 4.2).cuda()
+    p = RayTraced(base, points=4, cut=V, on_the_fly=True)
+    before = p.fwd(V[..., None])
+    c = p.coarse(1)
+    x, y = vol * (V > 0)[..., None], torch.rand(sum(base.counts), 1, device='cuda', generator=g)
+    a, b = float((c.fwd(x).double() * y).sum()), float((x.double() * c.back(y)).sum())
+    assert abs(a - b) < FLY_TOL * abs(a)
+    assert 0 < (c.fwd(V[..., None]) - before).abs().max() < COARSE_VOXELS
+    assert torch.equal(p.fwd(V[..., None]), before)
+    stored = RayTraced(base, points=2)
+    assert stored.coarse(1) is stored
 
 
 def _tilted_box(n, half):
