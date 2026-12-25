@@ -42,6 +42,8 @@ CHUNK_TOL = 1e-10                        # ... and the chunked planes' agreement
 STENCIL_SHAPE = (5, 6, 7)                # the grid of the block gradient's check against the written-out stencil
 STENCIL_TOL = 1e-12                      # ... and their agreement (float64)
 STENCIL_APART = 1e-3                     # ... and the least distance from plain central differences on that grid
+LAYER_ANGLE = 0.3            # the beam's angle to a partly filled layer (rad)
+LAYER_TOL = 0.005            # the layer's path may miss its share of a full layer's path by this much
 
 
 def _blob(n=N, sigma=2.5, centre=(1.0, -0.5, 0.7)):
@@ -594,6 +596,23 @@ def _grouped(V, points=4, factor=2, **kw):
     base = DetectorSubRays.from_multi(MultiProjector(N, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES),
                                                          (((1, 2, 0), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES)], 1, None, False), factor)
     return RayTraced(base, points=points, cut=V, **kw)
+
+
+def test_paths_are_continuous_where_a_layer_empties_or_fills():
+    """The top layer of a flat slab adds nearly no path when it is nearly empty, half of a full layer's path when it is
+    half full, and nearly all of it when it is nearly full. LAYER_ANGLE turns the beam from the layer."""
+    n, lo, hi = 16, 4, 12
+
+    def path(fill):
+        c = torch.zeros(n, n, n, dtype=torch.float64)
+        c[lo:hi, lo:hi, lo:hi] = 1
+        c[lo:hi, hi, lo:hi] = fill
+        base = MultiProjector(n, [(((0, 1, 2), (1, 1, 1), (0., 0., 0.)), np.array([LAYER_ANGLE]))], 1, [0.], ror_mask=False)
+        return float(RayTraced(base, cut=c.float(), support=c > 0).fwd(c[..., None].float()).double().sum())
+    whole = path(1.0) - path(0.0)
+    near = 2 * raytrace.CUT_MIN                      # just inside the range of the fills that are cut
+    for fill in (near, 0.5, 1 - near):
+        assert abs((path(fill) - path(0.0)) / whole - fill) < LAYER_TOL, fill
 
 
 def test_grouped_rays_keep_the_mean_path_and_the_transmission():

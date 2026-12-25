@@ -34,6 +34,7 @@ CUT_FIT_RIDGE = 1e-12       # ... added to the diagonal of each 2 x 2 system
 CUT_FIT_CHUNK = 2 ** 18     # ... the most planes fitted at once (memory)
 CUT_TINY = 1e-300           # plane cuts: the smallest denominator in the cut volume's formula
 STRIP_MIN = 1e-4            # plane cuts: the least half width (in voxels) of a point ray's strip along a plane's normal
+STRIP_SPAN_MIN = 1e-9       # plane cuts: the least change of a strip's share across a voxel that voxel_share divides by
 GRID_TOL = 1e-6             # RayTraced: the largest distance (in spacings) of a point ray from an even detector grid
 BLOCKED = ('inner', '_pool', '_unpool')     # the wrapped projector's parts that RayTraced does not pass on
 BLOCK_SHIFTS = tuple(itertools.product(range(-(len(BLOCK_WEIGHTS) // 2), len(BLOCK_WEIGHTS) // 2 + 1), repeat=3))
@@ -243,6 +244,18 @@ def strip_share(s0, s1, h):
 def strip_slope(s0, s1, h):
     """Returns the derivative of strip_share with respect to the plane's offset."""
     return (_share(s0 - h, s1 - h) - _share(s0 + h, s1 + h)) / (2 * h)
+
+
+def voxel_share(s0, s1, h, off, nrm):
+    """Returns the share of each point ray's segment in a cut voxel that lies in the material, and the derivative of that
+    share with respect to the plane's offset. The share is 0 when the plane leaves the voxel empty and 1 when it leaves
+    the voxel full, and it changes continuously between them. s0, s1 and h are strip_share's. off holds the planes'
+    offsets, and nrm (..., 3) holds their unit normals."""
+    end = 0.5 * nrm.abs().sum(-1)                    # the voxel is empty at the offset -end and full at end
+    empty = strip_share(s0 + off + end, s1 + off + end, h)
+    full = strip_share(s0 + off - end, s1 + off - end, h)
+    span = (full - empty).clamp_min(STRIP_SPAN_MIN)
+    return ((strip_share(s0, s1, h) - empty) / span).clamp(0, 1), strip_slope(s0, s1, h) / span
 
 
 def _assemble(rows, cols, vals, shape, device):
@@ -775,8 +788,9 @@ class RayTraced:
                         s0 = ((base_pt + t0[c_, None] * Dt) * cutv[1][fc]).sum(-1) - cutv[2][fc]
                         s1 = ((base_pt + t1[c_, None] * Dt) * cutv[1][fc]).sum(-1) - cutv[2][fc]
                         chord, h = ln[c_], half[fc]
-                        ln[c_] = chord * strip_share(s0, s1, h) / cutv[3][fc]
-                        gain = chord * strip_slope(s0, s1, h)     # the length's change per unit of the plane's offset
+                        share, slope = voxel_share(s0, s1, h, cutv[2][fc], cutv[1][fc])
+                        ln[c_] = chord * share / cutv[3][fc]
+                        gain = chord * slope                      # the length's change per unit of the plane's offset
                 ray = self._group(s, v, k0, len(O), r, ln if self.cut is None else ln * fill[f])
                 if gain is not None and tangent:
                     add(diff, v, ray, r[c_], fc, gain / cutv[4][fc] - ln[c_])
