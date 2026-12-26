@@ -1614,7 +1614,7 @@ class Hybrid2:
         (edges, Kf) is sin(theta), and A (rows, degrees) holds each row's texture terms."""
         curves = self.mats[r]["k_deg"][:, :, None] * torch.stack([legendre_l(st, l) for l in TEXTURE_DEGREES[self.shape_model]])
         fac = A.to(self.dt) @ curves.to(self.dt).reshape(len(curves), -1)          # one product for all rays, edges and bins
-        return (1 + fac).clamp_min(CUBIC4_FLOOR).reshape(A.shape[0], *st.shape)
+        return fac.add_(1).clamp_min_(CUBIC4_FLOOR).reshape(A.shape[0], *st.shape)     # in place: it is the pass's largest array
 
     def floor_rays(self, r, A):
         """Returns a bool tensor (Pc,) for the texture terms A (Pc,) of material r. It is True for each ray whose cubic4
