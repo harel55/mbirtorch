@@ -29,6 +29,7 @@ TRACE_CHUNK = 2 ** 26       # RayTraced: the most plane crossings traced at once
 PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this counts as zero
 CUT_MIN = 1e-4              # plane cuts: a voxel is cut when its volume fraction lies between this and 1 minus this, ...
 CUT_GRAD_MIN = 1e-3         # ... and when the volume fractions' gradient there is at least this long
+BOUNDARY_LEVEL = 0.5        # boundary_voxels: the volume fraction that lies between those of a boundary voxel's block
 BLOCK_WEIGHTS = (1.0, 2.0, 1.0)     # plane cuts: the gradient's weights across each other axis of a voxel's block
 CUT_POLISH = 2              # plane cuts: Newton steps that refine each plane's position after its closed form
 CUT_SLOPE_MIN = 1e-12       # ... and the least slope of the cut volume that such a step divides by
@@ -254,6 +255,15 @@ def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
     return mask, nrm, plane_offsets(nrm, Vd[mask])
 
 
+def boundary_voxels(V):
+    """Returns the voxels (n, n, n) at the material's boundary in the volume fractions V (n, n, n). The block of voxels around
+    such a voxel holds volume fractions of at least BOUNDARY_LEVEL and volume fractions below it."""
+    f, k = V[None, None], len(BLOCK_WEIGHTS)
+    top = torch.nn.functional.max_pool3d(f, k, stride=1, padding=k // 2)[0, 0]
+    bottom = -torch.nn.functional.max_pool3d(-f, k, stride=1, padding=k // 2)[0, 0]
+    return (top >= BOUNDARY_LEVEL) & (bottom < BOUNDARY_LEVEL)
+
+
 def cut_area(nrm, off):
     """Returns the area (in voxel faces) of each plane inside its voxel, for the unit normals nrm (..., 3) and the
     offsets off (...) that plane_cuts gives. It is also the derivative of the voxel's volume fraction with respect to
@@ -410,6 +420,16 @@ def _cells(mp, g, sub_rays, points):
     return (r.ravel() * g + g / 2) * w - half, (c.ravel() * g + g / 2) * w - half, g * w, points * g
 
 
+class _Grouped:
+    """Holds a projector's groups of point rays (group_paths), for a copy whose rays join the same point rays."""
+
+    def __init__(self, groups):
+        self._groups = groups
+
+    def _entry(self, s, device):
+        """The groups are already there, so no matrices are built."""
+
+
 class RayTraced:
     """The projections of a MultiProjector, a DetectorSubRays or a FineProjector (base), computed by rays traced
     exactly through the voxels, taken as cubes. The rays, their order and their units are those of base. Each ray is
@@ -442,15 +462,24 @@ class RayTraced:
     paths should not join a short path and a long one, as neighbours do at a face almost parallel to the beam. The
     copies that moved() makes join the same point rays. It takes one material, and it does not work with on_the_fly.
 
+    slope_fill: a number between CUT_MIN and 1/2, or None. A boundary voxel (boundary_voxels) that is empty or full has no
+    plane, and a small change of its volume fraction gives it one. With slope_fill, tangent() takes the mean change of such a
+    voxel's rays while its volume fraction moves by slope_fill from empty or full, with the plane that its neighbours give it.
+    Without it, tangent() spreads the change evenly over the voxel. Use a value about as large as a fit's steps of these
+    volume fractions, because their rays change unevenly near empty and full. even: a mask (n, n, n) of the voxels that keep
+    the even change, such as those that hold more material than a full voxel. The copies that moved() makes have no slope_fill.
+
     with_tangent: with a cut, the matrices of tangent() are built in the same tracing as the projection's. Without it,
     tangent() builds them at its first use, and that tracing also builds the projection's matrices again."""
 
     traced = True
 
     def __init__(self, base, points=POINTS, cut=None, support=None, move=(0.0, 0.0, 0.0), with_tangent=False,
-                 on_the_fly=False, group_paths=False):
+                 on_the_fly=False, group_paths=False, slope_fill=None, even=None):
         if active():
             raise NotImplementedError('RayTraced does not split its rays over processes')
+        if slope_fill is not None and not CUT_MIN < slope_fill < 0.5:
+            raise ValueError(f'RayTraced: slope_fill must lie between {CUT_MIN} and 0.5, not {slope_fill}')
         mp, g, sub_rays, scale = _layout(base)
         if mp.ror_mask:
             raise ValueError('RayTraced needs a projector with ror_mask False')
@@ -465,6 +494,8 @@ class RayTraced:
             support = cut > 0
         self.cut = cut
         self.support = None if support is None else torch.as_tensor(support).detach().reshape(n, n, n).bool()
+        self.slope_fill = slope_fill
+        self.even = None if even is None else torch.as_tensor(even).detach().reshape(n, n, n).bool()
         self.Q = base.Q
         views = [p.V for _, p in mp.parts]
         if list(base.counts) != [v * self.rays_per_view for v in views]:
@@ -501,7 +532,7 @@ class RayTraced:
         if base is self.base:
             return self
         return RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
-                         self.on_the_fly, self.group_paths)
+                         self.on_the_fly, self.group_paths, self.slope_fill, self.even)
 
     def with_q(self, Q):
         """Returns this projector for Q stacked volumes. The copy shares the matrices."""
@@ -542,7 +573,8 @@ class RayTraced:
         plane's normal is held in this derivative. Use it for a fit's gradient with respect to the volume fractions.
         An uncut voxel's entries are the projection's. A cut voxel's entry for a ray is the mean over the ray's point
         rays of the change of each point ray's length on the material side per unit change of the voxel's volume
-        fraction. Without a cut, it returns this projector. The copy shares the matrices."""
+        fraction. slope_fill changes the entries of the boundary's empty and full voxels. Without a cut, it returns this
+        projector. The copy shares the matrices."""
         if self.cut is None:
             return self
         other = object.__new__(RayTraced)
@@ -852,6 +884,34 @@ class RayTraced:
             return A, At, None, None
         return (A, At) + _assemble(*diff, shape, device)
 
+    def _with_edges(self, s, device, D, Dt):
+        """Returns D and D^T of series s with the entries that slope_fill gives the boundary's empty and full voxels."""
+        fill, cut = self.slope_fill, self.cut.to(device, torch.float64)
+        empty, full = cut <= CUT_MIN, cut >= 1 - CUT_MIN
+        mask = boundary_voxels(cut) & (empty | full) & (block_gradient(cut).norm(dim=-1) >= CUT_GRAD_MIN)
+        if self.even is not None:
+            mask = mask & ~self.even.to(device)
+        if not bool(mask.any()):
+            return D, Dt
+        nrm = plane_normals(cut, mask)
+        moved = torch.where(mask, torch.where(empty, fill, 1 - fill), cut)
+        q = object.__new__(RayTraced)                      # the same rays with planes in those voxels alone
+        q.__dict__.update(self.__dict__)
+        q.cut, q._mats, q.slope_fill = moved, {}, None
+        q.on_the_fly = True                                # _build then returns the entries minus the whole voxels'
+        q._planes = {str(torch.device(device)): (torch.nonzero(mask.reshape(-1))[:, 0], nrm, plane_offsets(nrm, moved[mask]))}
+        q._leader = _Grouped((self._leader or self)._groups) if self.group_paths else None
+        E, Et = q._build(s, device)[:2]
+        # The entries are lengths per unit volume fraction. An empty voxel gains fill of them. A full voxel loses the difference
+        # between its whole lengths and 1 - fill of them.
+        scale = torch.where(empty.reshape(-1), 1.0, -(1 - fill) / fill).to(torch.float32)
+        cols = self._columns(device)
+        scale = scale if cols is None else scale[cols]
+        row = torch.repeat_interleave(torch.arange(Et.shape[0], device=device), Et.crow_indices().diff().long())
+        E = _csr(E.crow_indices(), E.col_indices(), E.values() * scale[E.col_indices().long()], E.shape)
+        Et = _csr(Et.crow_indices(), Et.col_indices(), Et.values() * scale[row], Et.shape)
+        return D + E, Dt + Et
+
     def _compiled(self, device):
         """Returns whether _build may take the compiled tracer (triton_raytrace.pieces), which needs a CUDA device and Triton."""
         if torch.device(device).type != 'cuda':
@@ -915,7 +975,10 @@ class RayTraced:
         geo = self._series_geometry(s)
         hit = self._mats.get(s)
         if hit is None or hit[0] != geo or (self._tangent and hit[3] is None):
-            hit = (geo,) + self._build(s, device, self.with_tangent or self._tangent)
+            hit = self._build(s, device, self.with_tangent or self._tangent)
+            if self.slope_fill is not None and hit[2] is not None:
+                hit = hit[:2] + self._with_edges(s, device, *hit[2:])
+            hit = (geo,) + hit
             self._mats[s] = hit
         dev = torch.device(device)
         if hit[1].device != dev:

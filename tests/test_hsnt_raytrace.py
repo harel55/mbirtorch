@@ -29,6 +29,8 @@ SLOPE_STEP = 1e-6                        # the finite differences' step in alpha
 SLOPE_TOL = 1e-5                         # ... and their accuracy
 TANGENT_STEP = 1e-4                      # the finite differences' step in a voxel's fraction that check the tangent
 TANGENT_TOL = 1e-2                       # ... and their accuracy, relative to the largest entry (the rays are float32)
+SLOPE_FILL = 0.05            # the change of a volume fraction over which slope_fill's tests average
+SLOPE_FILL_TOL = 0.05        # ... and the largest relative error of the rays there
 PLANES = 40                              # exact planes that check the plane cuts' normals
 PLANE_CUTS_MIN = 50                      # ... the fewest cut voxels per plane, on average, that the check must see
 NORMAL_MAX_DEG = 1e-4                    # ... the normals' largest error inside the grid (measured 1.5e-6)
@@ -457,6 +459,63 @@ def test_tangent_is_the_derivative_of_the_cut_rays(w, a):
     big = float(tan.abs().max())
     assert big > 0 and int((tan != 0).sum()) > 10
     assert float((tan - fd).abs().max()) < TANGENT_TOL * big
+
+
+def _block_fractions(n):
+    """Volume fractions (n, n, n) of a full block whose faces lie on the voxels' faces, so that no voxel has a plane."""
+    V = torch.zeros(n, n, n)
+    V[3:n - 3, 3:n - 3, 3:n - 3] = 1.0
+    return V
+
+
+@pytest.mark.parametrize('j,sign', [((2, 6, 6), 1), ((3, 6, 6), -1)])
+def test_slope_fill_is_the_mean_change_from_empty_and_from_full(j, sign):
+    """The tangent's rays of a change by slope_fill are the change of the rays with the cut made again. The even change is not."""
+    V = _block_fractions(N)
+    base = MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False)
+    seen = torch.ones_like(V).bool()
+    d = torch.zeros_like(V)
+    d[j] = sign * SLOPE_FILL
+    rays = lambda x: RayTraced(base, points=3, cut=x, support=seen).fwd(x[..., None])                     # noqa: E731
+    p = RayTraced(base, points=3, cut=V, support=seen, with_tangent=True, slope_fill=SLOPE_FILL)
+    true, said, even = rays(V + d) - rays(V), p.tangent().fwd(d[..., None]), p.fwd(d[..., None])
+    assert float((true - said).norm()) < SLOPE_FILL_TOL * float(true.norm())
+    assert float((true - even).norm()) > 4 * SLOPE_FILL_TOL * float(true.norm())
+    kept = RayTraced(base, points=3, cut=V, support=seen, with_tangent=True, slope_fill=SLOPE_FILL, even=d != 0)
+    assert torch.allclose(kept.tangent().fwd(d[..., None]), even)
+
+
+@pytest.mark.parametrize('group', [False, True])
+def test_slope_fill_keeps_the_projection_and_the_adjoint(group):
+    torch.manual_seed(6)
+    V = _block_fractions(N)
+    base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False, 2, sub_rays=group)
+    kw = dict(points=2, cut=V, support=torch.ones_like(V).bool(), with_tangent=True, group_paths=group)
+    p, q = RayTraced(base, slope_fill=SLOPE_FILL, **kw), RayTraced(base, **kw)
+    x, y = torch.randn(N, N, N, 1), torch.randn(sum(base.counts), 1)
+    assert torch.equal(p.fwd(x), q.fwd(x))
+    t = p.tangent()
+    assert not torch.allclose(t.fwd(x), q.tangent().fwd(x))
+    assert float((t.fwd(x) * y).double().sum()) == pytest.approx(float((x * t.back(y)).double().sum()), rel=1e-4)
+    assert p.moved((0.5, 0.0, 0.0), cut=V).slope_fill is None and p.with_q(2).slope_fill == SLOPE_FILL
+
+
+@pytest.mark.parametrize('fill', [0.0, 0.5])
+def test_slope_fill_must_leave_room_for_a_plane(fill):
+    base = MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False)
+    with pytest.raises(ValueError, match='slope_fill'):
+        RayTraced(base, cut=_block_fractions(N), slope_fill=fill)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='on_the_fly needs a CUDA device')
+def test_slope_fill_on_the_fly_matches_the_stored_matrices():
+    torch.manual_seed(7)
+    V = _block_fractions(N).cuda()
+    base = MultiProjector(N, [(m, ANGLES) for m in MOUNTS], 1, OFFSETS, False)
+    kw = dict(points=2, cut=V, support=torch.ones_like(V).bool(), with_tangent=True, slope_fill=SLOPE_FILL)
+    p, q = RayTraced(base, **kw).tangent(), RayTraced(base, on_the_fly=True, **kw).tangent()
+    x, y = torch.randn(N, N, N, 1, device='cuda'), torch.randn(sum(base.counts), 1, device='cuda')
+    assert torch.allclose(p.fwd(x), q.fwd(x), atol=1e-4) and torch.allclose(p.back(y), q.back(y), atol=1e-4)
 
 
 def test_tangent_adjoint_and_builds():
