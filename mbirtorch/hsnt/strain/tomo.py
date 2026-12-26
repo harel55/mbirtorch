@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from ...multiaxis_parallel import MultiAxisParallelModel
-from .model import (LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys,
+from .model import (GRAPH_CHUNK, LEGENDRE_DEGREE, T_STORAGE_AUTO, Hybrid2, FitB, ls_init_material, resolve_t_storage, _Keys,
                     table_outside_heights)
 from .model import pinned_empty
 from .model import CUBIC4_COEFFS, VIEW_TEXTURES, TEXTURE_COEFFS, HIGH_TEXTURES, _warn_once, texture_blocks
@@ -1651,7 +1651,7 @@ class TomoFit:
         B = torch.zeros(P, nt * no, nt * no, device=self.V.device, dtype=self.V.dtype)    # sum_k w d_r d_r' per ray
         # With lean_passes, this pass also sums the data loss, as data_loss would, so texture_step's obj0 costs no pass.
         devs = [] if self.lean_passes else None
-        for sl in fit.chunks():
+        for sl in fit.chunks(GRAPH_CHUNK):
             m, E, n_, beta, s_ = fit.mean(sl, cache=cache)
             mm = m.clamp_min(1e-12); T = fit.T_chunk(sl)
             if devs is not None:

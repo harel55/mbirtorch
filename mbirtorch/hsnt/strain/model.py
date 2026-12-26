@@ -336,6 +336,9 @@ GLOBAL_CHUNK_MIN = 64
 # A chunk also holds fewer rays when its Jacobian, one column per free global parameter over the fine and the data
 # bins, would pass GLOBAL_JAC_GB. Per-view parameters (the detector gain) make the columns many at full resolution.
 GLOBAL_JAC_GB = 4
+# GRAPH_CHUNK is the most rays at once in a pass that keeps derivatives for every ray, edge and fine bin: the global gradient by
+# automatic differentiation and the texture step's system.
+GRAPH_CHUNK = 8192
 MODEL_FLOOR = 1e-12              # The global Fisher passes clamp the model from below at this value.
 P4_MIN = -3.0 / 7.0                # the smallest value of the Legendre polynomial P4 (at x^2 = 3/7)
 CUBIC4_FLOOR = 0.05              # cubic4: the smallest texture factor (a truncated expansion can go negative)
@@ -2978,9 +2981,12 @@ class FitB:
         k3 = getattr(self, "eps_k3", None)
         return self.eps_sd[sl] if k3 is None else (self.eps_sd[sl], k3[sl])
 
-    def chunks(self):
+    def chunks(self, most=None):
+        """Returns the slices of the rays that a pass takes one after the other, of chunk rays each. most limits a slice's rays, for a pass
+        that needs more memory for each ray (GRAPH_CHUNK)."""
         P, G = self.P, getattr(self, "group", 1)
-        c = max(G, self.chunk // G * G)            # whole detector pixels
+        size = self.chunk if most is None else min(self.chunk, most)
+        c = max(G, size // G * G)                  # whole detector pixels
         return [slice(i, min(i + c, P)) for i in range(0, P, c)]
 
     def _chunk_total(self, t):
@@ -4316,7 +4322,7 @@ class FitB:
             band = band.detach().requires_grad_(True)
             d_band = torch.zeros(band.shape, device=band.device, dtype=torch.float64)
         grad = torch.zeros_like(self.g); dev = 0.0
-        for sl, count in ([(c, None) for c in self.chunks()] if rays is None else rays):
+        for sl, count in ([(c, None) for c in self.chunks(GRAPH_CHUNK)] if rays is None else rays):
             cache = (M.spectra(gp).to(M.dt), band, M.kappa(gp).to(M.dt))
             m = self.mean(sl, g=gp, cache=cache)[0]
             dv = self.deviance_terms(sl, m, self.T_chunk(sl))
