@@ -198,6 +198,15 @@ def fit_normals(block, inside, start):
     return nrm
 
 
+def plane_normals(Vd, mask, g=None):
+    """Returns the outward unit normals (k, 3) that plane_cuts gives the k voxels of mask (n, n, n) in the float64 volume
+    fractions Vd (n, n, n). g is block_gradient of Vd, when the caller has it. Use it when only some planes are needed."""
+    nrm = _unit(-(block_gradient(Vd) if g is None else g)[mask])
+    block, inside = block_values(Vd, mask)
+    return torch.cat([fit_normals(block[i:i + CUT_FIT_CHUNK], inside[i:i + CUT_FIT_CHUNK], nrm[i:i + CUT_FIT_CHUNK])
+                      for i in range(0, len(nrm), CUT_FIT_CHUNK)] or [nrm])
+
+
 def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
     """Returns the planes that cut the partly filled voxels of the volume fractions V (n, n, n). It returns a mask
     (n, n, n) of the cut voxels (cut_mask), their outward unit normals (cut voxels, 3) and their offsets (cut voxels,).
@@ -207,10 +216,7 @@ def plane_cuts(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
     exact plane's volume fractions lie on it. The search starts from the direction down block_gradient."""
     Vd = V.detach().to(torch.float64)
     mask, g = _cut_voxels(Vd, cut_min, grad_min)
-    nrm = _unit(-g[mask])
-    block, inside = block_values(Vd, mask)
-    nrm = torch.cat([fit_normals(block[i:i + CUT_FIT_CHUNK], inside[i:i + CUT_FIT_CHUNK], nrm[i:i + CUT_FIT_CHUNK])
-                     for i in range(0, len(nrm), CUT_FIT_CHUNK)] or [nrm])
+    nrm = plane_normals(Vd, mask, g)
     return mask, nrm, plane_offsets(nrm, Vd[mask])
 
 
