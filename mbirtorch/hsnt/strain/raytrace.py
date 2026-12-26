@@ -26,7 +26,8 @@ PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this c
 CUT_MIN = 1e-4              # plane cuts: a voxel is cut when its volume fraction lies between this and 1 minus this, ...
 CUT_GRAD_MIN = 1e-3         # ... and when the volume fractions' gradient there is at least this long
 BLOCK_WEIGHTS = (1.0, 2.0, 1.0)     # plane cuts: the gradient's weights across each other axis of a voxel's block
-CUT_BISECT = 60             # plane cuts: bisection steps for each plane's position
+CUT_POLISH = 2              # plane cuts: Newton steps that refine each plane's position after its closed form
+CUT_SLOPE_MIN = 1e-12       # ... and the least slope of the cut volume that such a step divides by
 CUT_FIT_ITERS = 3           # plane cuts: Gauss-Newton iterations of each plane's normal
 CUT_FIT_STEP = 1e-4         # ... the finite-difference step along each of the normal's two tangent directions
 CUT_FIT_HALVINGS = 6        # ... the most halvings of an iteration's step
@@ -126,12 +127,40 @@ def plane_offsets(nrm, frac):
     fractions frac (k,) of their voxels. The offsets are those of plane_cuts."""
     s = nrm.abs().sum(-1)
     m = nrm.abs() / s[:, None]                     # the cube's corners turned so that every entry of m is positive
-    lo, hi = torch.zeros_like(frac), torch.ones_like(frac)
-    for _ in range(CUT_BISECT):
-        mid = 0.5 * (lo + hi)
-        below = cut_volume(m, mid) < frac
-        lo, hi = torch.where(below, mid, lo), torch.where(below, hi, mid)
-    return (0.5 * (lo + hi) - 0.5) * s
+    alpha = cut_alpha(m, frac)
+    for _ in range(CUT_POLISH):
+        alpha = (alpha - (cut_volume(m, alpha) - frac) / cut_slope(m, alpha).clamp_min(CUT_SLOPE_MIN)).clamp(0, 1)
+    return (alpha - 0.5) * s
+
+
+def cut_alpha(m, frac):
+    """Returns the alpha (...) at which cut_volume(m, alpha) is frac (...), for m (..., 3) as cut_volume takes it. The
+    formula is that of Scardovelli and Zaleski (2000), and rounding leaves an error of about the square root of the
+    machine precision where two entries of m are small."""
+    m1, m2, m3 = torch.sort(m, -1)[0].unbind(-1)
+    m12, d123 = m1 + m2, 6 * m1 * m2 * m3
+    v = torch.minimum(frac, 1 - frac)                        # the volume is symmetric about alpha = 1/2
+    above = m3 < m12
+    v1 = m1 * m1 / (6 * m2 * m3).clamp_min(CUT_TINY)         # the volumes at alpha = m1, m2 and min(m1 + m2, m3)
+    v2 = v1 + (m2 - m1) / (2 * m3)
+    v3 = torch.where(above, (m3 * m3 * (3 * m12 - m3) + m1 * m1 * (m1 - 3 * m3) + m2 * m2 * (m2 - 3 * m3))
+                     / d123.clamp_min(CUT_TINY), m12 / (2 * m3))
+
+    def root(b2, b1, b0):                                    # the middle root of x^3 + b2 x^2 + b1 x + b0
+        p = (b2 * b2 / 9 - b1 / 3).clamp_min(CUT_TINY)
+        q = (b1 * b2 - 3 * b0) / 6 - b2 ** 3 / 27
+        turn = torch.acos((q / p ** 1.5).clamp(-1, 1)) / 3
+        return p.sqrt() * (math.sqrt(3) * torch.sin(turn) - torch.cos(turn)) - b2 / 3
+    a1 = (d123 * v) ** (1 / 3)
+    a2 = 0.5 * (m1 + (m1 * m1 + 8 * m2 * m3 * (v - v1)).clamp_min(0).sqrt())
+    a3 = root(-3 * m12, 3 * (m1 * m1 + m2 * m2), d123 * v - m1 ** 3 - m2 ** 3)
+    a4 = root(torch.full_like(v, -1.5), 1.5 * (m1 * m1 + m2 * m2 + m3 * m3),
+              0.5 * (d123 * v - m1 ** 3 - m2 ** 3 - m3 ** 3))
+    within = lambda a, lo, hi: torch.minimum(torch.maximum(a, lo), hi)      # each piece of the volume holds in its range alone
+    a = torch.where(v < v1, a1, torch.where(v < v2, within(a2, m1, m2), torch.where(
+        v < v3, within(a3, m2, torch.minimum(m12, m3)),
+        torch.where(above, within(a4, m3, torch.full_like(v, 0.5)), m3 * v + m12 / 2))))
+    return torch.where(frac > 0.5, 1 - a, a)
 
 
 def block_fractions(nrm, off):

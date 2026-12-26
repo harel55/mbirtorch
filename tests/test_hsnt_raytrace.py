@@ -171,6 +171,22 @@ def test_plane_offsets_hold_the_fractions():
     assert torch.allclose(cut_volume(nrm.abs() / s[:, None], off / s + 0.5), frac, atol=BLOCK_TOL)
 
 
+@pytest.mark.parametrize('small', [1.0, 1e-3, 1e-9, 0.0])
+def test_plane_offsets_at_faces_and_edges(small):
+    """plane_offsets holds the volume fractions of planes whose normals lie near a face (one small entry) or near an axis
+    (two small entries), from nearly empty to nearly full."""
+    g = torch.Generator().manual_seed(0)
+    nrm = torch.rand(4000, 3, dtype=torch.float64, generator=g) + 0.01
+    nrm[:2000, 0] *= small
+    nrm[2000:, :2] *= small
+    nrm = nrm / nrm.norm(dim=1, keepdim=True)
+    frac = 10 ** (-4 * torch.rand(4000, dtype=torch.float64, generator=g))
+    frac[::2] = 1 - frac[::2]
+    s = nrm.abs().sum(-1)
+    got = cut_volume(nrm.abs() / s[:, None], plane_offsets(nrm, frac) / s + 0.5)
+    assert float((got - frac).abs().max()) < 1e-9
+
+
 def test_cut_mask_is_the_mask_of_plane_cuts():
     V = _sphere_fractions(N, 3.7)
     assert torch.equal(cut_mask(V), plane_cuts(V)[0])
