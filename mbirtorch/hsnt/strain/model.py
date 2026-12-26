@@ -1612,11 +1612,9 @@ class Hybrid2:
         """Returns material r's texture factor (rows, edges, Kf) under shape_model 'cubic468' or 'cubic46810' in the
         model's dtype: 1 + the sum over degrees l of k_l(hkl) P_l(sin theta) A_l, held at CUBIC4_FLOOR or above. st
         (edges, Kf) is sin(theta), and A (rows, degrees) holds each row's texture terms."""
-        kd = self.mats[r]["k_deg"]
-        fac = 1.0
-        for i, l in enumerate(TEXTURE_DEGREES[self.shape_model]):
-            fac = fac + kd[i][None, :, None] * legendre_l(st, l)[None] * A[:, i, None, None]
-        return fac.clamp_min(CUBIC4_FLOOR).to(self.dt)
+        curves = self.mats[r]["k_deg"][:, :, None] * torch.stack([legendre_l(st, l) for l in TEXTURE_DEGREES[self.shape_model]])
+        fac = A.to(self.dt) @ curves.to(self.dt).reshape(len(curves), -1)          # one product for all rays, edges and bins
+        return (1 + fac).clamp_min(CUBIC4_FLOOR).reshape(A.shape[0], *st.shape)
 
     def floor_rays(self, r, A):
         """Returns a bool tensor (Pc,) for the texture terms A (Pc,) of material r. It is True for each ray whose cubic4
@@ -1624,10 +1622,14 @@ class Hybrid2:
         if A.dim() == 2 and self.shape_model in HIGH_TEXTURES:
             # degrees 4 to 10: the factor's smallest value on a grid of sin(theta), less a margin for its slope between
             # grid points (rays near the floor take the sum over every bin, which is exact)
-            xs = torch.linspace(0, 1, FLOOR_GRID, dtype=torch.float64, device=A.device)
-            P = torch.stack([legendre_l(xs, l) for l in TEXTURE_DEGREES[self.shape_model]])        # (degrees, grid)
             kA = self.mats[r]["k_deg"].T[None] * A.detach()[:, None, :]                         # (Pc, edges, degrees)
-            return ((1 + kA @ P).amin(-1) <= CUBIC4_FLOOR + FLOOR_GRID_MARGIN).any(1)
+            near = (1 - kA.abs().sum(-1) <= CUBIC4_FLOOR + FLOOR_GRID_MARGIN).any(1)      # |P_l| <= 1, so no other ray can reach it
+            maybe = torch.nonzero(near)[:, 0]
+            if len(maybe):
+                xs = torch.linspace(0, 1, FLOOR_GRID, dtype=torch.float64, device=A.device)
+                P = torch.stack([legendre_l(xs, l) for l in TEXTURE_DEGREES[self.shape_model]])    # (degrees, grid)
+                near[maybe] = ((1 + kA[maybe] @ P).amin(-1) <= CUBIC4_FLOOR + FLOOR_GRID_MARGIN).any(1)
+            return near
         if A.dim() == 2:                       # cubic46: the degree-4 and degree-6 terms (Pc, 2)
             a = (self.mats[r]["k4"][None, :] * A[:, :1]).detach(); b = (self.mats[r]["k6"][None, :] * A[:, 1:]).detach()
             return (cubic46_min(a, b) <= CUBIC4_FLOOR).any(1)
