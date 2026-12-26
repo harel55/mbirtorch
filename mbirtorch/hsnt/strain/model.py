@@ -805,6 +805,28 @@ def edge_step(off, hf, width=None, where=False, skew=None):
     return sharp.index_put((near,), val)
 
 
+def _assemble_edges(base, shift, ee, width, skew, t, x2, hf):
+    """Returns Hybrid2.edge_terms from the edges' offsets base (n_e, Kf) and shifts (Pc, n_e), the dilated edges ee, their spreads
+    width and third cumulants skew (Pc, n_e; None for none), the edges' slopes t (n_e,) and x2 (Kf,). One function without data-dependent
+    sizes, so that torch.compile can fuse its passes over the (rays x edges x bins) arrays."""
+    off = base[None] + shift[:, :, None]
+    step = edge_step(off, hf, width[:, :, None], where=True, skew=None if skew is None else skew[:, :, None])
+    return x2 * step * (1 - t[None, :, None] * (off - 0.5 * hf) / ee[:, :, None])
+
+
+_edges_compiled = None
+
+
+def _edge_assembler(on_cuda):
+    """The compiled _assemble_edges on a GPU when WINDOW_COMPILE is set (compiled once, for any size), else the plain function."""
+    global _edges_compiled
+    if not (on_cuda and WINDOW_COMPILE):
+        return _assemble_edges
+    if _edges_compiled is None:
+        _edges_compiled = torch.compile(_assemble_edges, dynamic=True)
+    return _edges_compiled
+
+
 def edge_step_slopes(off, hf, width=None, where=False, skew=None):
     """The derivatives of edge_step(off, hf, width) with respect to off and to width, as edge_step evaluates it (the
     sharp step's slope 1 / hf inside the bin, the spread step's within EDGE_SPREAD_REACH widths of the edge). The
@@ -2059,22 +2081,28 @@ class Hybrid2:
             a = g[sl["a"]]; t = g[sl["t"][0]:sl["t"][1]].to(dt)
             x = (self.lamf / self.lam_ref).to(dt)
             e_r, af = self._lattice_strain(r, eps)
-            off, ee = self._edge_offsets(2.0 * a / torch.sqrt(m["ns"]), e_r)
+            base, shift, ee = self._offset_parts(2.0 * a / torch.sqrt(m["ns"]), e_r)
             width, skew = self._edge_spread(r, ee, af, sd)
-            step = edge_step(off, self.hf, None if width is None else width[:, :, None],
-                             skew=None if skew is None else skew[:, :, None])
-            shape = 1 - t[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None]
-            return x * x * step * shape
+            if width is None:
+                off = base[None] + shift[:, :, None]
+                return x * x * edge_step(off, self.hf) * (1 - t[None, :, None] * (off - 0.5 * self.hf) / ee[:, :, None])
+            return _edge_assembler(ee.is_cuda)(base, shift, ee, width, skew, t, x * x, self.hf)
 
     def _edge_offsets(self, e, eps):
         """For edges e (n_e,) under per-pixel dilations eps (Pc, 1): each dilated edge's position less each fine bin's
         lower end, (Pc, n_e, Kf), and the dilated edges (Pc, n_e), in the model's dtype. The edge-to-bin offsets
         and the dilation's shift are formed in float64 and added in the model's dtype: near an edge both are small, so
         float32 keeps their precision where the difference of two wavelengths near 4 A would lose it."""
+        base, shift, ee = self._offset_parts(e, eps)
+        return base[None] + shift[:, :, None], ee
+
+    def _offset_parts(self, e, eps):
+        """Returns _edge_offsets' two addends, the undilated edges' offsets (n_e, Kf) and the dilations' shifts (Pc, n_e), and the
+        dilated edges (Pc, n_e)."""
         dt = self.dt
         base = (e[:, None] - self.lamf[None, :] + 0.5 * self.hf).to(dt)               # (n_e, Kf)
         shift = (e[None, :] * eps.double()).to(dt)                                    # (Pc, n_e)
-        return base[None] + shift[:, :, None], (e[None, :] * (1 + eps.double())).to(dt)
+        return base, shift, (e[None, :] * (1 + eps.double())).to(dt)
 
     def linked_shape(self, lam, edge, h, mult, xp):
         """Per-reflection shape factor below each edge from a few shared parameters (shapes broadcast; lam the
