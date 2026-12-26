@@ -21,7 +21,7 @@ from .tomo import DetectorSubRays, FineProjector, MultiProjector, _geometry_key
 
 POINTS = 4                  # RayTraced: point rays per ray along each detector axis
 KERNEL_Q = 4                # RayTraced: the most volumes that one on-the-fly projection takes
-TRACE_CHUNK = 2 ** 24       # RayTraced: the most plane crossings traced at once (memory)
+TRACE_CHUNK = 2 ** 26       # RayTraced: the most plane crossings traced at once (memory)
 PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this counts as zero
 CUT_MIN = 1e-4              # plane cuts: a voxel is cut when its volume fraction lies between this and 1 minus this, ...
 CUT_GRAD_MIN = 1e-3         # ... and when the volume fractions' gradient there is at least this long
