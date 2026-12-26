@@ -22,7 +22,7 @@ from .tomo import DetectorSubRays, FineProjector, MultiProjector, _geometry_key
 
 POINTS = 4                  # RayTraced: point rays per ray along each detector axis
 KERNEL_Q = 4                # RayTraced: the most volumes that one on-the-fly projection takes
-PIECES_AT_ONCE = 2 ** 25     # RayTraced: about how many pieces the compiled tracer lists at once (memory)
+PIECES_AT_ONCE = 2 ** 26     # RayTraced: about how many pieces the compiled tracer lists at once (memory)
 PIECE_BYTES = 150            # ... and about how many bytes of memory each piece takes there
 TRACE_CHUNK = 2 ** 26       # RayTraced: the most plane crossings traced at once (memory)
 PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this counts as zero
