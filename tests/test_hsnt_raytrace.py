@@ -42,6 +42,7 @@ CHUNK_TOL = 1e-10                        # ... and the chunked planes' agreement
 STENCIL_SHAPE = (5, 6, 7)                # the grid of the block gradient's check against the written-out stencil
 STENCIL_TOL = 1e-12                      # ... and their agreement (float64)
 STENCIL_APART = 1e-3                     # ... and the least distance from plain central differences on that grid
+COMPILED_TOL = 1e-6          # the compiled tracer's entries against the others (voxels, float32)
 LAYER_ANGLE = 0.3            # the beam's angle to a partly filled layer (rad)
 LAYER_TOL = 0.005            # the layer's path may miss its share of a full layer's path by this much
 
@@ -612,6 +613,31 @@ def _grouped(V, points=4, factor=2, **kw):
     base = DetectorSubRays.from_multi(MultiProjector(N, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES),
                                                          (((1, 2, 0), (1, 1, 1), (0.0, 0.0, 0.0)), ANGLES)], 1, None, False), factor)
     return RayTraced(base, points=points, cut=V, **kw)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled tracer needs a GPU')
+@pytest.mark.parametrize('with_cut', [False, True])
+def test_the_compiled_tracer_builds_the_same_matrices(with_cut, monkeypatch):
+    """The matrices from triton_raytrace.pieces have the entries of those traced view by view, with and without a cut, and group_paths
+    joins the same point rays. The series' mount is turned, so that no ray runs along a face."""
+    pytest.importorskip('triton')
+    n, dev = 20, torch.device('cuda')
+    x = torch.arange(n, dtype=torch.float64) - (n - 1) / 2
+    r = torch.stack(torch.meshgrid(x, x, x, indexing='ij')).norm(dim=0)
+    cut = (7.3 - r).clamp(-0.5, 0.5) + 0.5
+    base = DetectorSubRays(n, [(((0, 1, 2), (1, 1, 1), (0.1, -0.2, 0.05), (1.0, -0.7, 0.5)), np.array([0.1, 0.9, 2.0]))], 1, [0.1], False, 2,
+                           sub_rays=True)
+    kw = dict(cut=cut.float(), with_tangent=True) if with_cut else dict(support=cut > 0)
+    one, two = (RayTraced(base, group_paths=True, **kw) for _ in range(2))
+    a = one._entry(0, dev)
+    monkeypatch.setattr(RayTraced, '_compiled', lambda self, device: False)
+    b = two._entry(0, dev)
+    assert all(torch.equal(one._groups[k], two._groups[k]) for k in two._groups)
+    for p, q in zip(a, b):
+        assert (p is None) == (q is None)
+        if p is not None:
+            assert torch.equal(p.col_indices(), q.col_indices()) and torch.equal(p.crow_indices(), q.crow_indices())
+            assert float((p.values() - q.values()).abs().max()) < COMPILED_TOL
 
 
 def test_paths_are_continuous_where_a_layer_empties_or_fills():

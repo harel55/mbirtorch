@@ -17,10 +17,13 @@ import torch
 
 from ._dist import active
 from .geometry import rotation_matrix
+from .memory import chunk_items
 from .tomo import DetectorSubRays, FineProjector, MultiProjector, _geometry_key
 
 POINTS = 4                  # RayTraced: point rays per ray along each detector axis
 KERNEL_Q = 4                # RayTraced: the most volumes that one on-the-fly projection takes
+PIECES_AT_ONCE = 2 ** 25     # RayTraced: about how many pieces the compiled tracer lists at once (memory)
+PIECE_BYTES = 150            # ... and about how many bytes of memory each piece takes there
 TRACE_CHUNK = 2 ** 26       # RayTraced: the most plane crossings traced at once (memory)
 PARALLEL_TOL = 1e-12        # RayTraced: a beam direction component below this counts as zero
 CUT_MIN = 1e-4              # plane cuts: a voxel is cut when its volume fraction lies between this and 1 minus this, ...
@@ -36,6 +39,7 @@ CUT_FIT_CHUNK = 2 ** 18     # ... the most planes fitted at once (memory)
 CUT_TINY = 1e-300           # plane cuts: the smallest denominator in the cut volume's formula
 STRIP_MIN = 1e-4            # plane cuts: the least half width (in voxels) of a point ray's strip along a plane's normal
 STRIP_SPAN_MIN = 1e-9       # plane cuts: the least change of a strip's share across a voxel that voxel_share divides by
+PATH_TIE = 1e-7             # group_paths: point rays whose paths agree to this (voxels) count as equal
 GRID_TOL = 1e-6             # RayTraced: the largest distance (in spacings) of a point ray from an even detector grid
 BLOCKED = ('inner', '_pool', '_unpool')     # the wrapped projector's parts that RayTraced does not pass on
 BLOCK_SHIFTS = tuple(itertools.product(range(-(len(BLOCK_WEIGHTS) // 2), len(BLOCK_WEIGHTS) // 2 + 1), repeat=3))
@@ -600,22 +604,26 @@ class RayTraced:
         across = torch.as_tensor(across, dtype=nrm.dtype, device=nrm.device)     # the channel and row directions
         return (0.5 * w / M * (nrm @ across).abs().amax(1)).clamp_min(STRIP_MIN)
 
-    def _group(self, s, v, k0, count, r, path):
+    def _group(self, s, v, k0, count, r, path, total=None):
         """Returns the ray of view v (count,) that each of the point rays k0, k0 + 1, ... belongs to. r and path are the
-        traced pieces' point rays, counted from k0, and their lengths through the material."""
+        traced pieces' point rays, counted from k0, and their lengths through the material. total holds each point ray's sum of
+        those lengths, when the caller has it."""
         per = self._cells[3] ** 2
+        device = (r if total is None else total).device
         if self._pixel_rays == 1:
-            return torch.div(torch.arange(k0, k0 + count, device=r.device), per, rounding_mode='floor')
+            return torch.div(torch.arange(k0, k0 + count, device=device), per, rounding_mode='floor')
         if self._leader is not None:
-            return self._leader._groups[s, v][k0:k0 + count].to(r.device).long()
+            return self._leader._groups[s, v][k0:k0 + count].to(device).long()
         m = self._pixel_rays * per                          # the point rays of a pixel, one after the other
-        total = torch.zeros(count, dtype=path.dtype, device=path.device).index_add_(0, r, path)
+        if total is None:
+            total = torch.zeros(count, dtype=path.dtype, device=path.device).index_add_(0, r, path)
+        total = torch.round(total / PATH_TIE)               # equal paths keep the point rays' order, whatever their sums' rounding
         order = torch.argsort(total.reshape(-1, m), dim=1, stable=True)
-        place = torch.empty_like(order).scatter_(1, order, torch.arange(m, device=r.device).expand_as(order))
-        first = torch.arange(len(order), device=r.device)[:, None] * self._pixel_rays + k0 // per
+        place = torch.empty_like(order).scatter_(1, order, torch.arange(m, device=device).expand_as(order))
+        first = torch.arange(len(order), device=device)[:, None] * self._pixel_rays + k0 // per
         ray = (first + torch.div(place, per, rounding_mode='floor')).reshape(-1)
         if k0 == 0:
-            self._groups[s, v] = torch.empty(self.rays_per_view * per, dtype=torch.int32, device=r.device)
+            self._groups[s, v] = torch.empty(self.rays_per_view * per, dtype=torch.int32, device=device)
         self._groups[s, v][k0:k0 + count] = ray.int()
         return ray
 
@@ -801,7 +809,10 @@ class RayTraced:
             lists[1].append(key % ncols)
             lists[2].append(val)
 
-        for v in range(self._views[s]):
+        compiled = not self.on_the_fly and self._compiled(device)
+        if compiled:
+            self._build_views(s, device, lo, hi, cutv, fill, tangent, weight, add, main, diff)
+        for v in range(0 if compiled else self._views[s]):
             X, D = self.point_rays(s, v, device)
             Dt = torch.as_tensor(D, device=device)
             if cutv is not None:
@@ -839,6 +850,61 @@ class RayTraced:
         if not tangent:
             return A, At, None, None
         return (A, At) + _assemble(*diff, shape, device)
+
+    def _compiled(self, device):
+        """Returns whether _build may take the compiled tracer (triton_raytrace.pieces), which needs a CUDA device and Triton."""
+        if torch.device(device).type != 'cuda':
+            return False
+        try:
+            from . import triton_raytrace                     # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    def _build_views(self, s, device, lo, hi, cutv, fill, tangent, weight, add, main, diff):
+        """_build's pass over series s's views with the compiled tracer, which takes several views at once. The arguments are
+        _build's. It gives the same entries as the pass view by view, to rounding."""
+        from .triton_raytrace import pieces
+        rpv, per, n = self.rays_per_view, self._cells[3] ** 2, self._mp.n
+        K = rpv * per
+        along = sum(hi[i] - lo[i] + 1 for i in range(3)) / 2          # about how many voxels a point ray crosses
+        step = chunk_items(device, K * along * PIECE_BYTES, max(1, int(PIECES_AT_ONCE // (K * along))))
+        where = None
+        if cutv is not None:
+            cut_idx = torch.nonzero(cutv[0])[:, 0]
+            where = torch.zeros(n ** 3, dtype=torch.long, device=device)
+            where[cut_idx] = torch.arange(len(cut_idx), device=device)
+            nrm = cutv[1][cut_idx]
+        for v0 in range(0, self._views[s], step):
+            views = range(v0, min(v0 + step, self._views[s]))
+            rays = [self.point_rays(s, v, device) for v in views]
+            O = torch.stack([x for x, _ in rays])
+            Dt = torch.as_tensor(np.stack([d for _, d in rays]), device=device)
+            r, f, t0, t1 = pieces(O, Dt, n, lo, hi)
+            r, f, O = r.long(), f.long(), O.reshape(-1, 3)
+            ln = t1 - t0
+            gain = None
+            if cutv is not None:
+                c_ = torch.nonzero(cutv[0][f])[:, 0]
+                if len(c_):
+                    fc, rc = f[c_], r[c_]
+                    vc = torch.div(rc, K, rounding_mode='floor')
+                    vox = torch.stack([torch.div(fc, n * n, rounding_mode='floor'),
+                                       torch.div(fc, n, rounding_mode='floor') % n, fc % n], 1).to(torch.float64)
+                    normal, offset = cutv[1][fc], cutv[2][fc]
+                    first = ((O[rc] - vox) * normal).sum(-1) - offset
+                    slope = (Dt[vc] * normal).sum(-1)
+                    h = torch.stack([self._strips(s, v, nrm) for v in views])[vc, where[fc]]
+                    chord = ln[c_]
+                    share, turn = voxel_share(first + t0[c_] * slope, first + t1[c_] * slope, h, offset, normal)
+                    ln[c_] = chord * share / cutv[3][fc]
+                    gain = chord * turn
+            path = ln if fill is None else ln * fill[f]
+            total = torch.zeros(len(views) * K, dtype=path.dtype, device=device).index_add_(0, r, path)
+            ray = torch.cat([self._group(s, v, 0, K, None, None, total[i * K:(i + 1) * K]) + i * rpv for i, v in enumerate(views)])
+            if gain is not None and tangent:
+                add(diff, v0, ray, r[c_], fc, gain / cutv[4][fc] - ln[c_])
+            add(main, v0, ray, r, f, ln)
 
     def _entry(self, s, device):
         """Returns series s's matrices (A, A^T, D, D^T) on device. They are built when missing, when the series'
