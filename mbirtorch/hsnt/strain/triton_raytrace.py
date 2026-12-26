@@ -144,7 +144,7 @@ def _enter(x, d, lo, hi, tin, tout):
     b = (hi + 0.5 - x) / s
     out = flat & ((x < lo - 0.5) | (x > hi + 0.5))
     tin = tl.where(flat, tin, tl.maximum(tin, tl.minimum(a, b)))
-    tout = tl.where(flat, tl.where(out, -1e30, tout), tl.minimum(tout, tl.maximum(a, b)))
+    tout = tl.where(flat, tl.where(out, -FAR, tout), tl.minimum(tout, tl.maximum(a, b)))
     return tin, tout
 
 
@@ -153,7 +153,7 @@ def _leave(x, d, k):
     """_next in double precision."""
     flat = tl.abs(d) < PARALLEL_TOL
     s = tl.where(flat, 1.0, d)
-    return tl.where(flat, 1e30, (k.to(tl.float64) + tl.where(d > 0, 0.5, -0.5) - x) / s)
+    return tl.where(flat, FAR, (k.to(tl.float64) + tl.where(d > 0, 0.5, -0.5) - x) / s)
 
 
 @triton.jit
@@ -167,8 +167,8 @@ def _pieces(POINTS, DIRS, FIRST, COUNT, RAY, VOXEL, T0, T1, per_view, n, lo0, lo
     x0 = tl.load(POINTS + at * 3, mask=ok, other=0.0)
     x1 = tl.load(POINTS + at * 3 + 1, mask=ok, other=0.0)
     x2 = tl.load(POINTS + at * 3 + 2, mask=ok, other=0.0)
-    t = tl.full([BLOCK], -1e30, tl.float64)
-    end = tl.full([BLOCK], 1e30, tl.float64)
+    t = tl.full([BLOCK], -FAR, tl.float64)
+    end = tl.full([BLOCK], FAR, tl.float64)
     t, end = _enter(x0, d0, lo0, hi0, t, end)
     t, end = _enter(x1, d1, lo1, hi1, t, end)
     t, end = _enter(x2, d2, lo2, hi2, t, end)

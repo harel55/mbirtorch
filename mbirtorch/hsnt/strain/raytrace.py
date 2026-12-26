@@ -18,6 +18,7 @@ import torch
 from ._dist import active
 from .geometry import rotation_matrix
 from .memory import chunk_items
+from .model import _warn_once
 from .tomo import DetectorSubRays, FineProjector, MultiProjector, _geometry_key
 
 POINTS = 4                  # RayTraced: point rays per ray along each detector axis
@@ -858,6 +859,8 @@ class RayTraced:
         try:
             from . import triton_raytrace                     # noqa: F401
         except ImportError:
+            _warn_once(None, 'triton', 'RayTraced builds its matrices view by view, because Triton cannot be imported. The matrices are the same, and '
+                       'each build takes about twice as long on a large GPU. Install triton for this Python to use the compiled tracer.')
             return False
         return True
 
