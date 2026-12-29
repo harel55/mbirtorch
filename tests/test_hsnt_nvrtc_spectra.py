@@ -238,26 +238,36 @@ def test_a_strain_of_every_edge_is_a_strain_of_the_ray():
     near(moved['G'], want['G'])
 
 
-def test_a_normal_second_spread_widens_the_first():
-    """A second spread of two equal normal laws adds their variance to the square of the normal part. One law alone is refused."""
+@pytest.mark.parametrize('laws_of_the_part', [1, 2])
+def test_the_metals_own_spread_is_not_scaled_by_alpha(laws_of_the_part):
+    """An edge's elastic constant alpha scales the spread of the strain along a ray. It does not scale the metal's own spread, neither the second part nor the
+    normal part that fit.eps_sd holds. With one alpha for all edges, a spread of the rays gives the same edges."""
+    alpha, more, own = 1.3, 3e-4 ** 2, 2e-4
     _, fast = pair(seed=7)
-    fit, more = fast.fit, 3e-4 ** 2
+    fit = fast.fit
+    n = len(fit.M.mats[0]['ns'])
+    fit.M.set_dec(0, np.full(n, alpha), np.zeros(n))
     fit.eps_k3 = None
-    plain = fast.data_loss()
+    along = fit.eps_sd.clone()
 
     def laws(spacings, factors):
-        out = np.zeros((2, len(spacings), 2, 2))
-        out[0] = 0.5, more
+        out = np.zeros((2, len(spacings), laws_of_the_part, 2))
+        out[0] = 1 / laws_of_the_part, more
         out[1, ..., 1] = 1.0
         return out
-    with pytest.raises(ValueError):
-        fast.set_second_spread(lambda spacings, factors: laws(spacings, factors)[:, :, :1])
-    fast.set_second_spread(laws)
-    got = fast.data_loss()
-    fast = FastSpectra(fit)
-    fit.eps_sd = (fit.eps_sd ** 2 + more).sqrt()
-    want = fast.data_loss()
-    assert abs(got - want) < 0.01 * abs(want - plain)
+
+    def loss(spread, second=None, normal=0.0):
+        fit.eps_sd = spread
+        passes = FastSpectra(fit)
+        passes.own_spread = lambda: normal
+        if second is not None:
+            passes.set_second_spread(second)
+        return passes.data_loss()
+    plain = loss(along)
+    for got, square in ((loss(along, laws), more), (loss((along ** 2 + own ** 2).sqrt(), None, own), own ** 2)):
+        want, scaled = loss((along ** 2 + square / alpha ** 2).sqrt()), loss((along ** 2 + square).sqrt())
+        assert abs(got - want) < 0.01 * abs(want - plain)
+        assert abs(scaled - want) > 0.05 * abs(want - plain)
 
 
 def test_extinction_that_keeps_everything_changes_nothing():

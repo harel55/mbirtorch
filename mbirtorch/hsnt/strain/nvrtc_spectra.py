@@ -53,7 +53,7 @@ struct Edge {
 struct Tables { const Edge* edges; const float4 *below, *height, *below_a, *height_a; const float* kept; const float4 *below_strain, *below_trace; };
 // Each ray's path, strain, trace of the strain, spread and third cumulant of the strain, and texture terms (one and three terms). The spread holds the
 // normal part of the metal's own spread. With LAWS > 1 the metal has a second part, and its law for each edge is a sum of LAWS normal laws.
-// laws[e LAWS + j] holds the share of the metal and the variance of law j for edge e. After them come their derivatives with respect to the UNKNOWNS
+// laws[e LAWS + j] holds the share of the metal and the variance of law j for edge e, which adds to the spread's square before alpha scales both. After them come their derivatives with respect to the UNKNOWNS
 // numbers that describe the metal's own spread, in the same order. The first of these is the square of the normal part.
 // moves[ray EDGES + e] is a strain that edge e shows besides alpha times the ray's strain and beta times its trace, for the ray counted over all pixels.
 struct Rays { const float *path, *strain, *trace, *spread, *cumulant; const float4* texture; const float2* laws; const float* moves; };
@@ -121,7 +121,7 @@ struct Pixel {
             const float stretch = (edge.length + edge.length * shift) * edge.alpha;
             centre[r][e] = edge.part + edge.length * shift;
             const float spread = in.spread ? in.spread[ray0 + r] : 0.0f;
-            for (int j = 0; j < LAWS; ++j) width[r][e][j] = LAWS == 1 ? stretch * spread : stretch * sqrtf(spread * spread + variance[e][j]);
+            for (int j = 0; j < LAWS; ++j) width[r][e][j] = stretch * sqrtf(fmaxf(spread * spread + variance[e][j], 0.0f));
             skew[r][e] = in.cumulant ? stretch * stretch * stretch * in.cumulant[ray0 + r] : 0.0f;
             rel[r][e] = 1.0f / (1.0f + shift); moved[r][e] = shift;
             const float4 x = term[r];
@@ -407,6 +407,7 @@ class FastSpectra:
         self.edges = len(fit.M.mats[0]['ns'])
         self._tables, self._spans, self._groups, self._texture = None, None, None, None
         self.second, self.second_unknowns, self.laws, self.added = None, 0, 1, None
+        self.own_spread = lambda: 0.0                   # gives the normal part of the metal's own spread of strain that fit.eps_sd holds
         self.moves = None                               # what put_moves was given, in the order of the kernels' edges
         self.extinction, self.per_plane = None, None
 
@@ -416,8 +417,6 @@ class FastSpectra:
         and then their derivatives with respect to the numbers that describe this part.
         fit.eps_sd stays the spread without this part."""
         made = laws(*self.reflections(self.fit.g))
-        if made.shape[2] < 2:
-            raise ValueError('set_second_spread needs at least two normal laws. A single one belongs in fit.eps_sd.')
         self.second, self.second_unknowns, self.laws = laws, made.shape[0] - 1, made.shape[2]
 
     def put_moves(self, moves):
@@ -456,7 +455,10 @@ class FastSpectra:
         return float(g[self.fit.M.slices[0]['a']]) / torch.sqrt(m['ns']).cpu().numpy(), (0.4 - m['k_deg'][0].cpu().numpy()) / 2
 
     def _laws(self, g):
-        """Returns the array laws of the kernels (the struct Rays) at the global parameters g."""
+        """Returns the array laws of the kernels (the struct Rays) at the global parameters g.
+
+        Alpha says how much strain an edge sees of the fitted strain along the beam, so it scales the spread of that strain along a ray. The metal's own spread
+        widens every edge by its full size. The kernels scale both, and the variances here undo that for the metal's own spread."""
         first = torch.zeros(1 + self.unknowns, self.edges, self.laws, 2, dtype=torch.float64)
         if self.second is None:
             first[0, ..., 0] = 1.0
@@ -464,6 +466,10 @@ class FastSpectra:
             made = torch.as_tensor(self.second(*self.reflections(g)))[:, self.tables(g)['order'].cpu()]
             first[0], first[2:] = made[0], made[1:]
         first[1, ..., 1] = 1.0                                                                            # the normal part's square adds to every variance
+        m = self.fit.M.mats[0]
+        square = (m['alpha'] if 'alpha' in m else torch.ones_like(m['ns']))[self.tables(g)['order']].cpu().double()[:, None] ** 2
+        first[0, ..., 1] += float(self.own_spread()) ** 2 * (1 - square)                                  # fit.eps_sd holds the normal part once already
+        first[..., 1] /= square
         return first.to(self.fit.device, torch.float32).contiguous()
 
     def _kernels(self):
