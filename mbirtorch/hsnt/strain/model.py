@@ -2740,7 +2740,7 @@ class FitB:
     # not, which separates the pattern from the volume. The gains are kept in the data: the transmission is divided by
     # the gain and the counts at T = 1 are multiplied by it, which leaves the Poisson likelihood exactly that of the
     # model times the gain.
-    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None, series=None):
+    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None, series=None, pattern_prior=True):
         """Fit a detector gain that drifts during the experiment, from the transmission alone, with detector_gain_step.
         view (rows of T,) long: each detector pixel's view; pixel (rows,) long: its place on the detector, the same for
         every view and series (0 to n_pixels - 1); tile (n_pixels,) long: each place's detector tile, which has its own
@@ -2749,7 +2749,10 @@ class FitB:
         the pattern's mean over each tile is 0, the views' levels a have mean 0 and root mean square 1 over the views in
         the likelihood, and the pattern's largest value is positive. series (n_views,) long names each view's rotation
         series: the levels a then have mean 0 within each series, so the gain cannot give one series its own brightness
-        (None: mean 0 over all views). The gain starts at 1. Not with a shared open beam or open_beam_obs."""
+        (None: mean 0 over all views). The gain starts at 1. Not with a shared open beam or open_beam_obs.
+        pattern_prior: the pattern's values have a normal prior with mean 0, and the data set its width. The prior keeps
+        the value of a pixel with few data from growing without limit. A pixel with many data keeps almost the value that
+        its data give. With False there is no prior."""
         self._detector_gain_check()
         dev, rows = self.device, self._T.shape[0]
         view = torch.as_tensor(view, device=dev, dtype=torch.long)
@@ -2772,7 +2775,8 @@ class FitB:
                                   a=torch.zeros(n_views, dtype=torch.float64, device=dev),
                                   s=torch.zeros(n_pixels, dtype=torch.float64, device=dev),
                                   c=torch.zeros(n_views, n_tiles, dtype=torch.float64, device=dev),
-                                  gain=torch.ones(rows, dtype=torch.float64, device=dev), started=False)
+                                  gain=torch.ones(rows, dtype=torch.float64, device=dev), started=False,
+                                  pattern_prior=bool(pattern_prior), width=0.0)
 
     def _detector_gain_check(self):
         if self.shared_open_beam is not None:
@@ -2815,8 +2819,10 @@ class FitB:
     def detector_gain_step(self, iters=DETECTOR_GAIN_ITERS):
         """Fit the detector gain (set_detector_gain) to the data at the current state of the rest of the fit: iters
         alternations of a Newton step on the pattern and one on the views' levels, each kept only when the negative
-        log-likelihood does not rise. Call it between the other steps, for example once per iteration. Returns a dict with
-        the decrease of the data loss (data_loss) and the largest log gain."""
+        log-likelihood does not rise. The pattern's step also counts the pattern's prior. Call it between the other steps,
+        for example once per iteration. Returns a dict with the decrease of the data loss (loss_drop), the largest log gain
+        (max_abs_log_gain), the width of the pattern's prior (pattern_width) and the prior's negative logarithm
+        (pattern_prior)."""
         self._detector_gain_check()
         dg = self.detector_gain
         dev, nV, nP, nT = self.device, dg["n_views"], dg["n_pixels"], dg["n_tiles"]
@@ -2835,7 +2841,8 @@ class FitB:
                        f"The detector gain needs at least {DETECTOR_GAIN_MIN_VIEWS} views in the likelihood, and it has "
                        f"{int(live_v.sum())}. So the gain stays as it is (1 at the start), and the fit is the same as "
                        f"without it. Fit it with more views, or leave it off.")
-            return dict(loss_drop=0.0, max_abs_log_gain=float(dg["gain"].log().abs().max()))
+            return dict(loss_drop=0.0, max_abs_log_gain=float(dg["gain"].log().abs().max()),
+                        pattern_width=dg["width"], pattern_prior=self._gain_pattern_prior(dg["s"], dg["width"]))
         ok_p = views_per_pixel >= DETECTOR_GAIN_MIN_VIEWS
         few = int(((views_per_pixel > 0) & ~ok_p).sum())
         if few:
@@ -2872,16 +2879,18 @@ class FitB:
             mu = torch.exp(log_gain(a_, s_, c_)) * Mr
             return wt * (mu - Y), wt * mu                     # the gradient and the Fisher information in the log gain
 
-        def search(old, new, wt):
-            """Returns the first of new(1), new(1/2), ... whose loss is not above old's, or old."""
-            f0 = nll(*old, wt)
+        def search(old, new, wt, width=0.0):
+            """Returns the first of new(1), new(1/2), ... whose loss is not above old's, or old. The loss includes the
+            pattern's prior when its width is given."""
+            cost = lambda x: nll(*x, wt) + self._gain_pattern_prior(x[1], width)
+            f0 = cost(old)
             for k in range(DETECTOR_GAIN_HALVINGS + 1):
                 trial = new(0.5 ** k)
-                if nll(*trial, wt) <= f0:
+                if cost(trial) <= f0:
                     return trial
             return old
 
-        f_start = nll(a, s, c, w)
+        f_start, width = nll(a, s, c, w), 0.0
         for _ in range(iters):
             # the pattern: one value per pixel, its mean over each tile held at 0 (a multiplier per tile)
             gr, fi = parts(a, s, c, w)
@@ -2889,12 +2898,18 @@ class FitB:
             Fp = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, a[v] ** 2 * fi)
             all_sum(Gp); all_sum(Fp)
             ok = ok_p & (Fp > 0)
-            inv = torch.where(ok, 1 / Fp.clamp_min(MODEL_FLOOR), torch.zeros_like(Fp))
+            if dg["pattern_prior"] and bool(ok.any()):
+                # the prior's width: the root mean square of the values that the data alone give, weighted by the
+                # information on each, so that a value with few data counts little
+                width = float((Fp[ok] * (s[ok] - Gp[ok] / Fp[ok]) ** 2).sum() / Fp[ok].sum()) ** 0.5
+            curvature = 1 / width ** 2 if width > 0 else 0.0
+            Gp = Gp + curvature * s
+            inv = torch.where(ok, 1 / (Fp + curvature).clamp_min(MODEL_FLOOR), torch.zeros_like(Fp))
             tile = dg["tile"]
             sums = lambda x: torch.zeros(nT, dtype=torch.float64, device=dev).index_add_(0, tile, x)
             lam = (sums(Gp * inv) - sums(s * ok)) / sums(inv).clamp_min(MODEL_FLOOR)
             ds = torch.where(ok, -(Gp - lam[tile]) * inv, torch.zeros_like(s))
-            a, s, c = search((a, s, c), lambda k: (a, s + k * ds, c), w)
+            a, s, c = search((a, s, c), lambda k: (a, s + k * ds, c), w, width)
             # the views: each view's tile levels and its pattern level, the pattern levels' mean held at 0
             gr, fi = parts(a, s, c, q)
             sp = s[p]
@@ -2920,9 +2935,16 @@ class FitB:
                 a, s, c = search((a, s, c), lambda k: (a + k * d_[:, nT], s, c + k * d_[:, :nT]), wt)
             a, s = self._gain_gauge(a, s, live_v)
         f_end = nll(a, s, c, w)
-        dg["a"], dg["s"], dg["c"] = a, s, c
+        dg["a"], dg["s"], dg["c"], dg["width"] = a, s, c, width
         dg["gain"] = torch.exp(log_gain(a, s, c))              # a new tensor: the remembered data loss is stale
-        return dict(loss_drop=f_start - f_end, max_abs_log_gain=float(log_gain(a, s, c).abs().max()))
+        return dict(loss_drop=f_start - f_end, max_abs_log_gain=float(log_gain(a, s, c).abs().max()),
+                    pattern_width=width, pattern_prior=self._gain_pattern_prior(s, width))
+
+    @staticmethod
+    def _gain_pattern_prior(s, width):
+        """Returns the negative logarithm of the prior of the pattern s: normal with mean 0 and the given width (0: no
+        prior)."""
+        return 0.5 * float((s ** 2).sum()) / width ** 2 if width > 0 else 0.0
 
     @staticmethod
     def _gain_gauge(a, s, live_v):

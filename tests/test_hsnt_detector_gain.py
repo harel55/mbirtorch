@@ -23,6 +23,8 @@ TILE_LEVEL_SD = 0.01                     # the per-view, per-tile levels' standa
 START_SCALE = 0.8                        # the joint fits start from the true volume times this
 START_GAIN_ITER = 4                      # ... and fit the gain from this iteration on
 ITERS = 16                               # ... for this many iterations
+FEW_COUNTS = 0.02                        # the pattern-prior test: its counts as a share of DOSE
+FEW_VIEWS = 4                            # ... and the views, nearest the drift's zero, that hold its pixels with few data
 GAIN_TOL = 1e-5                          # the noiseless log gain recovered at the true volume
 SAME_TOL = 1e-4                          # the no-drift control: the volume with the gain against the volume without
 
@@ -85,9 +87,9 @@ def _drift(P, tiles=True, seed=3, step=1):
     return torch.as_tensor(ell)
 
 
-def _with_gain(tf, extra=None):
+def _with_gain(tf, extra=None, prior=True):
     view, pixel, tile, nv = _layout(tf.fit.P)
-    tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, extra_rows=extra)
+    tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, extra_rows=extra, pattern_prior=prior)
     return tf
 
 
@@ -103,12 +105,12 @@ def _joint(T, gain):
 
 
 def test_recovers_a_sharp_drift_at_the_true_volume():
-    """At the true volume, the gain step recovers a sharp rectangular drift and the per-tile levels from noiseless
-    transmissions, and the fit's loss is then the Poisson deviance of the data against the model times the gain."""
+    """At the true volume, the gain step without the pattern's prior recovers a sharp rectangular drift and the per-tile
+    levels from noiseless transmissions, and the fit's loss is then the Poisson deviance of the data against the model times the gain."""
     m = _model_transmission()
     ell = _drift(m.shape[0])
     T = m * torch.exp(ell)[:, None]
-    tf = _with_gain(_tomo(T, _truth()))
+    tf = _with_gain(_tomo(T, _truth()), prior=False)
     before = tf.data_loss()
     for _ in range(2):
         tf.detector_gain_step()
@@ -170,7 +172,7 @@ def test_heldout_views_get_their_own_levels():
     for extra in (None, held):
         tf = _tomo(T, _truth())
         tf.fit.ray_weight = (~held).float()
-        _with_gain(tf, extra)
+        _with_gain(tf, extra, prior=False)
         for _ in range(2):
             tf.detector_gain_step()
         fits.append(tf.fit.detector_gain)
@@ -246,7 +248,7 @@ def test_levels_with_mean_zero_in_each_series():
     ell = torch.as_tensor(alpha[view] * rect.ravel()[pixel])
     T = m * torch.exp(ell)[:, None]
     tf = _tomo(T, _truth())
-    tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, series=series)
+    tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, series=series, pattern_prior=False)
     for _ in range(2):
         tf.detector_gain_step()
     dg = tf.fit.detector_gain
@@ -255,3 +257,30 @@ def test_levels_with_mean_zero_in_each_series():
         assert abs(float(dg['a'][torch.as_tensor(series == k)].mean())) < 1e-12
     with pytest.raises(ValueError):
         tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, series=series[:-1])
+
+
+def test_the_prior_bounds_pixels_with_few_data():
+    """A row of the detector is in the likelihood only in the views where the drift passes through zero. These views say
+    almost nothing about its pattern values. Without the prior the values follow the noise, and the gain of these pixels
+    in the other views is far off. With the prior the gain stays within the size of the drift. The other pixels' gains
+    are at least as close to the truth as without the prior."""
+    m = _model_transmission()
+    ell = _drift(m.shape[0], tiles=False)
+    view, pixel, tile, nv = _layout(m.shape[0])
+    few = pixel // N == N - 1
+    near_zero = np.argsort(np.abs(DRIFT * np.linspace(-1, 1, nv)))[:FEW_VIEWS]
+    weight = torch.as_tensor(FEW_COUNTS * (~few | np.isin(view, near_zero)))
+    counts = FEW_COUNTS * DOSE
+    noisy = torch.poisson(m * torch.exp(ell)[:, None] * counts, generator=torch.Generator().manual_seed(5)) / counts
+    error = {}
+    for prior in (False, True):
+        tf = _tomo(noisy, _truth())
+        tf.fit.ray_weight = weight.float()
+        _with_gain(tf, prior=prior)
+        drops = [tf.detector_gain_step() for _ in range(3)]
+        dg = tf.fit.detector_gain
+        off = dg['a'][dg['view']] * dg['s'][dg['pixel']] - ell
+        error[prior] = [float((off[torch.as_tensor(rows)] ** 2).mean().sqrt()) for rows in (few, ~few)]
+        assert (drops[-1]['pattern_width'] > 0) == prior and (drops[-1]['pattern_prior'] > 0) == prior
+    assert error[True][0] < DRIFT and error[False][0] > 2 * error[True][0]
+    assert error[True][1] <= error[False][1]
