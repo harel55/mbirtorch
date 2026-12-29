@@ -11,7 +11,7 @@ import torch
 
 from mbirtorch.hsnt.strain.geometry import rotation_matrix
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
-from mbirtorch.hsnt.strain import tomo
+from mbirtorch.hsnt.strain import nvrtc_trace, tomo
 from mbirtorch.hsnt.strain.raytrace import RayTraced, cut_volume
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, FineProjector, MultiProjector
 
@@ -355,6 +355,19 @@ def test_combined_projections_are_sums_of_projections():
     near('combined tangent', q.tangent().combined_fwd(X, C), torch.einsum('vkj,vrj->vrk', C, each).reshape(-1, 2), TANGENT_TOL)
     with pytest.raises(ValueError):
         q.combined_fwd(X, C[:-1])
+
+
+@pytest.mark.parametrize('most', [2, 3, 32])
+def test_back_with_several_threads_per_voxel(most, monkeypatch):
+    """The volumes do not depend on the number of threads that share a voxel's views."""
+    q = grouped()[1]
+    y, C = numbers(sum(q.counts), 2, signed=True), numbers(sum(q._views), 2, 5, signed=True)
+    runs = lambda: [q.back(y), *q.split_back(y), q.combined_back(y, C)]                                    # noqa: E731
+    monkeypatch.setattr(nvrtc_trace, 'MOST_PARTS', 1)
+    alone = runs()
+    monkeypatch.setattr(nvrtc_trace, 'MOST_PARTS', most)
+    for what, a, b in zip(('back', 'split_back, plain', 'split_back, derivative', 'combined_back'), runs(), alone):
+        near(f'{what} with up to {most} threads per voxel', a, b, BACK_TOL)
 
 
 def test_moments_are_the_projections_of_the_powers():

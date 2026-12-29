@@ -34,6 +34,9 @@ STEEP_CUT = 0.05                # ... and the same limit in a voxel with a plane
 NEARLY = 2e-3                   # the derivative: a ray whose piece in a voxel extends less than this along the plane's normal may need double precision
 DOUBT = 1e-5                    # a distance (in voxels) that is far above the rounding of single precision positions within a voxel
 EDGE_TOL = 1e-11                # the derivative: distances (in voxels) below this count as zero. The rounding of positions in double precision is smaller
+PROCESSOR_THREADS = 2048        # threads that one processor of an NVIDIA GPU holds at once (64 warps of 32)
+FILLS = 16                      # the back-projection gives each voxel more threads until there are this many times the threads that the GPU holds
+MOST_PARTS = 32                 # ... but at most this many threads per voxel, each of which sums a part of the views
 BRICK = 4                       # the back-projection takes the voxels in cubes of this side, so that neighbouring threads read the same rays
 WIDE, SLIM = 24, 24             # numbers per view in the double and in the single precision tables of a series
 CODE_BITS = (1, 2, 4, 8, 16)    # the numbers of bits that can hold a point ray's ray within its pixel
@@ -360,12 +363,14 @@ extern "C" __global__ void walk(const double* wides, const float* slims, const d
 # The back-projection. Each thread takes one voxel and visits the point rays near its shadow on the detector.
 GATHER = COMMON + r'''
 extern "C" __global__ void gather(const double* wides, const float* slims, const double* place, const int* voxels, const float4* planes, const float* rays,
-                                  const double* exact, const uint* codes, const float* C, float* out, float* out2, int count, int views, int pixels, int n,
+                                  const double* exact, const uint* codes, const float* C, float* out, float* out2, int count, int views, int parts, int pixels, int n,
                                   int lo0, int lo1, int lo2, int hi0, int hi1, int hi2, int stride, int into, float half, float weight)
 {
     long long which = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (which >= count) return;
     const int f = voxels[which], v0 = f / (n * n), v1 = f / n % n, v2 = f % n;
+    const int turn_of = blockIdx.y, from = (long long)turn_of * views / parts, until = (long long)(turn_of + 1) * views / parts;   // the views that this thread sums
+    const long long slot = parts > 1 ? turn_of * (long long)count + which : f;                                      // the sums' place: by part and voxel of the list, or by voxel of the volume
     float sum[INPUTS];
     EACH(j, INPUTS) sum[j] = 0;
 #if SPECIAL
@@ -376,7 +381,7 @@ extern "C" __global__ void gather(const double* wides, const float* slims, const
     EACH(j, INPUTS) sum2[j] = 0;
 #endif
 #endif
-    EACH(view, views) {
+    for (int view = from; view < until; view++) {
         const float* s = slims + view * SLIM;
         const double* w = wides + view * CHIPS * CHIPS * WIDE;               // the first chip's numbers. The chips differ in the origin alone
 #if SPECIAL
@@ -490,9 +495,9 @@ extern "C" __global__ void gather(const double* wides, const float* slims, const
         EACH(q, Q) sum2[q] += got2[q];
 #endif
     }
-    EACH(j, INPUTS) out[(long long)f * into + j] += weight * sum[j];
+    EACH(j, INPUTS) out[slot * into + j] += weight * sum[j];
 #if SPECIAL && MODE == 2
-    EACH(j, INPUTS) out2[(long long)f * into + j] += weight * sum2[j];
+    EACH(j, INPUTS) out2[slot * into + j] += weight * sum2[j];
 #endif
 }
 '''
@@ -1052,6 +1057,7 @@ class FastTraced(RayTraced):
         ordinary = self._ordinary(device, mode > 0)
         lo, hi = self._box()
         n = self._mp.n
+        busy = FILLS * PROCESSOR_THREADS * torch.cuda.get_device_properties(device).multi_processor_count
         into = Q if C is None else C.shape[2]
         out = torch.zeros(n ** 3, into, device=device, dtype=torch.float32)
         out2 = torch.zeros_like(out) if split else None
@@ -1073,10 +1079,16 @@ class FastTraced(RayTraced):
                             if len(voxels) == 0:
                                 continue
                             G = nvrtc.compiled(GATHER, ('gather',), SPECIAL=special, MODE=mode if special else 0, **defines, **self._defines(s))
-                            G.launch('gather', (-(-len(voxels) // THREADS), 1, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, voxels, planes,
+                            parts = min(MOST_PARTS, v1 - v0, -(-busy // len(voxels)))
+                            places = [None if x is None else x if parts == 1 else x.new_zeros(parts * len(voxels), into) for x in (out, out2)]
+                            G.launch('gather', (-(-len(voxels) // THREADS), parts, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, voxels, planes,
                                      Y.reshape(-1)[r * self.rays_per_view * Q + q0:], exact, None if codes is None else codes[v0 * lay.pixels * lay.words:], c,
-                                     out.reshape(-1)[q0 if C is None else j0:], None if out2 is None else out2.reshape(-1)[q0:], len(voxels), v1 - v0,
-                                     lay.pixels, n, *lo, *hi, Q, into, 0.5 * lay.step, self._scale / lay.cell ** 2)
+                                     places[0].reshape(-1)[q0 if C is None else j0:], None if out2 is None else places[1].reshape(-1)[q0:], len(voxels), v1 - v0,
+                                     parts, lay.pixels, n, *lo, *hi, Q, into, 0.5 * lay.step, self._scale / lay.cell ** 2)
+                            if parts > 1:
+                                for x, y in zip((out, out2), places):
+                                    if x is not None:
+                                        x.index_add_(0, voxels, y.reshape(parts, len(voxels), into).sum(0))
                         r += v1 - v0
         return (out, out2) if split else out
 
