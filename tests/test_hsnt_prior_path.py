@@ -314,3 +314,20 @@ def test_prior_path_toward_stronger():
     assert path.end_stage(3, 4.0, [x]) == pytest.approx(0.1)            # accepted; the next pair
     assert path.end_stage(4, 4.0, [x]) == pytest.approx(0.05)
     assert path.end_stage(5, 3.0, [x]) is None and path.chosen_sd == pytest.approx(0.05)   # 0.025 is past the limit
+
+
+def test_volume_step_with_the_relative_density_prior():
+    """With density_relative, volume steps from a start 20 % too thin lower the fit's objective every time, and the
+    objective is the data loss plus the prior on the scaled fractions."""
+    from mbirtorch.hsnt.strain import tomo
+    V, _, T, _ = _phantom()
+    tf = _density_fit(0.8 * V, T)
+    tf.density_relative = True
+    losses = [tf.loss()]
+    for _ in range(3):
+        tf.volume_step()
+        losses.append(tf.loss())
+    assert all(b < a for a, b in zip(losses, losses[1:]))
+    assert isinstance(tf._wts, tomo.RelativeDensityWeights)
+    own = V[..., 0] > 0
+    assert abs(float(tf.V[..., 0][own].mean() / V[..., 0][own].mean()) - 1) < 0.05

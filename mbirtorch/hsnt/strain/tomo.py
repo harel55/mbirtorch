@@ -1082,6 +1082,22 @@ TEXTURE_CG_ITERS = 20            # per-voxel texture: conjugate-gradient iterati
 TEXTURE_BLOCK = 1                # per-voxel texture: its grid's spacing in volume voxels (1: one texture per voxel)
 TEXTURE_STEP_TRIES = (1.0, 0.5, 0.25, 0.125)   # per-voxel texture: step lengths tried by the line search
 
+class RelativeDensityWeights:
+    """The density prior's weights of a fit with density_relative (TomoFit._dens_wts). pairs holds the weights of the
+    neighbour pairs of the scaled fractions. factor, share and shape are those of TomoFit._dens_scale."""
+
+    def __init__(self, pairs, factor, share, shape):
+        self.pairs, self.factor, self.share, self.shape = pairs, factor, share, shape
+
+    def without_factor(self, x):
+        """Returns the change x (n, n, n, R) without its part that is a common factor on each material's fractions."""
+        return x - (x * self.share).sum((0, 1, 2)) * self.shape
+
+    def back(self, y):
+        """The transpose of without_factor."""
+        return y - (y * self.shape).sum((0, 1, 2)) * self.share
+
+
 class TomoFit:
     """The volume part of the tomographic fit. Per material r: a density volume V (n, n, n, R) and strain volumes E
     (n, n, n, R, C), C = 1 (a scalar dilation, the same in every view) or 6 (the strain tensor, COMPONENTS order xx,
@@ -1254,6 +1270,11 @@ class TomoFit:
         self.smooth_V = torch.zeros(self.R, device=V.device, dtype=V.dtype)
         self.sigma_V = torch.full((self.R,), float('inf'), device=V.device, dtype=V.dtype)
         self.density_typ, self.density_rel = None, None     # each material's median density, and the relative SD
+        # density_relative: with True, the density prior measures every volume fraction against the mean of the
+        # material's inner voxels. A common factor on a material's fractions then costs nothing. With False, the prior
+        # pulls that factor down, because most of its cost lies at the sample's surface. Use True when the fit also
+        # estimates something that trades with the fractions' common factor, such as the light of scattered neutrons.
+        self.density_relative = False
         if density_smooth:
             own = self.material_voxels(V)
             self.density_typ = []
@@ -2330,7 +2351,31 @@ class TomoFit:
             self.smooth_V[r] = vs / float(rel * typ) ** 2
         self.density_rel = rel
 
+    def _dens_scale(self, V):
+        """What the density prior measures the volume fractions V against with density_relative. Returns per material
+        the factor (R,) that takes the mean of its inner voxels to density_typ, each voxel's share (n, n, n, R) in that
+        mean, and the change (n, n, n, R) of the scaled fractions that a common factor makes. The inner voxels are
+        those whose six neighbours hold the material too, or all of its voxels when it has no such voxel."""
+        inside = self.material_voxels()
+        inner = self._stencil_mask(inside, 'central')
+        inner = torch.where(inner.flatten(0, 2).any(0), inner, inside)
+        share = inner.to(V.dtype) / inner.sum((0, 1, 2)).clamp_min(1)
+        mean = (V.double() * share).sum((0, 1, 2)).to(V.dtype)
+        typ = torch.stack([torch.as_tensor(x, device=V.device, dtype=V.dtype) for x in self.density_typ])
+        factor = torch.where(mean > 0, typ / mean.clamp_min(torch.finfo(V.dtype).tiny), torch.ones_like(mean))
+        return factor, share, V * factor / typ
+
     def _dens_wts(self, V):
+        """The density prior's weights at V, for dens_grad, dens_lap and dens_diag."""
+        if not self._dens_is_relative():
+            return self._dens_pair_wts(V)
+        scale = self._dens_scale(V)
+        return RelativeDensityWeights(self._dens_pair_wts(V * scale[0]), *scale)
+
+    def _dens_is_relative(self):
+        return getattr(self, 'density_relative', False) and self.density_typ is not None
+
+    def _dens_pair_wts(self, V):
         """Per-axis neighbour weights of the q-GGMRF density prior at V (its surrogate curvature rho'(d) / d per
         neighbour pair), or None for the quadratic prior."""
         if self.density_prior == 'quadratic' or not bool(torch.isfinite(self.sigma_V).any()):
@@ -2344,8 +2389,17 @@ class TomoFit:
             out.append(self.voxel_scale * w)
         return out
 
+    def dens_grad(self, V, wts):
+        """The density prior's gradient at V, with the weights wts of _dens_wts(V)."""
+        if not isinstance(wts, RelativeDensityWeights):
+            return self.dens_lap(V, wts)
+        return wts.factor * wts.back(self.dens_lap(V * wts.factor, wts.pairs))
+
     def dens_lap(self, x, wts):
-        """The density prior's curvature (or, at x = V, its gradient) applied to x: a Laplacian, weighted per pair."""
+        """The density prior's curvature applied to x: a Laplacian, weighted per pair. With density_relative, a change x
+        that is a common factor on a material's fractions has no curvature."""
+        if isinstance(wts, RelativeDensityWeights):
+            return wts.factor ** 2 * wts.back(self.dens_lap(wts.without_factor(x), wts.pairs))
         if wts is None:
             return self.smooth_V * self.laplacian(x)
         out = torch.zeros_like(x)
@@ -2355,7 +2409,10 @@ class TomoFit:
         return out
 
     def dens_diag(self, wts):
-        """The diagonal of dens_lap: per voxel, the sum of its pairs' weights."""
+        """The diagonal of dens_lap: per voxel, the sum of its pairs' weights. With density_relative it leaves out the
+        small terms of the inner voxels' mean, and it serves as a preconditioner."""
+        if isinstance(wts, RelativeDensityWeights):
+            return wts.factor ** 2 * self.dens_diag(wts.pairs)
         if wts is None:
             return 6 * self.smooth_V
         out = torch.zeros(*wts[0].shape[:0], *self.V.shape, device=self.V.device, dtype=self.V.dtype)
@@ -2365,6 +2422,9 @@ class TomoFit:
         return out
 
     def _dens_prior_value(self, V):
+        """The density prior's value at V."""
+        if self._dens_is_relative():
+            V = V * self._dens_scale(V)[0]
         if self.density_prior == 'quadratic':
             sq = lambda X: sum((d.double() ** 2).sum((0, 1, 2)) for d in (X.diff(dim=0), X.diff(dim=1), X.diff(dim=2)))
             return 0.5 * float((self.smooth_V.double() * sq(V)).sum())
@@ -3021,13 +3081,13 @@ class TomoFit:
         eq = self._eq_operator(mask) if self.elastic is not None else (lambda X: torch.zeros_like(X))
         bGW, bGU = self._back(G[:, :R], G[:, R:2 * R], gT)
         self._wts = wts = self._dens_wts(V)
-        gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
+        gV = bGW + (E * bGU).sum(-1) + self.dens_grad(V, wts)
         if spread_V is not None:
             gV = gV + spread_V
         del bGW, spread_V
         pulls = None
         if self.pull_request:                                    # the gradient's parts in V (the rest hold V)
-            dens_ = self.dens_lap(V, wts)
+            dens_ = self.dens_grad(V, wts)
             pulls = {'data': [gV - dens_, None], 'density': [dens_, None]}
             del dens_
         # Jacobi preconditioner from the ray Fisher diagonals (for the strain parts, each view's weight squared). Each
@@ -5428,7 +5488,7 @@ class TomoFit:
             if self.elastic is not None else (lambda X: torch.zeros_like(X))
         bGW, bGU = self._back(G[:, :R], G[:, R:])
         self._wts = wts = self._dens_wts(V)
-        gV = bGW + (E * bGU).sum(-1) + self.dens_lap(V, wts)
+        gV = bGW + (E * bGU).sum(-1) + self.dens_grad(V, wts)
         swts = self._strain_wts(E); cwts = self._strain_wts(E, curvature=True)          # gradient; curvature
         gE = V[..., None] * bGU + 2 * self.lam_E * E * self._scale_E() + self.strain_lap(E, swts) + eq(E)
         fV = self._free_density(V, gV) & (not getattr(self, 'hold_volume', False)); fE = self.support_mask().expand_as(E) & (not self.hold_strain)

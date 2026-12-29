@@ -64,6 +64,51 @@ def test_density_prior_gradient(prior):
         assert abs(float(g[idx]) - num) <= 1e-5 * max(1.0, abs(num))
 
 
+def _relative_density(prior):
+    """A TomoFit's density prior alone, with density_relative and two materials whose volume fractions differ in size."""
+    from mbirtorch.hsnt.strain.tomo import TomoFit
+    tf = TomoFit.__new__(TomoFit)
+    tf.R, tf.voxel_scale, tf.density_prior, tf.density_relative = 2, 0.7, prior, True
+    tf.sigma_V = torch.tensor([0.05, 0.02], dtype=torch.float64)
+    tf.smooth_V = tf.voxel_scale / tf.sigma_V ** 2
+    tf.density_typ = [torch.tensor(0.6), torch.tensor(0.2)]
+    V = torch.rand(8, 8, 8, 2, dtype=torch.float64, generator=torch.Generator().manual_seed(2)) * 0.02
+    V[1:5, 1:7, 1:7, 0] += 0.5
+    V[5:7, 1:7, 1:7, 1] += 0.3                            # two voxels thick, so it has no inner voxel
+    tf.V = V
+    return tf, V
+
+
+@pytest.mark.parametrize("prior", ["quadratic", "qggmrf"])
+def test_relative_density_prior_gradient(prior):
+    """With density_relative, the density prior's gradient (dens_grad) matches central differences of its value, for
+    inner voxels, surface voxels and empty voxels of both materials."""
+    tf, V = _relative_density(prior)
+    g = tf.dens_grad(V, tf._dens_wts(V))
+    h = 1e-6
+    for idx in [(2, 3, 3, 0), (1, 1, 1, 0), (4, 3, 3, 0), (0, 0, 0, 0), (5, 3, 3, 1), (7, 7, 7, 1)]:
+        Vp, Vm = V.clone(), V.clone(); Vp[idx] += h; Vm[idx] -= h
+        num = (tf._dens_prior_value(Vp) - tf._dens_prior_value(Vm)) / (2 * h)
+        assert abs(float(g[idx]) - num) <= 1e-5 * max(1.0, abs(num))
+
+
+@pytest.mark.parametrize("prior", ["quadratic", "qggmrf"])
+def test_relative_density_prior_ignores_a_common_factor(prior):
+    """With density_relative, a common factor on a material's volume fractions changes neither the density prior's value
+    nor, along that direction, its gradient and curvature. The curvature is symmetric."""
+    tf, V = _relative_density(prior)
+    wts = tf._dens_wts(V)
+    value, scaled = tf._dens_prior_value(V), V * torch.tensor([0.9, 1.3], dtype=V.dtype)
+    assert tf._dens_prior_value(scaled) == pytest.approx(value, rel=1e-9)
+    size = float((tf.dens_grad(V, wts) * V).abs().sum())
+    assert float((tf.dens_grad(V, wts) * V).sum((0, 1, 2)).abs().max()) < 1e-9 * size
+    x, y = (torch.randn(V.shape, dtype=V.dtype, generator=torch.Generator().manual_seed(k)) for k in (3, 4))
+    assert float(tf.dens_lap(V, wts).abs().max()) < 1e-9 * float(tf.dens_lap(x, wts).abs().max())
+    assert float((y * tf.dens_lap(x, wts)).sum()) == pytest.approx(float((x * tf.dens_lap(y, wts)).sum()), rel=1e-9)
+    tf.density_relative = False
+    assert tf._dens_prior_value(scaled) != pytest.approx(value, rel=1e-3)
+
+
 def test_ikeda_carpenter_kernel():
     """The Ikeda-Carpenter kernel's rows are normalized and a sharp edge keeps its 50% point (median centring)."""
     from mbirtorch.hsnt.strain.model import Hybrid2
