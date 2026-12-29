@@ -551,8 +551,10 @@ class RayTraced:
         """Returns a RayTraced of base with this one's points, cut, support and move."""
         if base is self.base:
             return self
-        return RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
-                         self.on_the_fly, self.group_paths, self.slope_fill, self.even)
+        other = RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
+                          self.on_the_fly, self.group_paths, self.slope_fill, self.even)
+        other._mp.chip_moves = self._mp.chip_moves
+        return other
 
     def with_q(self, Q):
         """Returns this projector for Q stacked volumes. The copy shares the matrices."""
@@ -604,14 +606,44 @@ class RayTraced:
 
     def geometry_key(self):
         """Returns a value that describes this projector's geometry, as tomo._geometry_key does for the package's."""
-        return ('traced', self.points, self._fly_points, self.move, id(self._token), _geometry_key(self.base))
+        return ('traced', self.points, self._fly_points, self.move, id(self._token), _geometry_key(self.base),
+                tuple(self._chip_moves(s).tobytes() for s in range(len(self._views))))
+
+    def set_chip_moves(self, moves):
+        """Displaces the chips of a detector that is made of chips x chips equal parts. moves (series, chips, chips, 2)
+        holds each chip's place minus its place on the detector's even grid, along the rows and the channels, in detector
+        pixels. On a chip that is displaced by +1 channel, the sample's shadow appears one channel lower. None takes the
+        displacements away. Every projector with the same base follows them. Use it when the chips lie apart from their
+        nominal places. A fit must make its ray maps again afterwards (TomoFit.sync). It needs stored matrices."""
+        if moves is not None:
+            moves = np.array(moves, float)
+            if moves.ndim != 4 or moves.shape[0] != len(self._mp.parts) or moves.shape[1] != moves.shape[2] or moves.shape[3] != 2:
+                raise ValueError(f'set_chip_moves: the displacements have the shape {moves.shape}, not (series, chips, chips, 2)')
+        self._mp.chip_moves = moves
+
+    def _chip_moves(self, s):
+        """Returns the displacements (chips, chips, 2) of series s's chips. A detector without them counts as one chip."""
+        moves = self._mp.chip_moves
+        return np.zeros((1, 1, 2)) if moves is None else moves[s]
+
+    def _pixel_pitch(self):
+        """Returns the distance between the detector's pixels, in voxels."""
+        return self._mp.n / (getattr(self.base, 'n_det', None) or self._mp.n * self._mp.sub)
+
+    def chip_of_rays(self, s, chips):
+        """Returns the chip (rays per view,) of each ray of a view of series s, on a detector of chips x chips chips that
+        are numbered row by row."""
+        at = lambda x: np.clip(np.floor((x + self._mp.n / 2.0) * chips / self._mp.n).astype(int), 0, chips - 1)
+        rows, chans = self._cells[:2]
+        return at(rows) * chips + at(chans)
 
     # ---- the geometry ----
     def _series_geometry(self, s):
         """Returns a value that changes when series s's geometry changes."""
         mp = self._mp
         tr, p = mp.parts[s]
-        return (tr, p.angles.tobytes(), float(mp.offsets[s]), np.asarray(mp.view_extra[s], float).tobytes())
+        return (tr, p.angles.tobytes(), float(mp.offsets[s]), np.asarray(mp.view_extra[s], float).tobytes(),
+                self._chip_moves(s).tobytes())
 
     def _transform(self, s):
         """Returns series s's map from its frame to the volume's index axes (3, 3) and its shift (3,)."""
@@ -632,6 +664,10 @@ class RayTraced:
         off = float(mp.offsets[s]) + float(mp.view_extra[s][v])
         rows, chans, w, M = self._cells
         o = ((np.arange(M) + 0.5) / M - 0.5) * w
+        moves, chip_shift = self._chip_moves(s), None
+        if moves.any():                              # a chip's displacement moves the origin of its point rays
+            along = self._pixel_pitch() * np.stack([T[:, 2], T @ np.array([-math.sin(a), math.cos(a), 0.0])])       # the row and channel directions
+            chip_shift = np.repeat(moves.reshape(-1, 2)[self.chip_of_rays(s, len(moves))] @ along, M * M, 0)
         D = T @ np.array([math.cos(a), math.sin(a), 0.0])
         if device is not None:                       # the same points as a sum of a row's, a channel's and a fixed vector
             on = lambda x: torch.as_tensor(np.asarray(x, np.float64), device=device)
@@ -639,13 +675,14 @@ class RayTraced:
             fixed = T @ (-off * eu - shift) + (mp.n - 1) / 2.0 - np.asarray(self.move)
             J = (on(rows)[:, None] + on(o)[None, :])[:, :, None, None] * on(T[:, 2])
             U = (on(chans)[:, None] + on(o)[None, :])[:, None, :, None] * on(T @ eu) + on(fixed)
-            return (J + U).reshape(-1, 3), D
+            X = (J + U).reshape(-1, 3)
+            return (X if chip_shift is None else X + on(chip_shift)), D
         J = np.broadcast_to(rows[:, None, None] + o[None, :, None], (len(rows), M, M))
         U = np.broadcast_to(chans[:, None, None] + o[None, None, :], (len(rows), M, M)) - off
         P0 = np.stack([-math.sin(a) * U, math.cos(a) * U, J], -1).reshape(-1, 3)    # the series frame, centred
         c = (mp.n - 1) / 2.0
         X = (P0 - shift) @ T.T + c - np.asarray(self.move)
-        return X, D
+        return (X if chip_shift is None else X + chip_shift), D
 
     def _strips(self, s, v, nrm):
         """Returns the half width (k,) of a point ray's strip along each of the unit normals nrm (k, 3), in view v of
@@ -758,6 +795,8 @@ class RayTraced:
     def _ray_tensors(self, s, device):
         """Returns what triton_raytrace.project needs of series s on device: each view's direction, row vector, channel
         vector and origin (views, 12), the rays' rows and channels, and the point rays' offsets."""
+        if self._chip_moves(s).any():
+            raise NotImplementedError('RayTraced: displaced chips do not work with on_the_fly')
         geo, key = self._series_geometry(s), (s, str(device), self._fly_points)
         hit = self._rays_.get(key)
         if hit is None or hit[0] != geo:

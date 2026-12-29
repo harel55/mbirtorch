@@ -44,6 +44,8 @@ CHUNK_TOL = 1e-10                        # ... and the chunked planes' agreement
 STENCIL_SHAPE = (5, 6, 7)                # the grid of the block gradient's check against the written-out stencil
 STENCIL_TOL = 1e-12                      # ... and their agreement (float64)
 STENCIL_APART = 1e-3                     # ... and the least distance from plain central differences on that grid
+CHIP_MOVE = 0.37             # the displacement of the detector's chips (pixels)
+CHIP_TOL = 1e-5              # ... and the rays' largest error against a displaced mount, relative to the longest ray
 COMPILED_TOL = 1e-6          # the compiled tracer's entries against the others (voxels, float32)
 LAYER_ANGLE = 0.3            # the beam's angle to a partly filled layer (rad)
 LAYER_TOL = 0.005            # the layer's path may miss its share of a full layer's path by this much
@@ -737,6 +739,39 @@ def test_planes_without_the_run_time_compiler(monkeypatch):
         got = raytrace.plane_cuts(V.cuda())
     assert sum(issubclass(x.category, model.FallbackWarning) for x in w) == 1
     assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize('make', [lambda mp: mp, lambda mp: DetectorSubRays.from_multi(mp, 2)])
+def test_displaced_chips_see_the_sample_displaced(make):
+    """A displacement of every chip is a move of the mount: along the channels it is a channel offset, and along the rows
+    a shift along the rotation axis. A displacement of one chip changes only that chip's rays, by the same amount. The
+    numpy and the torch point rays agree."""
+    V = _blob()
+    base = lambda **kw: make(MultiProjector(N, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, kw.get('row', 0.0))), ANGLES)], 1,
+                                            [kw.get('channel', 0.0)], ror_mask=False))
+    rays = lambda p: p.fwd(V[..., None].float())
+    support = torch.ones(N, N, N, dtype=torch.bool)
+    plain, moved = RayTraced(base(), support=support), RayTraced(base(), support=support)
+    chips = np.zeros((1, 2, 2, 2))
+    for axis, name in ((0, 'row'), (1, 'channel')):
+        want = rays(RayTraced(base(**{name: -CHIP_MOVE}), support=support))
+        chips[:] = 0; chips[..., axis] = CHIP_MOVE
+        moved.set_chip_moves(chips)
+        assert float((rays(moved) - want).abs().max()) < CHIP_TOL * float(want.max())
+        chips[:] = 0; chips[0, 1, 0, axis] = CHIP_MOVE
+        moved.set_chip_moves(chips)
+        mine = torch.as_tensor(moved.chip_of_rays(0, 2) == 2).repeat(len(ANGLES))
+        got, old = rays(moved).squeeze(-1), rays(plain).squeeze(-1)
+        assert mine.numel() == got.numel() and torch.equal(got[~mine], old[~mine])
+        assert float((got[mine] - want.squeeze(-1)[mine]).abs().max()) < CHIP_TOL * float(want.max())
+    X, D = moved.point_rays(0, 1)
+    Y, D_ = moved.point_rays(0, 1, 'cpu')
+    assert np.abs(X - Y.numpy()).max() < 1e-12 and np.array_equal(D, D_)
+    key = moved.geometry_key()
+    moved.set_chip_moves(None)
+    assert moved.geometry_key() != key and torch.equal(rays(moved), rays(plain))
+    with pytest.raises(ValueError):
+        moved.set_chip_moves(np.zeros((2, 2, 2)))
 
 
 def test_paths_are_continuous_where_a_layer_empties_or_fills():

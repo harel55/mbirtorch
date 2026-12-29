@@ -545,6 +545,7 @@ class MultiProjector:
         self.n, self.Q, self.series = n, Q, list(series)
         offs = channel_offsets or [0.0] * len(self.series)
         self.offsets, self.ror_mask = [float(o) for o in offs], ror_mask
+        self.chip_moves = None                       # the displacements of the detector's chips (RayTraced.set_chip_moves)
         self.view_extra = [np.zeros(len(ang)) if view_extra is None or view_extra[k] is None else np.asarray(view_extra[k], float)
                            for k, (_, ang) in enumerate(self.series)]
         self.view_angle_extra = [np.zeros(len(ang)) if view_angle_extra is None or view_angle_extra[k] is None
