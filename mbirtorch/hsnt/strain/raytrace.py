@@ -128,9 +128,26 @@ def cut_mask(V, cut_min=CUT_MIN, grad_min=CUT_GRAD_MIN):
     return _cut_voxels(V.detach().to(torch.float64), cut_min, grad_min)[0]
 
 
+def _compiled_planes(x):
+    """Returns whether the planes of the tensor x are found by compiled kernels (nvrtc_raytrace), which need a CUDA device
+    and PyTorch's run-time compiler."""
+    if not x.is_cuda:
+        return False
+    from .nvrtc import available
+    if not available():
+        _warn_once(None, 'nvrtc', "PyTorch's CUDA run-time compiler (libnvrtc) was not found, so the planes of the partly filled voxels are "
+                   'found without compiled kernels. The planes are the same, and finding them takes many times longer. Install '
+                   'PyTorch from its own wheels, which bring the compiler, to use the kernels.')
+        return False
+    return True
+
+
 def plane_offsets(nrm, frac):
     """Returns the offsets (k,) of the planes with the unit normals nrm (k, 3) whose material side holds the volume
     fractions frac (k,) of their voxels. The offsets are those of plane_cuts."""
+    if _compiled_planes(nrm):
+        from .nvrtc_raytrace import offsets
+        return offsets(nrm, frac)
     s = nrm.abs().sum(-1)
     m = nrm.abs() / s[:, None]                     # the cube's corners turned so that every entry of m is positive
     alpha = cut_alpha(m, frac)
@@ -237,6 +254,9 @@ def plane_normals(Vd, mask, g=None):
     """Returns the outward unit normals (k, 3) that plane_cuts gives the k voxels of mask (n, n, n) in the float64 volume
     fractions Vd (n, n, n). g is block_gradient of Vd, when the caller has it. Use it when only some planes are needed."""
     nrm = _unit(-(block_gradient(Vd) if g is None else g)[mask])
+    if _compiled_planes(Vd):
+        from .nvrtc_raytrace import fit_planes
+        return fit_planes(Vd, mask, nrm)
     block, inside = block_values(Vd, mask)
     return torch.cat([fit_normals(block[i:i + CUT_FIT_CHUNK], inside[i:i + CUT_FIT_CHUNK], nrm[i:i + CUT_FIT_CHUNK])
                       for i in range(0, len(nrm), CUT_FIT_CHUNK)] or [nrm])

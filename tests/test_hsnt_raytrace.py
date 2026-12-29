@@ -699,6 +699,46 @@ def test_the_compiled_tracer_builds_the_same_matrices(with_cut, monkeypatch):
             assert float((p.values() - q.values()).abs().max()) < COMPILED_TOL
 
 
+def _planes_of(V, monkeypatch, compiled):
+    """plane_cuts of V on the GPU, with or without the compiled kernels (nvrtc_raytrace)."""
+    with monkeypatch.context() as m:
+        if not compiled:
+            m.setattr(raytrace, '_compiled_planes', lambda x: False)
+        return raytrace.plane_cuts(V.cuda())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+@pytest.mark.parametrize('volume', ['sphere', 'rough', 'full'])
+def test_the_compiled_kernels_find_the_same_planes(volume, monkeypatch):
+    """The planes of the compiled kernels (nvrtc_raytrace) are those of raytrace's own operations: for a sphere, for a
+    random volume that fills the grid to its sides, and for a full volume, which has none."""
+    from mbirtorch.hsnt.strain import nvrtc
+    if not nvrtc.available():
+        pytest.skip('PyTorch has no run-time compiler')
+    V = {'sphere': lambda: torch.as_tensor(_sphere_fractions(N, 0.35 * N)).float(), 'full': lambda: torch.ones(N, N, N),
+         'rough': lambda: torch.rand(N, N + 2, N - 3, generator=torch.Generator().manual_seed(6))}[volume]()
+    (mask, nrm, off), (mask_, nrm_, off_) = (_planes_of(V, monkeypatch, c) for c in (True, False))
+    assert torch.equal(mask, mask_) and bool(mask.any()) == (volume != 'full')
+    assert nrm.shape == nrm_.shape and off.shape == off_.shape and nrm.dtype == nrm_.dtype and off.dtype == off_.dtype
+    if volume != 'full':
+        assert float((nrm - nrm_).abs().max()) < COMPILED_TOL and float((off - off_).abs().max()) < COMPILED_TOL
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+def test_planes_without_the_run_time_compiler(monkeypatch):
+    """Without PyTorch's run-time compiler the planes are the same, and a FallbackWarning says so once."""
+    from mbirtorch.hsnt.strain import model, nvrtc
+    V = torch.as_tensor(_sphere_fractions(N, 0.35 * N)).float()
+    want = _planes_of(V, monkeypatch, False)
+    monkeypatch.setattr(nvrtc, 'available', lambda: False)
+    monkeypatch.setattr(model, '_PROCESS_WARNED', set())
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        got = raytrace.plane_cuts(V.cuda())
+    assert sum(issubclass(x.category, model.FallbackWarning) for x in w) == 1
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
 def test_paths_are_continuous_where_a_layer_empties_or_fills():
     """The top layer of a flat slab adds nearly no path when it is nearly empty, half of a full layer's path when it is
     half full, and nearly all of it when it is nearly full. LAYER_ANGLE turns the beam from the layer."""
