@@ -43,7 +43,7 @@ class VolumeStep:
     number of steps for which the followers keep their curvatures. A fit with the compiled passes (compiled_fit) makes them at every step. The solves take at
     most iters conjugate-gradient iterations each, and they end when the preconditioned residual's square falls below the share tol."""
 
-    def __init__(self, strain, edge_fill=0.01, placement=None, curvature_every=5, tol=1e-2, iters=300):
+    def __init__(self, strain, edge_fill=0.01, placement=None, curvature_every=5, tol=3e-2, iters=300):
         self.strain, self.tf, self.placement = strain, strain.tf, placement
         self.edge_fill, self.curvature_every, self.tol, self.iters = edge_fill, int(curvature_every), tol, int(iters)
         proj = self.tf.proj
