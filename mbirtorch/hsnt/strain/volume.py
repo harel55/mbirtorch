@@ -13,10 +13,12 @@ with a Placement, the mounts and the detector's chips follow each step.
         strain.step()"""
 import math
 
+import numpy as np
 import torch
 
 from . import compiled_fit
 from .balanced_strain import full_fraction
+from .geometry import directions_from_weights
 from .nvrtc_trace import FastTraced
 from .offset_grid import VolumeSlopes
 from .placement import PlacementFollowers
@@ -49,6 +51,7 @@ class VolumeStep:
         proj = self.tf.proj
         self._base, self._options = proj.base, dict(points=proj.points, group_paths=proj.group_paths)
         self._kept, self._age = None, 0
+        self._rays_symbol = self._prior_symbol = None
         self._length, self._limit, self._last_change = 1.0, None, None
         self.last = {}
         self._use(self.projector(self.tf.V))
@@ -87,11 +90,37 @@ class VolumeStep:
         tf.refresh_spread()
 
     # ---- the solve
-    def _solve(self, curvature, g, free, diagonal, x):
+    def _filter(self, rays, prior, free):
+        """Returns the preconditioner of the solve, a function of the residual (n, n, n) and of the voxels that are free. rays and prior are the shares of
+        the curvature's diagonal that come from the data and from the prior. The data determine a volume's coarse waves much better than its fine
+        ones, so that conjugate gradients with the diagonal alone need more iterations on finer grids. The preconditioner divides each spatial frequency by
+        the curvature that parallel rays all around the rotation axes give it, and by the prior's."""
+        if self._rays_symbol is None:
+            n, on = free.shape[0], dict(device=free.device, dtype=torch.float32)
+            f = torch.stack(torch.meshgrid(torch.fft.fftfreq(n, **on), torch.fft.fftfreq(n, **on), torch.fft.rfftfreq(n, **on), indexing='ij'))
+            directions = directions_from_weights(self._base.strain_weights())[:, [1, 0, 2]]                 # along the volume's array axes (y, x, z)
+            ends = np.cumsum([0] + [part[1].V for part in self._base.parts])
+            total = 0
+            for a, b in zip(ends[:-1], ends[1:]):            # each scan's rotation axis is the direction that its rays do not have
+                axis = torch.as_tensor(np.linalg.svd(directions[a:b])[2][-1], **on)
+                across = (f.pow(2).sum(0) - torch.einsum('a,axyz->xyz', axis, f) ** 2).clamp_min(0).sqrt()
+                total = total + (b - a) / across.clamp_min(0.5 / n)
+            self._rays_symbol = total / torch.fft.irfftn(total, s=(n,) * 3)[0, 0, 0]           # the diagonal of its operator is 1
+            self._prior_symbol = sum((2 * torch.sin(math.pi * x)) ** 2 for x in f) / 6
+        diagonal = rays + prior
+        share = float((prior / diagonal)[free].mean()) if bool(free.any()) else 0.0
+        damp, root = (1 - share) * self._rays_symbol + share * self._prior_symbol, diagonal.rsqrt()
+
+        def precondition(r, held):
+            u = root * held
+            return u * torch.fft.irfftn(torch.fft.rfftn((u * r).float()) / damp, s=r.shape).to(r.dtype)
+        return precondition
+
+    def _solve(self, curvature, g, free, precondition, x):
         """Solves curvature(x) = -g on the voxels free by conjugate gradients from the start x. Returns the solution and the iterations."""
-        first = float((g * g * free / diagonal).sum())
+        first = float((g * precondition(g, free)).sum())
         r = (-g - curvature(x) if bool(x.any()) else -g) * free
-        z = r / diagonal
+        z = precondition(r, free)
         d, rz, it = z.clone(), float((r * z).sum()), 0
         while it < self.iters and rz > self.tol * first:
             q = curvature(d) * free
@@ -99,18 +128,18 @@ class VolumeStep:
             if not dq > 0:
                 break
             x, r = x + rz / dq * d, r - rz / dq * q
-            z = r / diagonal
+            z = precondition(r, free)
             new = float((r * z).sum())
             d, rz, it = z + new / rz * d, new, it + 1
         return x, it
 
-    def _direction(self, curvature, g, free, diagonal, v, limit):
+    def _direction(self, curvature, g, free, precondition, v, limit):
         """Returns the step (n, n, n) that minimizes the quadratic model on the voxels free, within the bounds of the volume fractions v and within limit
         of them, and what the solves took."""
         top = self.tf.v_max
         x, its = torch.zeros_like(g), 0
         for k in range(SOLVES):
-            x, it = self._solve(curvature, g, free, diagonal, x * free)
+            x, it = self._solve(curvature, g, free, precondition, x * free)
             its += it
             out = free & (((v <= 0) & (x < 0)) | ((v >= top) & (x > 0)))
             if k == SOLVES - 1 or not bool(out.any()):
@@ -121,7 +150,7 @@ class VolumeStep:
         if bool(out.any()):                                  # these voxels stop at their limits, and the others adapt
             held = torch.where(out, torch.where(x < low, low, high), torch.zeros_like(x))
             rest = free & ~out
-            x, it = self._solve(curvature, g + curvature(held), rest, diagonal, x * rest)
+            x, it = self._solve(curvature, g + curvature(held), rest, precondition, x * rest)
             x, its = x * rest + held, its + it
         return torch.maximum(torch.minimum(x, high), low) * free, dict(iters=its, free=int(free.sum()), limited=int(out.sum()))
 
@@ -180,16 +209,16 @@ class VolumeStep:
         g = back(G) + tf.dens_grad(V, weights)[..., 0]
         seen = tf.proj.support
         free = tf._free_density(V, g[..., None])[..., 0] & seen
-        diagonal = slopes.tangent.with_q(1).back(F[:, 0, :1].to(v.dtype).contiguous())[..., 0]
+        of_rays = slopes.tangent.with_q(1).back(F[:, 0, :1].to(v.dtype).contiguous())[..., 0]
         of_prior = tf.dens_diag(weights)
-        diagonal = diagonal + (of_prior[..., 0] if of_prior.dim() == 4 else of_prior)
-        diagonal = diagonal.clamp_min(float(diagonal[free].max()) * DIAGONAL_FLOOR if bool(free.any()) else 1.0)
+        of_prior = (of_prior[..., 0] if of_prior.dim() == 4 else of_prior).expand_as(of_rays)
+        of_rays = of_rays.clamp_min(float((of_rays + of_prior)[free].max()) * DIAGONAL_FLOOR if bool(free.any()) else 1.0)
         if self._limit is None:
             self._limit, self._last_change = torch.full_like(v, float(tf.v_max)), torch.zeros_like(v)
         fill = v / full.to(v.dtype)
         limit = torch.minimum(torch.minimum(fill, (1 - fill).abs()).clamp_min(LEAST_MOVE) * full.to(v.dtype), self._limit)
         limit = torch.where(near, limit, torch.full_like(v, float(tf.v_max)))
-        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, diagonal, v, limit)
+        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, self._filter(of_rays, of_prior, free), v, limit)
 
         # the line search
         followers, places = block.state(), None if moved is None else place.state()
