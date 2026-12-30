@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain.balanced_strain import BalancedStrain
+from mbirtorch.hsnt.strain.geometry import directions_from_weights
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
 from mbirtorch.hsnt.strain.placement import Placement
@@ -29,24 +30,36 @@ def ellipsoid(grow=0.0):
     return inside.reshape(N, 8, N, 8, N, 8).mean((1, 3, 5))
 
 
-def scene(places=False, gain=False):
-    """Returns a VolumeStep whose fit is at the truth and holds noise-free data, with the true volume fractions."""
+def scene(places=False, gain=False, textured=False):
+    """Returns a VolumeStep whose fit is at the truth and holds noise-free data, with the true volume fractions. textured gives every voxel a texture and
+    the metal elastic anisotropy, as the compiled passes need them."""
     V = ellipsoid()
     lam = np.linspace(2.0, 4.4, BINS)
-    M = Hybrid2(lam, np.full_like(lam, DOSE), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=1, device=DEV, dtype=torch.float32)
+    M = Hybrid2(lam, np.full_like(lam, DOSE), [('bcc', (2.8665 * 0.99, 2.8665 * 1.01))], smooth_degree=3, n_contam=0 if textured else 1, device=DEV, dtype=torch.float32,
+                **(dict(shape_model='cubic468', texture_basis=39) if textured else {}))
+    if textured:
+        count = len(M.mats[0]['ns'])
+        M.set_dec(0, np.linspace(0.85, 1.15, count), np.linspace(-0.05, 0.05, count))
     g, sl = torch.zeros(M.n_global, dtype=torch.float64, device=DEV), M.slices[0]
     g[sl['a']] = 2.8665; g[sl['h'][0]:sl['h'][1]] = 0.3; g[sl['c'][0]] = 0.2
     base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False)
     P = sum(base.counts)
-    fit = FitB(M, torch.ones(P, M.K, device=DEV), g, torch.ones(P, 1, device=DEV), torch.zeros(M.J, M.K, device=DEV), eps=torch.zeros(P, 1, device=DEV), chunk=4096)
+    fit = FitB(M, torch.ones(P, M.K, device=DEV), g, torch.ones(P, 1, device=DEV), torch.zeros(M.J, M.K, device=DEV), eps=torch.zeros(P, 1 + textured, device=DEV), chunk=4096)
     x = (torch.arange(N, dtype=torch.float32, device=DEV) - (N - 1) / 2) / N
     y, x, z = torch.meshgrid(x, x, x, indexing='ij')
     E = 1e-3 * torch.stack([4 * x * y, 6 * z * z - 3 * x, 3 * y + 2 * x * z, 5 * x * x - y, 4 * y * z + x, 3 * z - 5 * x * y], -1)[..., None, :]
+    if textured:
+        weights = base.strain_weights()
+        M.view_dirs = directions_from_weights(np.asarray(weights))
+        fit.ray_view = torch.arange(len(weights), device=DEV).repeat_interleave(P // len(weights))
     tf = TomoFit(fit, base, V[..., None].clone(), E, weights=torch.as_tensor(base.strain_weights(), device=DEV), elastic=[(211e9, 0.29)], density_smooth=True)
     tf.density_relative = True
     tf.set_density_rel(1.0)                              # a weak prior, so that the data decide
     tf.set_transmission_average(2)
     tf.proj = FastTraced(tf.proj, cut=V)
+    if textured:
+        tf.set_texture_voxels()
+        tf.Tx = 0.2 * torch.randn(tf.Tx.shape, generator=torch.Generator().manual_seed(2)).to(tf.Tx)
     if places:
         tf.proj.set_chip_moves(np.zeros((len(MOUNTS), CHIPS, CHIPS, 2)))
     tf.edge_spread = tf.edge_skew = True

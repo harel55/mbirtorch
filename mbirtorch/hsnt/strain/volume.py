@@ -15,8 +15,8 @@ import math
 
 import torch
 
+from . import compiled_fit
 from .balanced_strain import full_fraction
-from .followers import GlobalFollowers
 from .nvrtc_trace import FastTraced
 from .offset_grid import VolumeSlopes
 from .placement import PlacementFollowers
@@ -40,8 +40,8 @@ class VolumeStep:
     The fit needs one material and a FastTraced projector. The step takes the number of point rays and group_paths from that projector, and it puts a
     projector with a cut in its place. edge_fill is the volume fraction from which the slope of an empty or full surface voxel is taken
     (RayTraced's slope_fill). placement (placement.Placement) lets the mounts and chips follow, once its refresh or step has run. curvature_every is the
-    number of steps for which the followers keep their curvatures. The solves take at most iters conjugate-gradient iterations each, and they end when
-    the preconditioned residual's square falls below the share tol."""
+    number of steps for which the followers keep their curvatures. A fit with the compiled passes (compiled_fit) makes them at every step. The solves take at
+    most iters conjugate-gradient iterations each, and they end when the preconditioned residual's square falls below the share tol."""
 
     def __init__(self, strain, edge_fill=0.01, placement=None, curvature_every=5, tol=1e-2, iters=300):
         self.strain, self.tf, self.placement = strain, strain.tf, placement
@@ -148,7 +148,7 @@ class VolumeStep:
         full, near = surface
         self._use(self.projector(V, surface))
         fit.refresh_open_beam()
-        block = GlobalFollowers(fit, self._kept if self._age < self.curvature_every else None)
+        block = compiled_fit.followers(tf, self._kept if self._age < self.curvature_every else None)
         self._kept, self._age = block.kept, 1 if block.fresh else self._age + 1
         F, G, data = block.system
         fit.remember_data_loss(data)

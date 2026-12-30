@@ -66,23 +66,30 @@ class GlobalFollowers:
         else:
             gradient, self.kept = fit.global_grad(index).double(), kept                          # with the penalties
         self.system = (self.kept['F'], torch.cat(ray_gradient), float(loss))
-        H = self.kept['H'] + penalty_curvature
-        at, low, high = fit.g[self.index], M.lb[self.index], M.ub[self.index]
-        free = ~(((at <= low) & (gradient > 0)) | ((at >= high) & (gradient < 0)))
+        self._build(gradient, self.kept['H'] + penalty_curvature, torch.cat(gain_gradient) if self.dg is not None else None, getattr(fit, 'group', 1))
+
+    def _build(self, gradient, H, gain_gradient, group):
+        """Sets the followers' gradient and factors their curvature. gradient and H belong to the global parameters. gain_gradient holds the loss's
+        derivatives with respect to the logarithm of the gain, for each row of the data's gain or for each of the group rays of every row."""
+        M, own = self.fit.M, len(self.index)
+        at, low, high = self.fit.g[self.index], M.lb[self.index], M.ub[self.index]
+        free = torch.ones(self.n, dtype=torch.bool, device=gradient.device)
+        free[:own] = ~(((at <= low) & (gradient[:own] > 0)) | ((at >= high) & (gradient[:own] < 0)))
         self.sizes = [self.n, 0, 0, 0, 0]
         self.pattern_curvature = self.pattern_cross = None
         self.gradient = gradient
         if self.dg is not None:
-            self._set_rows()
-            self.gradient = torch.cat([gradient, self._gain_sums(torch.cat(gain_gradient))])
+            self._set_rows(group)
+            self.gradient = torch.cat([gradient, self._gain_sums(gain_gradient)])
             self.gradient[-self.sizes[4]:] += self._pattern_prior() * self.dg['s']
             H = self._add_gain(H)
         self._factor(H, free)
 
     # ---- the detector gain ----
-    def _set_rows(self):
-        """Sets each ray's places among the gain's parameters, and its log gain's derivatives with respect to them."""
-        dg, group = self.dg, getattr(self.fit, 'group', 1)
+    def _set_rows(self, group):
+        """Sets each ray's places among the gain's parameters, and its log gain's derivatives with respect to them. Every row of the gain stands for
+        group rays."""
+        dg = self.dg
         by_ray = lambda x: x if group == 1 else x.repeat_interleave(group, 0)
         self.sizes = [self.n, dg['c'].numel(), dg['a'].numel(), 0 if dg['b'] is None else dg['b'].numel(), dg['s'].numel()]
         self.view, self.pixel = by_ray(dg['view']), by_ray(dg['pixel'])

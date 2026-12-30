@@ -11,12 +11,13 @@ and it always belongs to a body in equilibrium with free surfaces (nvrtc_balance
         strain.step()
         strain.refit_amplitude()
 
-It needs a CUDA GPU and a fit whose projector is a FastTraced (nvrtc_trace)."""
+It needs a CUDA GPU and a fit whose projector is a FastTraced (nvrtc_trace). compiled_fit.install makes the fit several times faster. Call it before
+start()."""
 import math
 
 import torch
 
-from mbirtorch.hsnt.strain import tomo
+from mbirtorch.hsnt.strain import compiled_fit, tomo
 from mbirtorch.hsnt.strain.nvrtc_balance import FastBalance
 from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES, OffsetRays, edge_mean, from_centres, to_centres
 from mbirtorch.qggmrf import b_tilde_by_definition
@@ -130,6 +131,8 @@ class BalancedStrain:
         tf = self.tf
         tf.E = from_centres(tf.E, tf.V[..., 0])
         tf.rays, tf.refresh_spread = self.rays, self.refresh_spread
+        if compiled_fit.passes(tf) is not None:
+            tf.fast.own_spread = lambda: self.microstrain
         return self._put_in_balance()
 
     def _put_in_balance(self):
@@ -238,6 +241,10 @@ class BalancedStrain:
         tf.refresh_spread()
         fit.refresh_open_beam()
         tf._sync_if_needed()
+        if compiled_fit.passes(tf) is not None:
+            s = tf.fast.ray_system()
+            fit.remember_data_loss(s['loss'])
+            return s['F'], s['G']
         cache, k = fit._state(fit.g), 3 if tf.anisotropic else 2
         G = torch.zeros(fit.P, k, device=fit.device, dtype=torch.float64)
         F = torch.zeros(fit.P, k, k, device=fit.device, dtype=torch.float64)
