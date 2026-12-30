@@ -28,7 +28,7 @@ from .volume import VolumeStep
 ITERATIONS = 60             # the most iterations of a fit
 SMOOTH_SD = 3e-4            # the scale of the strain's smoothness prior (BalancedStrain)
 MICROSTRAIN = 850e-6        # the metal's own spread of strain at the start
-CRYSTALLITES = 400.0        # the size of the metal's crystallites at the start (angstrom)
+CRYSTALLITES = 4000.0       # the size of the metal's crystallites at the start (angstrom)
 STRAIN_FROM = 2             # the strain and the volume fractions move from this iteration on. The first one settles the texture, the gain and the spectrum
 PLACES_FROM = 2             # ... and the scans and chips from this one on
 TEXTURE_EVERY, PLACES_EVERY, GLOBALS_EVERY = 3, 3, 5        # iterations from one of these steps to the next
