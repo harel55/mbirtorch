@@ -621,6 +621,10 @@ class RayTraced:
                 raise ValueError(f'set_chip_moves: the displacements have the shape {moves.shape}, not (series, chips, chips, 2)')
         self._mp.chip_moves = moves
 
+    def base_chip_moves(self):
+        """Returns the displacements that set_chip_moves set, or None."""
+        return self._mp.chip_moves
+
     def _chip_moves(self, s):
         """Returns the displacements (chips, chips, 2) of series s's chips. A detector without them counts as one chip."""
         moves = self._mp.chip_moves
