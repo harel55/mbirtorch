@@ -835,3 +835,42 @@ def test_point_rays_on_a_device():
     for s in range(len(MOUNTS)):
         (X, D), (Y, E) = rt.point_rays(s, 3), rt.point_rays(s, 3, 'cpu')
         assert Y.dtype == torch.float64 and np.allclose(X, Y.numpy(), rtol=0, atol=1e-11) and np.array_equal(D, E)
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_held_planes_keep_their_directions(device):
+    """With the planes held, a step of one voxel's volume fraction leaves the directions of the neighbours' planes. A voxel that comes
+    into the cut from full gets a plane of its own."""
+    base = MultiProjector(N, [('x', np.linspace(0, np.pi, 5, endpoint=False))], 1, ror_mask=False)
+    V = _sphere_fractions(N, 3.7).to(device).double()
+    ref = RayTraced(base, cut=V)
+    index, nrm, _ = ref._cut_planes(device)
+    at = index[len(index) // 2]
+    V2 = V.clone().reshape(-1)
+    V2[at] += 0.05 if V2[at] < 0.5 else -0.05
+    entering = torch.nonzero((V2 >= 1) & raytrace.boundary_voxels(V).reshape(-1))[0, 0]
+    V2[entering] = 0.9
+    V2 = V2.reshape(V.shape)
+    free, held = RayTraced(base, cut=V2), RayTraced(base, cut=V2)
+    held.hold_planes(ref)
+    i2, n2, off = held._cut_planes(device)
+    old = torch.isin(i2, index)
+    assert torch.equal(i2[old], index) and torch.equal(n2[old], nrm)
+    assert i2[~old].tolist() == [int(entering)]
+    assert not torch.equal(free._cut_planes(device)[1][torch.isin(free._cut_planes(device)[0], index)], nrm)
+    assert torch.allclose(raytrace.plane_offsets(n2, V2.reshape(-1)[i2]), off)
+    on_cpu = held._cut_planes('cpu')
+    assert torch.equal(on_cpu[1], n2.cpu())                  # the held planes serve every device
+    with pytest.raises(RuntimeError, match='first projection'):
+        held.hold_planes(ref)
+    with pytest.raises(ValueError, match='cut'):
+        RayTraced(base).hold_planes(ref)
+
+
+def test_a_projector_held_at_its_own_cut_is_the_same():
+    base = MultiProjector(N, [('x', np.linspace(0, np.pi, 5, endpoint=False))], 1, ror_mask=False)
+    V = _sphere_fractions(N, 3.7).double()
+    ref, held = RayTraced(base, cut=V), RayTraced(base, cut=V)
+    held.hold_planes(ref)
+    x = V[..., None].float().contiguous()
+    assert torch.equal(ref.fwd(x), held.fwd(x))

@@ -782,10 +782,39 @@ class RayTraced:
         offsets. They are found once for each device, so every series' matrices use the same planes."""
         key = str(torch.device(device))
         hit = self._planes.get(key)
+        if hit is None and self._planes:
+            hit = self._planes[key] = tuple(x.to(device) for x in next(iter(self._planes.values())))
         if hit is None:
             mask, nrm, off = plane_cuts(self.cut.to(device))
             hit = self._planes[key] = (torch.nonzero(mask.reshape(-1))[:, 0], nrm, off)
         return hit
+
+    def hold_planes(self, other):
+        """Gives the planes of this projector's cut the directions that they have in the traced projector other, whose cut is a
+        nearby one. Use it for the trials of a step on the volume fractions, before the first projection. The rays then change
+        smoothly with the volume fractions.
+
+        A voxel whose volume fraction can be cut in both projectors is cut here if it is cut in other, with other's normal. Its
+        offset still gives it its own volume fraction. Every other voxel gets the plane that plane_cuts finds. The copies that
+        moved made are projectors of their own."""
+        if self.cut is None or other.cut is None:
+            raise ValueError('RayTraced.hold_planes needs two projectors with a cut')
+        if self._planes:
+            raise RuntimeError('RayTraced.hold_planes must come before the first projection')
+        device = other.cut.device
+        index, theirs, _ = other._cut_planes(device)
+        cut, before = (x.to(device, torch.float64).reshape(-1) for x in (self.cut, other.cut))
+        both = (cut > CUT_MIN) & (cut < 1 - CUT_MIN) & (before > CUT_MIN) & (before < 1 - CUT_MIN)
+        held = torch.zeros_like(both)
+        held[index] = both[index]
+        volume = cut.reshape(self.cut.shape)
+        own, gradient = _cut_voxels(volume, CUT_MIN, CUT_GRAD_MIN)
+        fresh = own & ~both.reshape(own.shape)
+        nrm = torch.zeros(len(cut), 3, dtype=torch.float64, device=device)
+        nrm[index] = theirs.to(torch.float64)
+        nrm[fresh.reshape(-1)] = plane_normals(volume, fresh, gradient).to(torch.float64)
+        index = torch.nonzero(held | fresh.reshape(-1))[:, 0]
+        self._planes[str(device)] = index, nrm[index], plane_offsets(nrm[index], cut[index])
 
     def _box(self):
         """Returns the first and the last voxel along each axis that the rays see, as two lists."""
