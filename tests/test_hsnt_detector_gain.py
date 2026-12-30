@@ -284,3 +284,28 @@ def test_the_prior_bounds_pixels_with_few_data():
         assert (drops[-1]['pattern_width'] > 0) == prior and (drops[-1]['pattern_prior'] > 0) == prior
     assert error[True][0] < DRIFT and error[False][0] > 2 * error[True][0]
     assert error[True][1] <= error[False][1]
+
+
+def test_recovers_the_levels_behind_the_sample():
+    """At the true volume, the gain step recovers a brightness behind the sample that drifts against the air beside it. The levels' mean over the
+    views stays 0, so a brightness that is the same in every view is left to the volume."""
+    m = _model_transmission()
+    ell = _drift(m.shape[0])
+    view, pixel, tile, nv = _layout(m.shape[0])
+    behind = (m.mean(1) < 0.98 * m.mean(1).max()).double()
+    level = DRIFT * np.cos(np.arange(nv))
+    level = torch.as_tensor(level - level.mean())[torch.as_tensor(view)]
+    fits = []
+    for same in (0.0, 0.05):
+        T = m * torch.exp(ell + (level + same) * behind)[:, None]
+        tf = _tomo(T, _truth())
+        tf.fit.set_detector_gain(view, pixel, nv, N * N, tile=tile, pattern_prior=False, behind=behind)
+        for _ in range(4):
+            tf.detector_gain_step()
+        fits.append(tf.fit.detector_gain)
+    assert float((fits[0]['gain'].log() - ell - level * behind).abs().max()) < GAIN_TOL
+    for dg in fits:
+        assert float(dg['b'].mean(0).abs().max()) < 1e-10
+        assert abs(float(dg['a'].mean())) < 1e-10
+    with pytest.raises(ValueError, match='behind'):
+        tf.fit.set_detector_gain(view, pixel, nv, N * N, behind=behind[1:])

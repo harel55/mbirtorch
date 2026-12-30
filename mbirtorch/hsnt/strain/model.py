@@ -2272,6 +2272,15 @@ class _BandLater:
         self.x = x
 
 
+def log_detector_gain(dg, a, s, c, b=None):
+    """Returns the logarithm of each row's gain in the detector gain dg (FitB.detector_gain), for the views' pattern levels a, the pattern s, the
+    levels c per view and tile, and the levels b per view and tile behind the sample (None: none)."""
+    v, p = dg["view"], dg["pixel"]
+    level = v * dg["n_tiles"] + dg["tile"][p]
+    out = c.reshape(-1)[level] + a[v] * s[p]
+    return out if b is None else out + b.reshape(-1)[level] * dg["behind"]
+
+
 class FitB:
     """Stage-B fit: per-pixel maps (and strain), global parameters by Levenberg-Marquardt Fisher scoring with
     derivatives by the chain rule through the banded operator, contamination per bin."""
@@ -2740,7 +2749,8 @@ class FitB:
     # not, which separates the pattern from the volume. The gains are kept in the data: the transmission is divided by
     # the gain and the counts at T = 1 are multiplied by it, which leaves the Poisson likelihood exactly that of the
     # model times the gain.
-    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None, series=None, pattern_prior=True):
+    def set_detector_gain(self, view, pixel, n_views, n_pixels, tile=None, extra_rows=None, series=None, pattern_prior=True,
+                          behind=None):
         """Fit a detector gain that drifts during the experiment, from the transmission alone, with detector_gain_step.
         view (rows of T,) long: each detector pixel's view; pixel (rows,) long: its place on the detector, the same for
         every view and series (0 to n_pixels - 1); tile (n_pixels,) long: each place's detector tile, which has its own
@@ -2752,7 +2762,10 @@ class FitB:
         (None: mean 0 over all views). The gain starts at 1. Not with a shared open beam or open_beam_obs.
         pattern_prior: the pattern's values have a normal prior with mean 0, and the data set its width. The prior keeps
         the value of a pixel with few data from growing without limit. A pixel with many data keeps almost the value that
-        its data give. With False there is no prior."""
+        its data give. With False there is no prior.
+        behind (rows,) marks the pixels behind the sample with 1 and the others with 0. These pixels then get a further
+        level per view and tile, whose mean over the views of each series is 0. Use it when the brightness behind the
+        sample drifts against the air beside it (None: no such level)."""
         self._detector_gain_check()
         dev, rows = self.device, self._T.shape[0]
         view = torch.as_tensor(view, device=dev, dtype=torch.long)
@@ -2770,13 +2783,19 @@ class FitB:
                   else torch.as_tensor(series, device=dev, dtype=torch.long))
         if series.shape != (int(n_views),):
             raise ValueError(f"series needs one entry per view ({int(n_views)})")
+        if behind is not None:
+            behind = torch.as_tensor(behind, device=dev).reshape(-1).double()
+            if behind.shape != (rows,):
+                raise ValueError(f"behind needs one entry per row of T ({rows})")
         self.detector_gain = dict(view=view, pixel=pixel, tile=tile, extra=extra, n_views=int(n_views), series=series,
                                   n_pixels=int(n_pixels), n_tiles=n_tiles,
                                   a=torch.zeros(n_views, dtype=torch.float64, device=dev),
                                   s=torch.zeros(n_pixels, dtype=torch.float64, device=dev),
                                   c=torch.zeros(n_views, n_tiles, dtype=torch.float64, device=dev),
                                   gain=torch.ones(rows, dtype=torch.float64, device=dev), started=False,
-                                  pattern_prior=bool(pattern_prior), width=0.0)
+                                  pattern_prior=bool(pattern_prior), width=0.0, behind=behind,
+                                  b=None if behind is None else torch.zeros(n_views, n_tiles, dtype=torch.float64,
+                                                                            device=dev))
 
     def _detector_gain_check(self):
         if self.shared_open_beam is not None:
@@ -2858,6 +2877,7 @@ class FitB:
         # the views' levels use each view's own rows: the likelihood's for its views, the extra rows for the others
         q = torch.where(live_v[v], w, extra.double() if extra is not None else torch.zeros_like(w))
         a, s, c = dg["a"].clone(), dg["s"].clone(), dg["c"].clone()
+        b = None if dg["b"] is None else dg["b"].clone()
         sr = dg["series"]                             # the levels' mean is held at 0 within each series
         nS = int(sr.max()) + 1
         group_sum = lambda x: torch.zeros(nS, dtype=torch.float64, device=dev).index_add_(0, sr, x)
@@ -2868,15 +2888,15 @@ class FitB:
             a = self._gain_gauge(a - group_sum(a * live_v)[sr] / n_live[sr] * live_v, None, live_v)[0]
             dg["started"] = True
 
-        def log_gain(a_, s_, c_):
-            return c_.reshape(-1)[vt] + a_[v] * s_[p]
+        def log_gain(*levels):
+            return log_detector_gain(dg, *levels)
 
-        def nll(a_, s_, c_, wt):
-            ell = log_gain(a_, s_, c_)
+        def nll(a_, s_, c_, b_, wt):
+            ell = log_gain(a_, s_, c_, b_)
             return all_sum_float(float((wt * (torch.exp(ell) * Mr - Y * ell)).sum()), dev)
 
-        def parts(a_, s_, c_, wt):
-            mu = torch.exp(log_gain(a_, s_, c_)) * Mr
+        def parts(a_, s_, c_, b_, wt):
+            mu = torch.exp(log_gain(a_, s_, c_, b_)) * Mr
             return wt * (mu - Y), wt * mu                     # the gradient and the Fisher information in the log gain
 
         def search(old, new, wt, width=0.0):
@@ -2890,10 +2910,10 @@ class FitB:
                     return trial
             return old
 
-        f_start, width = nll(a, s, c, w), 0.0
+        f_start, width = nll(a, s, c, b, w), 0.0
         for _ in range(iters):
             # the pattern: one value per pixel, its mean over each tile held at 0 (a multiplier per tile)
-            gr, fi = parts(a, s, c, w)
+            gr, fi = parts(a, s, c, b, w)
             Gp = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, a[v] * gr)
             Fp = torch.zeros(nP, dtype=torch.float64, device=dev).index_add_(0, p, a[v] ** 2 * fi)
             all_sum(Gp); all_sum(Fp)
@@ -2909,35 +2929,42 @@ class FitB:
             sums = lambda x: torch.zeros(nT, dtype=torch.float64, device=dev).index_add_(0, tile, x)
             lam = (sums(Gp * inv) - sums(s * ok)) / sums(inv).clamp_min(MODEL_FLOOR)
             ds = torch.where(ok, -(Gp - lam[tile]) * inv, torch.zeros_like(s))
-            a, s, c = search((a, s, c), lambda k: (a, s + k * ds, c), w, width)
-            # the views: each view's tile levels and its pattern level, the pattern levels' mean held at 0
-            gr, fi = parts(a, s, c, q)
-            sp = s[p]
-            H = torch.zeros(nV, nT + 1, nT + 1, dtype=torch.float64, device=dev)
-            Gv = torch.zeros(nV, nT + 1, dtype=torch.float64, device=dev)
-            Hf, Gf = H.reshape(nV, -1), Gv
-            Hf.index_put_((v, t * (nT + 1) + t), fi, accumulate=True)
-            Hf.index_put_((v, t * (nT + 1) + nT), sp * fi, accumulate=True)
-            Hf.index_put_((v, nT * (nT + 1) + t), sp * fi, accumulate=True)
-            Hf.index_put_((v, torch.full_like(v, nT * (nT + 1) + nT)), sp ** 2 * fi, accumulate=True)
-            Gf.index_put_((v, t), gr, accumulate=True)
-            Gf.index_put_((v, torch.full_like(v, nT)), sp * gr, accumulate=True)
+            a, s, c, b = search((a, s, c, b), lambda k: (a, s + k * ds, c, b), w, width)
+            # the views: each view's tile levels, its levels behind the sample and its pattern level. The means of the
+            # last two are held at 0
+            gr, fi = parts(a, s, c, b, q)
+            terms = [(t, torch.ones_like(fi))] + ([] if b is None else [(nT + t, dg["behind"])])
+            nl = nT * len(terms)                                 # the pattern level's place, after the tiles' levels
+            terms.append((torch.full_like(v, nl), s[p]))
+            H = torch.zeros(nV, nl + 1, nl + 1, dtype=torch.float64, device=dev)
+            Gv = torch.zeros(nV, nl + 1, dtype=torch.float64, device=dev)
+            for i, x in terms:
+                Gv.index_put_((v, i), x * gr, accumulate=True)
+                for j, y in terms:
+                    H.index_put_((v, i, j), x * y * fi, accumulate=True)
             all_sum(H); all_sum(Gv)
             diag = torch.diagonal(H, dim1=1, dim2=2)
-            diag += (diag <= 0).double()                         # an empty tile or a zero pattern: no move
+            empty = diag <= 0
+            diag += empty.double()                               # an empty tile or a zero pattern: no move
             Hi = torch.linalg.inv(H)
             HG = (Hi @ Gv[..., None])[..., 0]
-            hia = Hi[:, nT, nT] * live_v
-            mu_ = (group_sum(HG[:, nT] * live_v) - group_sum(a * live_v)) / group_sum(hia).clamp_min(MODEL_FLOOR)
-            dx = -(HG - mu_[sr][:, None] * Hi[:, :, nT] * live_v[:, None])
+            held = torch.arange(nT, nl + 1, device=dev)          # the levels whose means stay 0: one multiplier each
+            now = a[:, None] if b is None else torch.cat([b, a[:, None]], 1)
+            on = ((~empty) & live_v[:, None])[:, held].double()
+            by_series = lambda x: torch.zeros(nS, *x.shape[1:], dtype=torch.float64, device=dev).index_add_(0, sr, x)
+            A = by_series(Hi[:, held][:, :, held] * on[:, :, None] * on[:, None])
+            A = A + torch.diag_embed((torch.diagonal(A, dim1=1, dim2=2) <= 0).double())
+            mu_ = torch.linalg.solve(A, by_series((HG[:, held] - now) * on)[..., None])[..., 0][sr] * on
+            dx = -(HG - (Hi[:, :, held] @ mu_[..., None])[..., 0]) * ~empty
             for views, wt in ((live_v, w), (extra_v, q * extra_v[v])):     # separately: the extra rows move only
                 d_ = dx * views[:, None]                                    # their own views
-                a, s, c = search((a, s, c), lambda k: (a + k * d_[:, nT], s, c + k * d_[:, :nT]), wt)
+                a, s, c, b = search((a, s, c, b), lambda k: (
+                    a + k * d_[:, nl], s, c + k * d_[:, :nT], None if b is None else b + k * d_[:, nT:nl]), wt)
             a, s = self._gain_gauge(a, s, live_v)
-        f_end = nll(a, s, c, w)
-        dg["a"], dg["s"], dg["c"], dg["width"] = a, s, c, width
-        dg["gain"] = torch.exp(log_gain(a, s, c))              # a new tensor: the remembered data loss is stale
-        return dict(loss_drop=f_start - f_end, max_abs_log_gain=float(log_gain(a, s, c).abs().max()),
+        f_end = nll(a, s, c, b, w)
+        dg["a"], dg["s"], dg["c"], dg["b"], dg["width"] = a, s, c, b, width
+        dg["gain"] = torch.exp(log_gain(a, s, c, b))              # a new tensor: the remembered data loss is stale
+        return dict(loss_drop=f_start - f_end, max_abs_log_gain=float(log_gain(a, s, c, b).abs().max()),
                     pattern_width=width, pattern_prior=self._gain_pattern_prior(s, width))
 
     @staticmethod
