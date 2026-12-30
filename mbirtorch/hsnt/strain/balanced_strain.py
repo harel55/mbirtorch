@@ -55,6 +55,14 @@ def drop_specks(fill):
     return fill * torch.as_tensor(keep[pieces], device=fill.device) if keep.any() else fill
 
 
+def full_fraction(tf, V=None):
+    """Returns the volume fraction that counts as a full voxel: the median of V (n, n, n, 1), or of the fit's own fractions, over the material's
+    voxels. It is one when the material has none."""
+    V = (tf.V if V is None else V).detach().double()
+    own = tf.material_voxels(V)
+    return V[own].median().clamp_min(torch.finfo(V.dtype).tiny) if bool(own.any()) else torch.ones((), dtype=V.dtype, device=V.device)
+
+
 def parabola_minimum(points):
     """Returns the place of the minimum of the parabola through three points (x, y), or None when the parabola does not open upward."""
     (x0, y0), (x1, y1), (x2, y2) = points
@@ -89,9 +97,7 @@ class BalancedStrain:
     def _make_body(self):
         """Makes the fills, the force balance and the prior's masks from the fit's volume fractions."""
         V = self.tf.V.detach()[..., 0].double()
-        own = self.tf.material_voxels()[..., 0]
-        full = V[own].median() if bool(own.any()) else torch.ones((), dtype=V.dtype, device=V.device)
-        fill = (V / full.clamp_min(torch.finfo(V.dtype).tiny)).clamp(0, 1)
+        fill = (V / full_fraction(self.tf)).clamp(0, 1)
         fill = drop_specks(fill * (fill > self.min_fill))
         parts = torch.stack([fill] + [edge_mean(fill, c) for c in SHEAR_AXES])
         parts = parts * (parts > LOCATION_FILL)

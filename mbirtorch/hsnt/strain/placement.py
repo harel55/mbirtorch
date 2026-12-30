@@ -49,7 +49,8 @@ class Placement:
                            for c in range(1, many) for axis in range(2)]
         self.n = len(self.names)
         self.cap = torch.tensor([MOUNT_MAX_STEP[_kind(k) if s is not None and np.isscalar(k) else 2] for s, k in self.names], dtype=torch.float64)
-        self.slopes = None
+        self.scans = torch.tensor([np.isscalar(k) for _, k in self.names], device=self.tf.w_ray.device, dtype=torch.float64)      # one for a mount's unknowns
+        self.slopes, self.chips_follow = None, True
 
     # ---- the derivatives
     def _chip_changes(self):
@@ -104,6 +105,7 @@ class Placement:
         of_ray = [tf.proj.chip_of_rays(s, self.side) + many * v for s, v in
                   ((s, v) for v, s in enumerate(s for s, count in enumerate(self.views) for _ in range(count)))]
         self.group = torch.as_tensor(np.concatenate(of_ray), device=device)
+        self.chips_follow = True
 
     def _ray_sums(self):
         """Returns each ray's path, strain sum and, with anisotropic elastic constants, trace sum (rays, k), in double precision."""
@@ -196,21 +198,30 @@ class PlacementFollowers:
     """The mounts and chips of a Placement that follow a step of the volume fractions, eliminated from its Gauss-Newton system. placement.refresh must
     have run, though a few steps ago is near enough.
 
+    With placement.chips_follow False, the chips stay and only the mounts follow. The next refresh sets it to True again.
+
     curve(z) applies the rays' curvature to a change z (rays, k) of the rays' sums, and G (rays, k) is the rays' gradient. Both may already hold the
     share of other followers (followers.GlobalFollowers). gradient is G once the mounts and chips have taken their best step, and own is what that step lowers
     the model by."""
 
     def __init__(self, placement, curve, G, damp=DAMP):
         self.placement, self.curve, self.G = placement, curve, G.double()
+        self.moves = torch.ones_like(placement.scans) if placement.chips_follow else placement.scans
         unit = torch.eye(placement.n, device=G.device, dtype=torch.float64)
-        M = torch.stack([placement.back(curve(placement.rays(e))) for e in unit], 1)
+        M = torch.stack([self._back(curve(self._rays(e))) for e in unit], 1)
         M = 0.5 * (M + M.T)
         self.root = placement.factor(M, damp)
         self.system = self.root @ self.root.T
-        g = placement.back(self.G)
+        g = self._back(self.G)
         m = self._solve(g)
         self.own = 0.5 * float(g @ m)
-        self.gradient = self.G - curve(placement.rays(m))
+        self.gradient = self.G - curve(self._rays(m))
+
+    def _rays(self, m):
+        return self.placement.rays(m * self.moves)
+
+    def _back(self, y):
+        return self.placement.back(y) * self.moves
 
     def _solve(self, b):
         return torch.cholesky_solve(b[:, None], self.root)[:, 0]
@@ -218,11 +229,11 @@ class PlacementFollowers:
     def reduce(self, z):
         """Returns curve(z) with the mounts and chips at their best step for the change z."""
         y = self.curve(z)
-        return y - self.curve(self.placement.rays(self._solve(self.placement.back(y))))
+        return y - self.curve(self._rays(self._solve(self._back(y))))
 
     def best(self, z):
         """Returns the best step of the mounts and chips for the change z of the rays' sums that the volume makes."""
-        return -self._solve(self.placement.back(self.G + self.curve(z)))
+        return -self._solve(self._back(self.G + self.curve(z)))
 
     def short(self, z, m):
         """Returns how much less the model falls when the mounts and chips take the step m in place of best(z)."""
