@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from mbirtorch.hsnt.strain.strain_fit import StrainFit
+from mbirtorch.hsnt.strain.strain_fit import STRAIN_ITERS, StrainFit
 from test_hsnt_volume import DEV, ellipsoid, off, scene, start_from
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -28,7 +28,11 @@ def test_all_steps_run_and_the_loss_falls():
     assert seen[0]['move'] == 0 and all(b['data_loss'] < a['data_loss'] for a, b in zip(seen, seen[1:]))
     assert seen[-1]['data_loss'] < 0.02 * seen[0]['data_loss']
     assert off(fit.volume, V) < 0.5 * before
-    assert fit.outline.widths is not None and fit._families_on and len(fit.rows) == 8
+    old = tf.E.clone()
+    row = fit.iterate()
+    assert row['move'] == pytest.approx(float((tf.E - old)[..., 0, :][tf.V[..., 0] > 0.5 * tf.V.max()].double().pow(2).mean().sqrt()))
+    assert 0 < fit.strain.last['iters'] <= STRAIN_ITERS
+    assert fit.outline.widths is not None and fit._families_on and len(fit.rows) == 9
 
 
 def test_what_the_fit_needs():

@@ -15,7 +15,7 @@ import time
 import torch
 
 from . import compiled_fit
-from .balanced_strain import BalancedStrain
+from .balanced_strain import SOLID_FILL, BalancedStrain
 from .crystallites import Crystallites
 from .family_strain import FamilyStrain
 from .outline import OutlineMask
@@ -29,6 +29,7 @@ ITERATIONS = 60             # the most iterations of a fit
 SMOOTH_SD = 3e-4            # the scale of the strain's smoothness prior (BalancedStrain)
 MICROSTRAIN = 850e-6        # the metal's own spread of strain at the start
 CRYSTALLITES = 4000.0       # the size of the metal's crystallites at the start (angstrom)
+STRAIN_ITERS = 20           # the most conjugate-gradient iterations of one step of the strain. The next iterations of the fit go on from there
 STRAIN_FROM = 2             # the strain and the volume fractions move from this iteration on. The first one settles the texture, the gain and the spectrum
 PLACES_FROM = 2             # ... and the scans and chips from this one on
 TEXTURE_EVERY, PLACES_EVERY, GLOBALS_EVERY = 3, 3, 5        # iterations from one of these steps to the next
@@ -83,10 +84,15 @@ class StrainFit:
             self.volume.placement = self.settled.placement = self.placement
             self.settled.places.clear()
 
+    def _change(self, old):
+        """Returns the RMS change of the strain since it was old, over the voxels that are more than half full."""
+        solid = self.tf.V[..., 0] > SOLID_FILL * self.tf.V.max()
+        return float((self.tf.E - old)[..., 0, :][solid].double().pow(2).mean().sqrt())
+
     def iterate(self, last=False):
-        """Runs one iteration. last says that no other one follows, so that no step is left out. Returns a dictionary with the strain's move (RMS) and the
-        seconds that each step took."""
-        it, tf, seconds = len(self.rows) + 1, self.tf, {}
+        """Runs one iteration. last says that no other one follows, so that no step is left out. Returns a dictionary with the strain's change over the whole
+        iteration (move, an RMS) and the seconds that each step took."""
+        it, tf, seconds, old = len(self.rows) + 1, self.tf, {}, self.tf.E.clone()
         clock = [time.time()]
 
         def took(name):
@@ -99,14 +105,14 @@ class StrainFit:
         if self.light is not None and self.light.due(it):
             self.light.refresh(it)
             took('light')
-        move, moving = 0.0, it >= STRAIN_FROM
+        moving = it >= STRAIN_FROM
         if moving:
             if it == STRAIN_FROM:
                 self.strain.start()
             self.volume.step()
             self.strain.refresh_body()
             took('volume')
-            move, _ = self.strain.step()
+            self.strain.step(STRAIN_ITERS)
             self.strain.refit_amplitude()
             took('strain')
         if due(TEXTURE_EVERY):
@@ -133,6 +139,7 @@ class StrainFit:
         if placed:
             self.placement.step()
             took('places')
+        move = self._change(old)
         self.settled.after(move, placed)
         done = self.outline.widths is not None and self.settled.finished() and (self.light is None or self.light.settled())
         self._settled_for = self._settled_for + 1 if done else 0

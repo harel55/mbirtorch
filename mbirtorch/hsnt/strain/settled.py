@@ -22,7 +22,7 @@ class Settled:
         settled = Settled(strain, placement)
         for it in range(1, iterations + 1):
             ...                                    # the fit's steps
-            settled.after(move, placed)            # move is what strain.step returned first
+            settled.after(move, placed)            # move is the strain's RMS change over the whole iteration
             if settled.at_rest():
                 ...
             if settled.finished():
@@ -33,7 +33,7 @@ class Settled:
         self.moves, self.places = [], []
 
     def after(self, move, placed=False):
-        """Records an iteration. move is the RMS of the strain's step, and placed says whether the placement took a step."""
+        """Records an iteration. move is the strain's RMS change over the whole iteration, and placed says whether the placement took a step."""
         self.moves.append(float(move))
         if placed and self.placement is not None:
             self.places.append(self.placement.state())
