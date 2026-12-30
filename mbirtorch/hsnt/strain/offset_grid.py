@@ -102,3 +102,55 @@ class OffsetRays:
             ratio = self._path_ratio(W, p.with_q(1).fwd(v[..., None].contiguous())[:, 0])
             parts.append(p.with_q(1).back((g[:, c] * ratio)[:, None].contiguous())[..., 0] * v)
         return torch.stack(parts, -1)[..., None, :]
+
+
+class VolumeSlopes:
+    """The derivative of OffsetRays.fwd with respect to the volume fractions, at the volume fractions V (n, n, n, 1) and the held strain E (n, n, n,
+    1, 6). rays is the OffsetRays there, and its projector is a FastTraced with a cut. cut_slope (n, n, n) holds the derivative of each voxel's
+    cut value with respect to its own volume fraction. It is zero in a voxel whose cut value stays.
+
+    A cut voxel holds its material on one side of a plane, and the plane moves when the voxel's volume fraction changes. The planes' directions
+    are held."""
+
+    def __init__(self, rays, V, E, cut_slope):
+        if rays.proj.cut is None:
+            raise ValueError('VolumeSlopes needs a projector with a cut')
+        self.rays, self.cut_slope, self.strain = rays, cut_slope, E[..., 0, :]
+        self.tangent = rays.proj.tangent()
+        v = V[..., 0]
+        W = rays.proj.with_q(1).fwd(V.contiguous())[:, 0]
+        self.density, self.scale, self.mean = {}, {}, {}
+        for c, p in rays.moved.items():
+            ve = edge_mean(v, c)
+            self.density[c] = _ratio(ve, p.cut.to(v.dtype))                    # an edge's volume fraction is this times its cut value
+            out = p.with_q(2).fwd(torch.stack([ve * self.strain[..., c], ve], -1).contiguous())
+            self.scale[c] = rays._path_ratio(W, out[:, 1])
+            self.mean[c] = torch.where(out[:, 1] > PATH_LEAST, out[:, 0] / out[:, 1].clamp_min(PATH_LEAST), torch.zeros_like(W))
+
+    def fwd(self, x):
+        """Returns the changes of fwd's path, strain sum and trace sum, each (rays, 1), for the change x (n, n, n) of the volume fractions."""
+        e = self.strain
+        out = self.tangent.with_q(4).fwd(torch.cat([x[..., None], x[..., None] * e[..., :3]], -1).contiguous())
+        W, sums = out[:, 0], [out[:, 1], out[:, 2], out[:, 3]]
+        for c, p in self.rays.moved.items():
+            whole, plane = edge_mean(x, c), self.density[c] * edge_mean(x * self.cut_slope, c)      # the whole change, and the part that moves the plane
+            d = p.with_q(2).split_fwd(torch.stack([whole * e[..., c], whole], -1).contiguous(), torch.stack([plane * e[..., c], plane], -1).contiguous())
+            sums.append(self.scale[c] * (d[:, 0] - self.mean[c] * d[:, 1]) + self.mean[c] * W)
+        sums = torch.stack(sums, -1)
+        return out[:, :1], (sums * self.rays.weights).sum(-1, keepdim=True), sums[:, :3].sum(-1, keepdim=True)
+
+    def back(self, gW, gU, gT=None):
+        """Returns the gradient (n, n, n) with respect to the volume fractions of a function whose derivatives with respect to fwd's three outputs are
+        gW, gU and gT (rays, 1). It is the adjoint of fwd."""
+        g = gU * self.rays.weights
+        if gT is not None:
+            g = torch.cat([g[:, :3] + gT, g[:, 3:]], 1)
+        gW = gW + sum((g[:, c] * self.mean[c])[:, None] for c in SHEAR_AXES)
+        b = self.tangent.with_q(4).back(torch.cat([gW, g[:, :3]], 1).contiguous())
+        e = self.strain
+        out = b[..., 0] + (b[..., 1:] * e[..., :3]).sum(-1)
+        for c, p in self.rays.moved.items():
+            h = g[:, c] * self.scale[c]
+            whole, plane = (y[..., 0] * e[..., c] + y[..., 1] for y in p.with_q(2).split_back(torch.stack([h, -h * self.mean[c]], 1).contiguous()))
+            out = out + edge_mean_T(whole, c) + self.cut_slope * edge_mean_T(self.density[c] * plane, c)
+        return out

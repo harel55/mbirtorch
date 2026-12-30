@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
-from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES, OffsetRays, edge_mean, edge_mean_T, from_centres, to_centres
+from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES, OffsetRays, VolumeSlopes, edge_mean, edge_mean_T, from_centres, to_centres
 from mbirtorch.hsnt.strain.raytrace import RayTraced
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays
 
@@ -101,6 +101,37 @@ def test_a_shear_on_the_edges_is_seen_where_it_sits(kind, c):
     assert int(on.sum()) > 500
     assert abs(float(off.mean())) < 0.01                                     # without the copy's move it is 1
     assert float(off.pow(2).mean().sqrt()) < 0.2                             # the partly filled voxels scatter it
+
+
+def cut_block(face=0.5):
+    """The volume fractions of a block along the grid's axes whose outer voxels are half full, but for one side whose voxels are filled by face."""
+    V = torch.zeros(N, N, N, device=DEV)
+    V[3:N - 3, 3:N - 3, 3:N - 3] = 0.5
+    V[4:N - 4, 4:N - 4, 4:N - 4] = 1.0
+    V[3, 4:N - 4, 4:N - 4] = face
+    return V
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+@pytest.mark.parametrize('density', [1.0, 0.8])
+def test_the_volume_slopes_are_the_rays_derivative(density):
+    """The volume fractions are density times the cut value. A whole side of the block moves, so the planes keep their directions."""
+    make = torch.Generator(DEV).manual_seed(2)
+    x = PLACES.to(DEV)
+    E = torch.stack([(c + 1) * x[:, None, None] - 2 * x[None, :, None] + c * x[None, None, :] + 3 for c in range(6)], -1)[..., None, :]
+    V, h = cut_block(), 0.02
+    side = torch.zeros_like(V); side[3, 4:N - 4, 4:N - 4] = 1.0
+    slopes = VolumeSlopes(rays(FastTraced, V), density * V[..., None], E, torch.where((V > 0) & (V < 1), 1 / density, 0.0))
+    up, down = (rays(FastTraced, cut_block(0.5 + s * h)).fwd(density * cut_block(0.5 + s * h)[..., None], E) for s in (1, -1))
+    got = slopes.fwd(density * side)
+    for a, b, d in zip(up, down, got):
+        want = (a - b) / (2 * h)
+        assert float((d - want).norm()) < 0.05 * float(want.norm())
+    y = torch.randn(N, N, N, device=DEV, generator=make)
+    out, gs = slopes.fwd(y), [torch.randn(got[0].shape, device=DEV, generator=make) for _ in range(3)]
+    left = sum(float((a.double() * b).sum()) for a, b in zip(out, gs))
+    size = sum(float((a.double() * b).abs().sum()) for a, b in zip(out, gs))
+    assert abs(left - float((slopes.back(*gs).double() * y).sum())) < 1e-5 * size
 
 
 def test_other_projectors_are_refused():
