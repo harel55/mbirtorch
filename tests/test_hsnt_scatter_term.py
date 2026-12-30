@@ -1,5 +1,5 @@
-"""Tests of the light of scattered neutrons: the Monte Carlo (mbirtorch.hsnt.strain.nvrtc_scatter) against two cases with a known answer, and its place in
-a fit's model (mbirtorch.hsnt.strain.scatter_term)."""
+"""Tests of the light of scattered neutrons: the Monte Carlo (mbirtorch.hsnt.strain.nvrtc_scatter) against two cases with a known answer, and the light's
+place in a fit's model (mbirtorch.hsnt.strain.scatter_term)."""
 import types
 
 import numpy as np
@@ -8,11 +8,12 @@ import torch
 
 from mbirtorch.hsnt.strain import compiled_fit, nvrtc_scatter, scatter_term
 from mbirtorch.hsnt.strain.model import Hybrid2
-from mbirtorch.hsnt.strain.scatter_term import AddedLight, ScatterTerm, shared_patterns
+from mbirtorch.hsnt.strain.scatter_term import AddedLight, ScatterTerm
 from test_hsnt_volume import DEV, ellipsoid, objective, scene, start_from
 
 SIDE, BINS = 8, 5
 COEFFICIENTS = 39                     # of a texture with the degrees 4, 6 and 8
+LAUNCHES = 6                          # of followed neutrons for each view
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
 
 
@@ -67,15 +68,6 @@ def term(data, texture=None):
         tf.Tx, tf.texture_fine = texture, lambda X: X
     strain = types.SimpleNamespace(tf=tf, microstrain=0.0, centred=lambda: tf.E)
     return ScatterTerm(strain, [4.0], 0.044, 2500.0, 0.12)
-
-
-def test_shared_patterns_keep_the_light_and_drop_noise():
-    rng = torch.Generator().manual_seed(1)
-    light = torch.outer(torch.rand(400, generator=rng), torch.linspace(1, 2, 30))
-    noise = [0.5 * torch.randn(400, 30, generator=rng) for _ in range(2)]
-    out = shared_patterns(light + noise[0], light + noise[1])
-    before, after = ((0.5 * (noise[0] + noise[1])) ** 2).mean() ** 0.5, ((out - light) ** 2).mean() ** 0.5
-    assert after < 0.35 * before
 
 
 def added(views=(2, 3), rows=4, distances=(4.0, 5.0), free=True):
@@ -182,7 +174,7 @@ def test_the_fit_finds_the_distance():
     volume, V = scene(textured=True)
     tf, fit = volume.tf, volume.tf.fit
     assert compiled_fit.install(tf) is not None
-    options = dict(voxel=0.2, flight=2500.0, absorption=0.1, launches=4)
+    options = dict(voxel=0.2, flight=2500.0, absorption=0.1)
     true = ScatterTerm(volume.strain, [5.0], **options)
     said = true.refresh(1)
     assert said['mean'][0] > 1e-4 and not true.due(2)
@@ -202,27 +194,32 @@ def test_the_fit_finds_the_distance():
 
 
 @GPU
-def test_the_noise_of_the_slope_does_not_stall_the_distance():
-    """The light always comes from the true state and from the neutrons that made the data. So only the noise of its slope can keep the distance from the true one."""
+def test_the_fit_finds_the_distance_of_followed_neutrons():
+    """The data hold the light of the Monte Carlo at one distance. A fit with its own light goes there from another one."""
     volume, _ = scene(textured=True)
     tf, fit = volume.tf, volume.tf.fit
     assert compiled_fit.install(tf) is not None
-    term = ScatterTerm(volume.strain, [5.0], voxel=0.2, flight=2500.0, absorption=0.1, launches=4)
+    term = ScatterTerm(volume.strain, [5.0], voxel=0.2, flight=2500.0, absorption=0.1)
     M, full = fit.M, float(scatter_term.full_fraction(tf))
     strain, texture, _ = term.state_now()
-    source = scatter_term.ScatteredLight(tf.V[..., 0].double().cpu().numpy() / full, strain, M.lamf.cpu().numpy(), term.voxel, term.flight, term.metal(full), term.strain.one_spread(),
-                                         term.rows, fit.device)
-    band = M.band_matrix(M.band(fit.g), torch.float32)
-
-    def renew():
-        term.added.put(*term._views(source, band, range(2), texture, slope=True))
-        tf.fast.added, fit._data_memo = term.added, None
-    renew()
+    neutrons = nvrtc_scatter.ScatteredLight(tf.V[..., 0].double().cpu().numpy() / full, strain, M.lamf.cpu().numpy(), term.voxel, term.flight, term.metal(full),
+                                            term.strain.one_spread(), term.rows, fit.device)
+    band, lights = M.band_matrix(M.band(fit.g), torch.float32), []
+    for series, (_, part) in enumerate(tf.proj._mp.parts):
+        turn, shift = (np.asarray(x) for x in tf.proj._transform(series))
+        for angle in part.angles:
+            view = len(lights)
+            seeds = range(LAUNCHES * view, LAUNCHES * (view + 1))
+            factor = term.heights(view, texture).cpu().numpy()
+            image = neutrons.view(turn, shift, float(tf.proj._mp.offsets[series]), float(angle), [5.0], seeds, factor=factor)[0]
+            lights.append((image @ band.T).flatten(0, 1))
+    term.added.put(torch.cat(lights), None)
+    tf.fast.added = term.added
     fit.T = torch.cat([tf.fast.model(torch.arange(i, min(i + 1024, len(fit._T)), device=DEV)) for i in range(0, len(fit._T), 1024)])
     start_from(volume, 0.99 * ellipsoid(0.05))
     term.added.at = torch.tensor([6.0], dtype=torch.float64, device=DEV).log()
-    for it in range(6):
-        if it % 3 == 0:
-            renew()
+    for it in range(1, 9):
+        if term.due(it):
+            term.refresh(it)
         volume.step()
-    assert abs(term.added.distances()[0] - 5.0) < 0.2                # with planes 5 % apart it stands at 5.87
+    assert abs(term.added.distances()[0] - 5.0) < 0.25
