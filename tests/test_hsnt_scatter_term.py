@@ -1,0 +1,201 @@
+"""Tests of the light of scattered neutrons: the Monte Carlo (mbirtorch.hsnt.strain.nvrtc_scatter) against two cases with a known answer, and its place in
+a fit's model (mbirtorch.hsnt.strain.scatter_term)."""
+import types
+
+import numpy as np
+import pytest
+import torch
+
+from mbirtorch.hsnt.strain import compiled_fit, nvrtc_scatter, scatter_term
+from mbirtorch.hsnt.strain.model import Hybrid2
+from mbirtorch.hsnt.strain.scatter_term import AddedLight, ScatterTerm, shared_patterns
+from test_hsnt_volume import DEV, ellipsoid, objective, scene, start_from
+
+SIDE, BINS = 8, 5
+COEFFICIENTS = 39                     # of a texture with the degrees 4, 6 and 8
+GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+
+
+# ---- the Monte Carlo
+def plain_metal(bins, even, rest):
+    """A metal without Bragg edges in the bins."""
+    return dict(edges=np.array([1.0]), jumps=np.array([0.0]), response=np.array([[1.0, 0.0]]), rest=np.full(bins, rest), even=np.full(bins, even))
+
+
+@GPU
+def test_the_direct_beam():
+    """Without collisions the light is the transmission of a slab, over the slab's own pixels."""
+    n, wavelengths = 16, np.linspace(2.0, 3.0, 11)
+    V = np.zeros((n, n, n))
+    V[4:12, 5:9, 4:12] = 1.0                                                      # four voxels along the beam
+    metal = plain_metal(len(wavelengths), 0.0, 0.2)
+    metal['edges'] = np.array([1.99])
+    light = nvrtc_scatter.ScatteredLight(V, None, wavelengths, 0.05, 2500.0, metal, rows=n)
+    turn = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])           # the beam runs along x, the second axis
+    image = light.view(turn, np.zeros(3), 0.0, 0.0, [5.0], [1], orders=(0, 0))[0].mean(-1)
+    lit = image > 0.1                                                             # rounding puts a few neutrons just outside the slab
+    assert int(lit.sum()) == 64
+    assert torch.allclose(image[lit], torch.full((64,), float(np.exp(-0.8)), device=DEV), rtol=2e-2)
+
+
+@GPU
+def test_one_even_collision_in_a_small_sample():
+    """A thin sample that scatters evenly sends the light of a point source to the detector."""
+    n, distance, voxel, tau = 16, 1.0, 0.05, 0.01
+    V = np.zeros((n, n, n))
+    V[7:9, 7:9, 7:9] = 1.0
+    wavelengths = np.linspace(2.0, 3.0, 11)
+    metal = plain_metal(len(wavelengths), tau, tau)
+    light = nvrtc_scatter.ScatteredLight(V, None, wavelengths, voxel, 1e9, metal, rows=n)
+    image = light.view(np.eye(3), np.zeros(3), 0.0, 0.3, [distance], [1, 2, 3, 4], orders=(1, 1))[0].mean(-1).double().cpu().numpy()
+    x = (np.arange(n) + 0.5 - n / 2) * voxel
+    r2 = distance ** 2 + x[:, None] ** 2 + x[None, :] ** 2
+    expected = 8 * tau * voxel ** 2 * distance / (4 * np.pi * r2 ** 1.5)          # eight voxels, each a point source
+    assert np.allclose(image.sum(), expected.sum(), rtol=2e-2)
+    assert np.abs(image / expected - 1).max() < 0.1
+
+
+# ---- the light in the model
+def term(data, texture=None):
+    """A ScatterTerm of one view on a SIDE x SIDE detector whose fit holds only what the tests need."""
+    part = types.SimpleNamespace(angles=np.zeros(1))
+    proj = types.SimpleNamespace(_mp=types.SimpleNamespace(parts=[(None, part)], n=SIDE))
+    fit = types.SimpleNamespace(_T=data.clone(), g=torch.zeros(3, dtype=torch.float64), device='cpu', M=types.SimpleNamespace(lam=torch.linspace(2.0, 4.0, BINS)))
+    tf = types.SimpleNamespace(R=1, proj=proj, fit=fit, V=torch.ones(4, 4, 4, 1), fast=types.SimpleNamespace(added=None, extinction=None))
+    tf.material_voxels = lambda V: V > 0
+    if texture is not None:
+        tf.Tx, tf.texture_fine = texture, lambda X: X
+    strain = types.SimpleNamespace(tf=tf, microstrain=0.0, centred=lambda: tf.E)
+    return ScatterTerm(strain, [4.0], 0.044, 2500.0, 0.12)
+
+
+def test_shared_patterns_keep_the_light_and_drop_noise():
+    rng = torch.Generator().manual_seed(1)
+    light = torch.outer(torch.rand(400, generator=rng), torch.linspace(1, 2, 30))
+    noise = [0.5 * torch.randn(400, 30, generator=rng) for _ in range(2)]
+    out = shared_patterns(light + noise[0], light + noise[1])
+    before, after = ((0.5 * (noise[0] + noise[1])) ** 2).mean() ** 0.5, ((out - light) ** 2).mean() ** 0.5
+    assert after < 0.35 * before
+
+
+def added(views=(2, 3), rows=4, distances=(4.0, 5.0), free=True):
+    """An AddedLight with random light and random slopes, and the air mask that it was made with. Its float32 arithmetic is good to about 1e-6."""
+    rng = torch.Generator().manual_seed(2)
+    air = torch.rand(sum(views) * SIDE ** 2, generator=rng) > 0.5
+    light = AddedLight(air, views, SIDE, rows, distances, free, 'cpu')
+    table = lambda: 0.02 * torch.rand(sum(views) * rows ** 2, BINS, generator=rng)
+    light.put(table(), table() if free else None)
+    return light, air
+
+
+def test_light_is_interpolated_between_the_squares():
+    light, _ = added()
+    squares = light.made.view(-1, light.rows, light.rows, BINS)
+    whole = torch.nn.functional.interpolate(squares.permute(0, 3, 1, 2), size=(SIDE, SIDE), mode='bilinear', align_corners=False).permute(0, 2, 3, 1).reshape(-1, BINS)
+    pixels = torch.arange(len(whole))
+    assert torch.allclose(light.light(pixels), whole, atol=1e-7)
+    assert torch.allclose(light.light(pixels[5:9]), whole[5:9], atol=1e-7)
+
+
+def test_the_air_sets_the_level():
+    light, air = added()
+    whole = light.light(torch.arange(len(air))).view(-1, SIDE ** 2, BINS)
+    for view, seen in enumerate(air.view(-1, SIDE ** 2)):
+        share = light.share(torch.tensor([view * SIDE ** 2 + 3]))[0]
+        assert torch.allclose(share, 1 / (1 + whole[view][seen].mean(0)), atol=1e-6)
+
+
+@pytest.mark.parametrize('distances', [(4.0, 5.0), (4.0,)])
+def test_slopes_are_the_models_derivatives(distances):
+    """The model of the pixels changes with each distance as slopes() says."""
+    light, air = added(distances=distances)
+    pixels, start = torch.arange(len(air)), light.at.clone()
+    sent = 0.5 + 0.3 * torch.rand(len(air), BINS, generator=torch.Generator().manual_seed(5))
+    model = lambda: (sent + light.light(pixels)) * light.share(pixels)
+    made = light.slopes(pixels, model())
+    assert made.shape == (len(air), len(distances), BINS)
+    for k in range(len(distances)):
+        ends = []
+        for sign in (1, -1):
+            at = start.clone()
+            at[k] += sign * 0.05
+            light.move(at)
+            ends.append(model().double())
+        assert torch.allclose(made[:, k].double(), (ends[0] - ends[1]) / 0.1, atol=2e-5)
+
+
+def test_a_step_of_the_distance_is_bounded():
+    light, _ = added(distances=(4.0,))
+    assert light.after(torch.tensor([10.0], dtype=torch.float64)).exp().item() == pytest.approx(4.0 * scatter_term.DISTANCE_REACH)
+    assert light.after(torch.tensor([0.1], dtype=torch.float64)).item() == pytest.approx(np.log(4.0) + 0.1)
+    held, _ = added(free=False)
+    assert held.unknowns == 0 and light.unknowns == 1 and added()[0].unknowns == 2
+
+
+def test_mean_texture_is_weighted_by_the_metal():
+    texture = torch.zeros(4, 4, 4, 1, COEFFICIENTS)
+    texture[:2] = 1.0
+    t = term(torch.ones(SIDE * SIDE, BINS), texture)
+    t.tf.V[:2] = 3.0
+    assert torch.allclose(t.mean_texture(), torch.full((COEFFICIENTS,), 0.75, dtype=torch.float64))
+    assert term(torch.ones(SIDE * SIDE, BINS)).mean_texture() is None
+
+
+def test_texture_and_distance_count_in_how_far_the_fit_has_moved():
+    t = term(torch.ones(SIDE * SIDE, BINS), torch.zeros(4, 4, 4, 1, COEFFICIENTS))
+    t.tf.E = torch.zeros(4, 4, 4, 1, 6)
+    since, far = t.state_now(), 5.0
+    t.tf.E = t.tf.E + 5e-6
+    assert t.moved(since) == pytest.approx(far, rel=1e-3)
+    t.tf.Tx = t.tf.Tx + 0.1
+    far += scatter_term.TEXTURE_UE * 0.1 * COEFFICIENTS ** 0.5
+    assert t.moved(since) == pytest.approx(far, rel=1e-3)
+    t.added.at = t.added.at + 0.1
+    assert t.moved(since) == pytest.approx(far + 0.1 * scatter_term.DISTANCE_UE, rel=1e-3)
+    assert t.moved(None) == float('inf')
+
+
+def test_heights_are_those_of_a_sample_with_the_mean_texture_everywhere():
+    lam = np.linspace(1.2, 4.4, 300)
+    model = lambda nb: Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.83, 2.90))], smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64, shape_model='cubic468', texture_basis=nb)
+    whole, voxels = model(1), model(COEFFICIENTS)
+    directions = torch.randn(4, 3, generator=torch.Generator().manual_seed(3), dtype=torch.float64)
+    whole.view_dirs = voxels.view_dirs = (directions / directions.norm(dim=1, keepdim=True)).numpy()
+    texture = 0.05 * torch.randn(COEFFICIENTS, generator=torch.Generator().manual_seed(4), dtype=torch.float64)
+    states = []
+    for M, block in ((whole, texture), (voxels, torch.eye(COEFFICIENTS, dtype=torch.float64).reshape(-1))):
+        g = torch.zeros(M.n_global, dtype=torch.float64)
+        g[M.slices[0]['a']] = 2.8665
+        g[slice(*M.slices[0]['x'])] = block
+        states.append(g)
+    t = term(torch.ones(SIDE * SIDE, BINS), torch.zeros(4, 4, 4, 1, COEFFICIENTS))
+    t.tf.fit.M, t.tf.fit.g = voxels, states[1]
+    expected = whole.texture_factor(states[0], 0)
+    assert float((expected - 1).abs().max()) > 0.01
+    for view in range(4):
+        assert torch.allclose(t.heights(view, texture), expected[view], atol=1e-12)
+
+
+@GPU
+def test_the_fit_finds_the_distance():
+    """The data hold the light at one distance. The volume steps of a fit that starts from another one go there."""
+    volume, V = scene(textured=True)
+    tf, fit = volume.tf, volume.tf.fit
+    assert compiled_fit.install(tf) is not None
+    options = dict(voxel=0.2, flight=2500.0, absorption=0.1, launches=4)
+    true = ScatterTerm(volume.strain, [5.0], **options)
+    said = true.refresh(1)
+    assert said['mean'][0] > 1e-4 and not true.due(2)
+    fit.T = torch.cat([tf.fast.model(torch.arange(i, min(i + 1024, len(fit._T)), device=DEV)) for i in range(0, len(fit._T), 1024)])
+    start_from(volume, 0.99 * ellipsoid(0.05))
+    light = ScatterTerm(volume.strain, [7.0], **options)
+    before = None
+    for it in range(1, 11):
+        if light.due(it):
+            light.refresh(it)
+        before = objective(volume) if before is None else before
+        volume.step()
+    assert objective(volume) < 0.1 * before
+    assert abs(np.log(light.added.distances()[0] / 5.0)) < 0.4 * np.log(7.0 / 5.0)
+    with pytest.raises(RuntimeError, match='does not know the light'):
+        fit.mean(slice(0, 4))
