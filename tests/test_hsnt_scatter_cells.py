@@ -10,6 +10,7 @@ from mbirtorch.hsnt.strain.scatter_cells import CellLight
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
 N, VOXEL, FLIGHT, SPREAD, SPAN = 32, 0.08, 2500.0, 1.2e-3, 1.2
 WAVELENGTHS = np.arange(2.5, 4.3, 0.005)
+KEYS = 8                                                       # different sets of directions
 VIEW = np.eye(3), np.array([0.8, -1.2, 0.5]), 0.7, 0.4         # turn, shift, offset and angle
 DISTANCE, LAUNCHES = 4.8, 40
 
@@ -41,13 +42,19 @@ def texture():
     return np.stack([1 + 0.3 * np.cos(2 * k + WAVELENGTHS) for k in range(3)])
 
 
-def neutrons(E, factor):
+def neutrons(E, factor=None, metal=None):
     """The light and its slope from two independent sets of followed neutrons."""
-    light, out = ScatteredLight(body(), E, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16), []
+    light, out = ScatteredLight(body(), E, WAVELENGTHS, VOXEL, FLIGHT, metal or iron(), SPREAD, rows=16), []
     for first in (1000, 2000):
-        near, far, at = 1 / SPAN, SPAN, light.view(*VIEW, [DISTANCE, DISTANCE / SPAN, DISTANCE * SPAN], range(first, first + LAUNCHES), factor=factor).double()
-        out.append((at[0], (at[2] - at[1]) / np.log(far / near)))
+        at = light.view(*VIEW, [DISTANCE, DISTANCE / SPAN, DISTANCE * SPAN], range(first, first + LAUNCHES), factor=factor).double()
+        out.append((at[0], (at[2] - at[1]) / (2 * np.log(SPAN))))
     return out
+
+
+def ours(E, factor=None, metal=None, spread=SPREAD, V=None, key=0, **options):
+    """The light and its slope from the cells."""
+    light = CellLight(body() if V is None else V, E, WAVELENGTHS, VOXEL, FLIGHT, metal or iron(), spread, rows=16, **options)
+    return light.view(*VIEW, DISTANCE, SPAN, key=key, factor=factor)
 
 
 def error(made, halves, k):
@@ -59,14 +66,58 @@ def error(made, halves, k):
 def test_light_with_strain_and_texture_is_that_of_followed_neutrons():
     E, factor = strain(), texture()
     halves = neutrons(E, factor)
-    light, slope = CellLight(body(), E, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16).view(*VIEW, DISTANCE, SPAN, factor=factor)
-    assert error(light, halves, 0) < 0.05
-    assert error(slope, halves, 1) < 0.15
-    assert abs(float(light.mean() / halves[0][0].mean()) - 1) < 0.03
+    light, slope = ours(E, factor)
+    assert error(light, halves, 0) < 0.025
+    assert error(slope, halves, 1) < 0.12
+    assert abs(float(light.mean() / halves[0][0].mean()) - 1) < 0.02
     # neither the strain nor the texture may be left out
-    plain, _ = CellLight(body(), None, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16).view(*VIEW, DISTANCE, SPAN, factor=factor)
-    even, _ = CellLight(body(), E, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16).view(*VIEW, DISTANCE, SPAN)
-    assert min(error(plain, halves, 0), error(even, halves, 0)) > 0.1
+    assert min(error(ours(None, factor)[0], halves, 0), error(ours(E)[0], halves, 0)) > 0.1
+
+
+@pytest.mark.parametrize('shear', [3, 4, 5])
+def test_each_shear_moves_the_edges(shear):
+    """An even shear in one plane of the volume, large enough that a wrong sign or a wrong plane changes the light by much more than its error."""
+    E = np.zeros((N, N, N, 6))
+    E[..., shear] = 4e-3
+    halves = neutrons(E)
+    assert error(ours(E)[0], halves, 0) < 0.03
+    assert error(ours(-E)[0], halves, 0) > 0.05
+
+
+def test_the_trace_moves_the_edges():
+    """A metal whose edges see the trace of an uneven strain and hardly the strain along the flight."""
+    metal, E = dict(iron(), response=np.array([[0.1, 0.9], [0.1, 0.9], [0.1, 0.9]])), strain()
+    halves = neutrons(E, metal=metal)
+    assert error(ours(E, metal=metal)[0], halves, 0) < 0.025
+    assert error(ours(E, metal=dict(metal, response=metal['response'] * [1, 0]))[0], halves, 0) > 0.05
+
+
+def test_a_metal_that_scatters_evenly():
+    """Neutrons that scatter evenly after a first collision bring a good part of the light."""
+    even = np.full(len(WAVELENGTHS), 0.05)
+    metal = dict(iron(), even=even, rest=even + 0.0097 * WAVELENGTHS)
+    assert error(ours(strain(), metal=metal)[0], neutrons(strain(), metal=metal), 0) < 0.02
+
+
+def test_no_square_stands_out_in_a_strongly_strained_region():
+    """A few voxels with a very different strain may not put much light on a single square. The light of different directions tells such squares."""
+    E = 0.3 * strain()
+    E[13:16, 13:16, 13:16, :3] += 3e-3
+    lights = torch.stack([ours(E, spread=5e-4, key=k)[0] for k in range(KEYS)]).double()
+    assert float((lights - lights.mean(0)).abs().max() / lights.pow(2).mean().sqrt()) < 2.0
+
+
+def test_a_large_even_strain():
+    """The wavelengths of the calculation follow the edges."""
+    E = np.zeros((N, N, N, 6))
+    E[..., :3] = 6e-3
+    assert error(ours(E)[0], neutrons(E), 0) < 0.04
+
+
+def test_voxels_far_from_the_sample_do_not_change_the_light():
+    V = body()
+    V[0, 0, 0] = V[-1, -1, -1] = 0.03
+    assert torch.allclose(ours(strain(), V=V)[0], ours(strain())[0], atol=1e-3 * float(ours(strain())[0].max()))
 
 
 def test_one_even_collision_in_a_small_sample():
@@ -96,6 +147,10 @@ def test_no_spread_of_the_strain():
     assert torch.isfinite(light).all() and torch.isfinite(slope).all() and float(light.mean()) > 0
 
 
-def test_a_detector_inside_the_sample_is_refused():
+def test_what_the_light_needs():
+    with pytest.raises(ValueError, match='multiple'):
+        ours(None, cells=10)
+    with pytest.raises(ValueError, match='no metal'):
+        ours(None, V=np.zeros((N, N, N)))
     with pytest.raises(ValueError, match='behind the sample'):
         CellLight(body(), None, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16).view(*VIEW, 0.5, SPAN)

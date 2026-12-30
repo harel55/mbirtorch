@@ -17,6 +17,7 @@ settles with the fit.
 The light also depends on the distance from the sample to the detector. The fit finds that distance: it is one more unknown of the volume step."""
 import math
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -36,6 +37,7 @@ TEXTURE_UE = 30.0                     # a change of the mean texture's coefficie
 DISTANCE_UE = 130.0                   # ... and a change of the distance's logarithm by 1 as this many
 DISTANCE_SPAN = 1.2                   # the light's slope is taken between the distances divided and multiplied by this factor
 DISTANCE_REACH = 1.25                 # one volume step changes the distance by at most this factor
+CLEARANCE = 1.1                       # the detector stays at least this many times the sample's radius behind the axis, at the nearest distance of the slope
 WITHOUT_LIGHT = 'mean', 'ray_loss', 'ray_jacobian'     # the passes of the package's fit (FitB) that compute the model, and do not know the light
 SOLID = 0.5                           # a voxel filled more than this counts for the strain's size
 
@@ -71,6 +73,7 @@ class AddedLight:
         self.side, self.rows, self.free = side, rows, free
         self.series = torch.repeat_interleave(torch.arange(len(views), device=device), torch.tensor(views, device=device))
         self.at = torch.tensor(distances, dtype=torch.float64, device=device).log()
+        self.least = torch.full_like(self.at, -math.inf)                    # the logarithms of the smallest distances, which ScatterTerm sets
         place = ((torch.arange(side, dtype=torch.float64, device=device) + 0.5) * rows / side - 0.5).clamp(0, rows - 1)
         low = place.floor().clamp(max=max(rows - 2, 0)).long()
         # each pixel's two squares along an axis, and their weights
@@ -114,8 +117,8 @@ class AddedLight:
         self.level = 1 / (1 + air)
 
     def after(self, step):
-        """The logarithms of the distances after a step of them, which is cut to DISTANCE_REACH."""
-        return self.at + step.to(self.at.dtype).clamp(-math.log(DISTANCE_REACH), math.log(DISTANCE_REACH))
+        """The logarithms of the distances after a step of them, which is cut to DISTANCE_REACH and ends at the smallest distances."""
+        return torch.maximum(self.at + step.to(self.at.dtype).clamp(-math.log(DISTANCE_REACH), math.log(DISTANCE_REACH)), self.least)
 
     def _over_pixels(self, table, pixels):
         """The values of a table (views x rows x rows, bins) at the pixels (n, bins)."""
@@ -231,6 +234,16 @@ class ScatterTerm:
         """Whether the light has to be computed again before iteration it."""
         return self.at is None or (it - self.at >= EVERY and not self.settled())
 
+    def _clear(self, light):
+        """Keeps the detector behind the sample, whose size light (a CellLight) knows. A distance below the smallest one is set to it, with a warning."""
+        added, radii = self.added, [light.radius(*(np.asarray(x) for x in self.tf.proj._transform(s))) for s in range(len(self.views))]
+        least = [max(radii[k::len(added.at)]) if len(added.at) > 1 else max(radii) for k in range(len(added.at))]
+        added.least = (added.at.new_tensor(least) * CLEARANCE * DISTANCE_SPAN).log()
+        if bool((added.at < added.least).any()):
+            warnings.warn(f'The distance to the detector, {min(added.distances()):.3g} cm, is too small for this sample, and the scattered light is computed for '
+                          f'{float(added.least.max().exp()):.3g} cm. Check the distance, the voxel size and the shape of the volume.')
+            added.at = torch.maximum(added.at, added.least)
+
     def _views(self, light, band, texture):
         """The light of every view on the data's bins (views x rows x rows, bins), and its derivative with respect to the logarithm of the distance.
         light is a CellLight, and texture is the sample's mean texture, or None."""
@@ -253,9 +266,11 @@ class ScatterTerm:
         tf, fit = self.tf, self.tf.fit
         M, full = fit.M, float(full_fraction(tf))
         V = tf.V[..., 0].detach().double().cpu().numpy() / full
-        now = strain, texture, _ = self.state_now()
+        strain, texture, _ = self.state_now()
         light = CellLight(np.where(V > FILL_LEAST, V, 0), strain, M.lamf.cpu().numpy(), self.voxel, self.flight, self.metal(full), self.strain.one_spread(),
                           self.rows, device=fit.device)
+        self._clear(light)
+        now = strain, texture, self.added.at.clone()
         moved, old = self.moved(self.state), self.light
         self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), texture)      # the matrix has (the data's bins, the fine wavelengths)
         self.state, self.at = now, it

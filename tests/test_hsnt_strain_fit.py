@@ -35,6 +35,15 @@ def test_all_steps_run_and_the_loss_falls():
     assert fit.outline.widths is not None and fit._families_on and len(fit.rows) == 9
 
 
+def test_a_fit_with_the_scattered_light():
+    volume, _ = scene(textured=True)
+    start_from(volume, ellipsoid(0.1))
+    fit, seen = StrainFit(volume.tf, light=dict(distances=[5.0], voxel=0.2, flight=2500.0, absorption=0.1), chips=None, microstrain=1e-4, crystallites=None), []
+    fit.run(3, seen.append)
+    assert 'light' in seen[0]['seconds'] and 'light' not in seen[1]['seconds']
+    assert seen[-1]['distances'] != [5.0] and seen[-1]['data_loss'] < seen[0]['data_loss']
+
+
 def test_what_the_fit_needs():
     volume, _ = scene()
     with pytest.warns(UserWarning), pytest.raises(ValueError, match='compiled passes'):

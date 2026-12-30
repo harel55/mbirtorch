@@ -120,6 +120,8 @@ def test_a_step_of_the_distance_is_bounded():
     light, _ = added(distances=(4.0,))
     assert light.after(torch.tensor([10.0], dtype=torch.float64)).exp().item() == pytest.approx(4.0 * scatter_term.DISTANCE_REACH)
     assert light.after(torch.tensor([0.1], dtype=torch.float64)).item() == pytest.approx(np.log(4.0) + 0.1)
+    light.least = torch.tensor([4.0], dtype=torch.float64).log()
+    assert light.after(torch.tensor([-0.1], dtype=torch.float64)).exp().item() == pytest.approx(4.0)
     held, _ = added(free=False)
     assert held.unknowns == 0 and light.unknowns == 1 and added()[0].unknowns == 2
 
@@ -191,6 +193,16 @@ def test_the_fit_finds_the_distance():
     assert abs(np.log(light.added.distances()[0] / 5.0)) < 0.25 * np.log(7.0 / 5.0)
     with pytest.raises(RuntimeError, match='does not know the light'):
         fit.mean(slice(0, 4))
+
+
+@GPU
+def test_a_detector_inside_the_sample_is_moved_behind_it():
+    volume, _ = scene(textured=True)
+    assert compiled_fit.install(volume.tf) is not None
+    light = ScatterTerm(volume.strain, [0.5], voxel=0.2, flight=2500.0, absorption=0.1)
+    with pytest.warns(UserWarning, match='too small for this sample'):
+        light.refresh(1)
+    assert light.added.distances()[0] > 1.0 and torch.isfinite(light.light).all()
 
 
 @GPU
