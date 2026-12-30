@@ -98,20 +98,12 @@ class AddedLight:
         self.at = torch.tensor(distances, dtype=torch.float64, device=device).log()
         place = ((torch.arange(side, dtype=torch.float64, device=device) + 0.5) * rows / side - 0.5).clamp(0, rows - 1)
         low = place.floor().clamp(max=max(rows - 2, 0)).long()
-        self.near = torch.stack([low, (low + 1).clamp(max=rows - 1)]), torch.stack([1 - (place - low), place - low]).float()           # each pixel's
-                                                                                                                                       # two squares
-                                                                                                                                       # along an
-                                                                                                                                       # axis, and
-                                                                                                                                       # their
-                                                                                                                                       # weights
+        # each pixel's two squares along an axis, and their weights
+        self.near = torch.stack([low, (low + 1).clamp(max=rows - 1)]), torch.stack([1 - (place - low), place - low]).float()
         weight = torch.zeros(side, rows, dtype=torch.float64, device=device).scatter_add_(1, self.near[0].T, self.near[1].T.double())
         air = air.to(device).view(-1, side, side).double()
-        self.of_air = torch.einsum('vrc,ri,cj->vij', air, weight, weight).flatten(1) / air.sum((1, 2)).clamp_min(1)[:, None]            # what each
-                                                                                                                                        # square
-                                                                                                                                        # counts in
-                                                                                                                                        # the mean
-                                                                                                                                        # over a
-                                                                                                                                        # view's air
+        # what each square counts in the mean over a view's air
+        self.of_air = torch.einsum('vrc,ri,cj->vij', air, weight, weight).flatten(1) / air.sum((1, 2)).clamp_min(1)[:, None]
         self.of_air = self.of_air.float()
 
     @property
@@ -208,10 +200,10 @@ class ScatterTerm:
             setattr(tf.fit, name, refused(name))
         self.added = AddedLight(sees_air(data, sum(self.views)), self.views, self.side, self.rows, distances, free, tf.fit.device)
         self.textured = getattr(tf, 'Tx', None) is not None
-        self.light, self.at, self.state = None, None, None                 # the light in use, its iteration, and the state it was made from
-                                                                           # (state_now)
-        self.base, self.base_pair, self.base_state = None, None, None      # the accurate light, its first two launches, and the state they were made
-                                                                           # from
+        # the light in use, its iteration, and the state it was made from (state_now)
+        self.light, self.at, self.state = None, None, None
+        # the accurate light, its first two launches, and the state they were made from
+        self.base, self.base_pair, self.base_state = None, None, None
 
     def metal(self, full):
         """The solid metal as the fit has it, for nvrtc_scatter.ScatteredLight. full is the fit's value of a full voxel."""
