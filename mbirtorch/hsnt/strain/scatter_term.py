@@ -40,7 +40,8 @@ SETTLED = 0.02                        # the light is not computed again while th
 TEXTURE_UE = 30.0                     # a change of the mean texture's coefficients by 1 (the root of the sum of their squares) counts as a strain of
                                       # this many microstrain
 DISTANCE_UE = 130.0                   # ... and a change of the distance's logarithm by 1 as this many
-DISTANCE_STEP = 0.05                  # the relative change of the distance that gives the light's slope
+DISTANCE_SPAN = 1.2                   # the light's slope is taken between the distances divided and multiplied by this factor. The noise of the followed
+                                      # neutrons grows in the slope as this factor comes near 1, and it then hides from the fit how far the distance is off
 DISTANCE_REACH = 1.25                 # one volume step changes the distance by at most this factor
 WITHOUT_LIGHT = 'mean', 'ray_loss', 'ray_jacobian'     # the passes of the package's fit (FitB) that compute the model, and do not know the light
 SEED = 20261226                       # the first two launches draw the same neutrons every time, so their noise cancels in the change of the light
@@ -264,20 +265,20 @@ class ScatterTerm:
     def _views(self, light, band, launches, texture=None, slope=False):
         """The light of every view on the data's bins (views x rows x rows, bins), from the launches with the given numbers. texture is the sample's
         mean texture, or None. With slope, it also returns the light's derivative with respect to the logarithm of the distance, from the same
-        neutrons."""
+        neutrons on detectors at DISTANCE_SPAN to both sides."""
         proj, first, distances = self.tf.proj, 0, self.added.distances()
         out = [torch.zeros(sum(self.views), self.rows ** 2, band.shape[0], device=light.device) for _ in range(1 + slope)]
         for s, count in enumerate(self.views):
             turn, shift = (np.asarray(x) for x in proj._transform(s))
             angles, offset, distance = proj._mp.parts[s][1].angles, float(proj._mp.offsets[s]), distances[s % len(distances)]
-            planes = [distance, distance * (1 + DISTANCE_STEP)][:1 + slope]
+            planes = [distance, distance / DISTANCE_SPAN, distance * DISTANCE_SPAN][:1 + 2 * slope]
             for v in range(count):
                 factor = None if texture is None else self.heights(first + v, texture).cpu().numpy()
                 seeds = [self.seed + SEEDS_PER_LAUNCH * (LAUNCHES_PER_SERIES * s + k) + v for k in launches]
                 images = light.view(turn, shift, offset, float(angles[v]), planes, seeds, factor=factor)
                 out[0][first + v] = (images[0] @ band.T).flatten(0, 1)
                 if slope:
-                    out[1][first + v] = ((images[1] - images[0]) @ band.T).flatten(0, 1) / math.log(1 + DISTANCE_STEP)
+                    out[1][first + v] = ((images[2] - images[1]) @ band.T).flatten(0, 1) / (2 * math.log(DISTANCE_SPAN))
             first += count
         out = [x.flatten(0, 1) for x in out]
         return out if slope else out[0]

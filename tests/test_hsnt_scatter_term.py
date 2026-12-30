@@ -196,6 +196,33 @@ def test_the_fit_finds_the_distance():
         before = objective(volume) if before is None else before
         volume.step()
     assert objective(volume) < 0.1 * before
-    assert abs(np.log(light.added.distances()[0] / 5.0)) < 0.4 * np.log(7.0 / 5.0)
+    assert abs(np.log(light.added.distances()[0] / 5.0)) < 0.25 * np.log(7.0 / 5.0)
     with pytest.raises(RuntimeError, match='does not know the light'):
         fit.mean(slice(0, 4))
+
+
+@GPU
+def test_the_noise_of_the_slope_does_not_stall_the_distance():
+    """The light always comes from the true state and from the neutrons that made the data. So only the noise of its slope can keep the distance from the true one."""
+    volume, _ = scene(textured=True)
+    tf, fit = volume.tf, volume.tf.fit
+    assert compiled_fit.install(tf) is not None
+    term = ScatterTerm(volume.strain, [5.0], voxel=0.2, flight=2500.0, absorption=0.1, launches=4)
+    M, full = fit.M, float(scatter_term.full_fraction(tf))
+    strain, texture, _ = term.state_now()
+    source = scatter_term.ScatteredLight(tf.V[..., 0].double().cpu().numpy() / full, strain, M.lamf.cpu().numpy(), term.voxel, term.flight, term.metal(full), term.strain.one_spread(),
+                                         term.rows, fit.device)
+    band = M.band_matrix(M.band(fit.g), torch.float32)
+
+    def renew():
+        term.added.put(*term._views(source, band, range(2), texture, slope=True))
+        tf.fast.added, fit._data_memo = term.added, None
+    renew()
+    fit.T = torch.cat([tf.fast.model(torch.arange(i, min(i + 1024, len(fit._T)), device=DEV)) for i in range(0, len(fit._T), 1024)])
+    start_from(volume, 0.99 * ellipsoid(0.05))
+    term.added.at = torch.tensor([6.0], dtype=torch.float64, device=DEV).log()
+    for it in range(6):
+        if it % 3 == 0:
+            renew()
+        volume.step()
+    assert abs(term.added.distances()[0] - 5.0) < 0.2                # with planes 5 % apart it stands at 5.87
