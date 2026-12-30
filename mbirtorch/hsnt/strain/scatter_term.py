@@ -299,7 +299,7 @@ class ScatterTerm:
         V = tf.V[..., 0].detach().double().cpu().numpy() / full
         now = strain, texture, _ = self.state_now()
         light = ScatteredLight(np.where(V > FILL_LEAST, V, 0), strain, M.lamf.cpu().numpy(), self.voxel, self.flight,
-                                self.metal(full), self.strain.microstrain, self.rows, fit.device)
+                                self.metal(full), self.strain.one_spread(), self.rows, fit.device)
         band = M.band_matrix(M.band(fit.g), torch.float32)                  # (the data's bins, the fine wavelengths)
         moved, away = self.moved(self.state), self.moved(self.base_state)
         pair, slope = [self._views(light, band, [h], texture, slope=self.added.free) for h in range(2)], None

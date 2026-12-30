@@ -78,15 +78,17 @@ class BalancedStrain:
     The step minimizes the data loss plus a smoothness prior over the strains in equilibrium. It solves the data's Gauss-Newton model with
     conjugate gradients whose search directions are all in equilibrium, and a line search on the true loss follows."""
 
-    def __init__(self, tf, smooth_sd, min_fill=MIN_FILL, microstrain=0.0, full_every=5):
+    def __init__(self, tf, smooth_sd, min_fill=MIN_FILL, microstrain=0.0, crystallites=None, full_every=5):
         """smooth_sd is the scale of the smoothness prior: second differences of the strain well below it are charged by their square, and larger
         ones much less (the package's q-GGMRF potential). microstrain is the spread of strain (RMS) that the metal's grains hold at every point
-        around the fitted strain. refit_amplitude takes all its losses at every full_every-th call."""
+        around the fitted strain. crystallites (crystallites.Crystallites) adds the broadening by the crystallites' finite size. It needs the compiled passes
+        (compiled_fit). refit_amplitude takes all its losses at every full_every-th call."""
         if tf.R != 1 or tf.C != 6:
             raise ValueError('BalancedStrain needs a fit of one material with six strain components')
         if not hasattr(tf.proj, 'moments'):
             raise TypeError('BalancedStrain needs a fit whose projector is a FastTraced (nvrtc_trace)')
-        self.tf, self.smooth_sd, self.min_fill, self.microstrain, self.full_every = tf, float(smooth_sd), min_fill, float(microstrain), full_every
+        self.tf, self.smooth_sd, self.min_fill, self.full_every = tf, float(smooth_sd), min_fill, full_every
+        self.microstrain, self.crystallites = float(microstrain), crystallites
         self.nu = float(tf.elastic[0][1])
         self.lam, self.mu = self.nu / ((1 + self.nu) * (1 - 2 * self.nu)), 1 / (2 * (1 + self.nu))
         self._rays_of, self._offset_rays = None, None
@@ -133,6 +135,10 @@ class BalancedStrain:
         tf.rays, tf.refresh_spread = self.rays, self.refresh_spread
         if compiled_fit.passes(tf) is not None:
             tf.fast.own_spread = lambda: self.microstrain
+            if self.crystallites is not None:
+                tf.fast.set_second_spread(lambda spacing, form: self.crystallites.laws(spacing))
+        elif self.crystallites is not None:
+            raise ValueError("the crystallites' size needs a fit with the compiled passes (compiled_fit.install)")
         return self._put_in_balance()
 
     def _put_in_balance(self):
@@ -169,6 +175,13 @@ class BalancedStrain:
     def centred(self):
         """Returns the fit's strain (n, n, n, 1, 6) at the voxel centres."""
         return to_centres(self.tf.E, self.held.permute(1, 2, 3, 0))
+
+    def one_spread(self):
+        """Returns the standard deviation of the one normal law that comes closest to the metal's own spread of strain, for the edge at the longest
+        wavelength."""
+        if self.crystallites is None:
+            return self.microstrain
+        return self.crystallites.one_width(self.microstrain, self.tf.fast.reflections(self.tf.fit.g)[0].max())
 
     def refresh_spread(self):
         """Sets each ray's spread of the strain along the beam, and its third moment when the fit uses it, from the strain at the voxel centres. The

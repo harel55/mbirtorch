@@ -450,9 +450,10 @@ class FastSpectra:
 
     def reflections(self, g):
         """Returns the spacings (angstrom) and the form factors G = (h^2 k^2 + k^2 l^2 + l^2 h^2) / (h^2 + k^2 + l^2)^2 of the edges' planes at the global parameters g, in the model's
-        order."""
+        order. The form factors are None for a model without a texture."""
         m = self.fit.M.mats[0]
-        return float(g[self.fit.M.slices[0]['a']]) / torch.sqrt(m['ns']).cpu().numpy(), (0.4 - m['k_deg'][0].cpu().numpy()) / 2
+        form = (0.4 - m['k_deg'][0].cpu().numpy()) / 2 if 'k_deg' in m else None
+        return float(g[self.fit.M.slices[0]['a']]) / torch.sqrt(m['ns']).cpu().numpy(), form
 
     def _laws(self, g):
         """Returns the array laws of the kernels (the struct Rays) at the global parameters g.

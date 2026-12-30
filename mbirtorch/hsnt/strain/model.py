@@ -1456,7 +1456,8 @@ class Hybrid2:
         # the Ikeda-Carpenter kernel's slots (s0, s1, a0, a1, lam_R, t_s): Gaussian sqrt(s0^2 + (s1 lam)^2); the
         # moderator's slowing-down pulse gamma-shaped, x^2 exp(-x / tau) with tau = a0 + a1 lam; its storage part an
         # exponential of length t_s with the share R = exp(-(lam_R / lam)^2) (Ikeda and Carpenter 1985), all in
-        # wavelength units. The last two slots are unused and held at 0.
+        # wavelength units. The 7th slot is the recorded less the true wavelength that all wavelengths share, and the 8th is
+        # unused. Both are held at 0 (pulse.PulseStep can find the 7th).
         lb[self.res_sl[0]:self.res_sl[1]] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0002, 0.0, 0.0]
         ub[self.res_sl[0]:self.res_sl[1]] = [0.006, 0.002, 0.01, 0.004, 10.0, 0.04, 0.0, 0.0]
         lb[self.kap_sl[0]:self.kap_sl[1]] = 0.0
@@ -2192,15 +2193,14 @@ class Hybrid2:
 
     def band(self, g):
         """Banded operator values (K, bw), float64, rows normalized: the Ikeda-Carpenter kernel's."""
-        s0, s1, a0, a1, lam_R, t_s = [g[self.res_sl[0] + i] for i in range(6)]
-        return self._band_ikeda_carpenter(s0, s1, a0, a1, lam_R, t_s)
+        return self._band_ikeda_carpenter(*[g[self.res_sl[0] + i] for i in range(7)])
 
-    def _band_ikeda_carpenter(self, s0, s1, a0, a1, lam_R, t_s):
+    def _band_ikeda_carpenter(self, s0, s1, a0, a1, lam_R, t_s, late):
         """The Ikeda-Carpenter kernel: for each fine wavelength, the distribution of the measured minus the true
         wavelength is a Gaussian convolved with the moderator's emission (a gamma-shaped slowing-down pulse, and its
         convolution with an exponential storage decay, mixed with the storage share), built from its exact Fourier
         transform on an offset grid IC_OVERSAMPLE times finer than the wavelength grid, centred on its median, and
-        integrated over each data bin."""
+        integrated over each data bin. late is the recorded less the true wavelength that all wavelengths share."""
         dx = self.hf / IC_OVERSAMPLE
         lo = (self.BAND[0] - IC_MARGIN) * self.hf; n = int(round((self.BAND[1] - self.BAND[0] + 2 * IC_MARGIN) * self.hf / dx))
         x = lo + dx * torch.arange(n, device=self.dev, dtype=torch.float64)          # measured - true wavelength
@@ -2235,8 +2235,8 @@ class Hybrid2:
             return (1 - f) * flat[base + i0] + f * flat[base + (i0 + 1).clamp(max=n - 1)]
         lamj = self.lamf[self.band_idx]
         medj = med[self.band_idx]
-        hi = at(self.lam_hi[:, None] - lamj + medj, self.band_idx)
-        loc = at(self.lam_lo[:, None] - lamj + medj, self.band_idx)
+        hi = at(self.lam_hi[:, None] - late - lamj + medj, self.band_idx)
+        loc = at(self.lam_lo[:, None] - late - lamj + medj, self.band_idx)
         Rb = (hi - loc).clamp_min(0) * self.phi[self.band_idx] * self.band_valid
         return Rb / Rb.sum(1, keepdim=True).clamp_min(1e-30)
 
