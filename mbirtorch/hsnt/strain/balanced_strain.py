@@ -93,6 +93,7 @@ class BalancedStrain:
         self.lam, self.mu = self.nu / ((1 + self.nu) * (1 - 2 * self.nu)), 1 / (2 * (1 + self.nu))
         self._rays_of, self._offset_rays = None, None
         self._symbol, self._curve, self._kept = None, None, None
+        self.families = None                                                   # family_strain.FamilyStrain sets itself here
         self.last, self.last_amplitude = {}, {}
         self._make_body()
 
@@ -185,8 +186,10 @@ class BalancedStrain:
 
     def refresh_spread(self):
         """Sets each ray's spread of the strain along the beam, and its third moment when the fit uses it, from the strain at the voxel centres. The
-        microstrain adds to the spread. It does nothing unless the fit uses the spread."""
+        microstrain adds to the spread. It does nothing for the spread unless the fit uses it."""
         tf = self.tf
+        if self.families is not None:
+            self.families.refresh()
         if not getattr(tf, 'edge_spread', False):
             return
         E, fit = self.centred(), tf.fit
