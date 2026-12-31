@@ -178,6 +178,14 @@ __device__ __forceinline__ void values(const float* X, const float* E, const flo
     EACH(j, stride) s += C[j] * E[f * stride + j];
     EACH(q, Q) { out[q] = v; v *= s; }
 }
+#elif KIND == 4                                                      // how these change: E holds the strain's components and then their changes
+__device__ __forceinline__ void values(const float* X, const float* E, const float* C, long long f, int stride, float* out)
+{
+    float s = 0, d = 0;
+    EACH(j, stride / 2) { s += C[j] * E[f * stride + j]; d += C[j] * E[f * stride + stride / 2 + j]; }
+    float v = X[f] * d;
+    EACH(q, Q) { out[q] = (q + 1) * v; v *= s; }
+}
 #else
 __device__ __forceinline__ void values(const float* X, const float*, const float*, long long f, int stride, float* out)
 {
@@ -372,7 +380,7 @@ extern "C" __global__ void walk(const double* wides, const float* slims, const d
 # The back-projection. Each thread takes one voxel and visits the point rays near its shadow on the detector.
 GATHER = COMMON + r'''
 extern "C" __global__ void gather(const double* wides, const float* slims, const double* place, const int* voxels, const float4* planes, const float* rays,
-                                  const double* exact, const uint* codes, const float* C, float* out, float* out2, int count, int views, int parts, int pixels, int n,
+                                  const double* exact, const uint* codes, const float* C, const float* E, float* out, float* out2, int count, int views, int parts, int pixels, int n,
                                   int lo0, int lo1, int lo2, int hi0, int hi1, int hi2, int stride, int into, float half, float weight)
 {
     long long which = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -495,7 +503,12 @@ extern "C" __global__ void gather(const double* wides, const float* slims, const
                 }
             }
         }
-#if COMBINE
+#if POWERS                                                           // the derivative of the powers 1 to Q of the view's strain
+        float strain = 0, power = 1, slope = 0;
+        EACH(j, INPUTS) strain += C[view * into + j] * E[(long long)f * into + j];
+        EACH(q, Q) { slope += (q + 1) * power * got[q]; power *= strain; }
+        EACH(j, INPUTS) sum[j] += C[view * into + j] * slope;
+#elif COMBINE
         EACH(q, Q) EACH(j, INPUTS) sum[j] += C[(view * Q_ALL + q) * into + j] * got[q];
 #else
         EACH(q, Q) sum[q] += got[q];
@@ -1045,7 +1058,7 @@ class FastTraced(RayTraced):
         """Returns the rays (rays, Q) of the volumes X (voxels, volumes). series takes one series, and view one of its views. kind names what
         differs from view to view. 0: nothing. 1: the volumes are the sums of X with the coefficients C (views, Q, volumes). 2: they are X times the powers 0 to 3 of
         the sum of E (voxels, components) with the coefficients C (views, components). 3: as 1, for X with one value per block^3 voxels, times the
-        volume E (voxels, 1). extra are split_fwd's second volumes."""
+        volume E (voxels, 1). 4: the changes of 2's last three outputs (moment_slopes_fwd). extra are split_fwd's second volumes."""
         lay, device, mode = self._layout_, X.device, self._mode(extra is not None)
         index, where, planes, exact = self._specials(device, mode > 0)
         lo, hi = self._box()
@@ -1099,17 +1112,17 @@ class FastTraced(RayTraced):
                     r += v1 - v0
         return out
 
-    def _back(self, Y, split=False, C=None, series=None, view=None, density=None, block=1):
+    def _back(self, Y, split=False, C=None, series=None, view=None, density=None, block=1, E=None):
         """Returns the adjoint (voxels, volumes) of _project applied to the rays Y (rays, Q). With split it returns two volumes: the projection's adjoint, and
         the derivative's minus the projection's. C (views, Q, inputs) are combined_fwd's coefficients. density (voxels) and block are combined_fwd's, and
-        the result then has one row per block. The voxels are taken in lists whose sums use at most VIEW_VOLUME_SHARE of the GPU's memory."""
+        the result then has one row per block. With E (voxels, components), C has the shape (views, components), and the result is moment_slopes_back's. The voxels are taken in lists whose sums use at most VIEW_VOLUME_SHARE of the GPU's memory."""
         lay, device, mode, Q = self._layout_, Y.device, self._mode(split), Y.shape[1]
         index, _, planes, exact = self._specials(device, mode > 0)
         ordinary = self._ordinary(device, mode > 0)
         lo, hi = self._box()
         n = self._mp.n
         busy = FILLS * PROCESSOR_THREADS * torch.cuda.get_device_properties(device).multi_processor_count
-        into = Q if C is None else C.shape[2]
+        into = Q if C is None else C.shape[-1]
         out = torch.zeros((n // block) ** 3, into, device=device, dtype=torch.float32)
         room = VIEW_VOLUME_SHARE * torch.cuda.get_device_properties(device).total_memory / (into * out.element_size())      # the voxels of one list
         out2 = torch.zeros_like(out) if split else None
@@ -1120,7 +1133,7 @@ class FastTraced(RayTraced):
                 inputs = q if C is None else min(INPUTS_AT_ONCE, into - j0)
                 # The GPU reads two or four numbers at once only from an address that is a multiple of their size.
                 packed = Q == q and q in (2, 4) and Y.data_ptr() % (q * Y.element_size()) == 0
-                defines = dict(Q=q, INPUTS=inputs, COMBINE=int(C is not None), Q_ALL=Q, GROUP=int(self.group_paths), PACKED=int(packed), LISTED=int(density is not None))
+                defines = dict(Q=q, INPUTS=inputs, COMBINE=int(C is not None), Q_ALL=Q, GROUP=int(self.group_paths), PACKED=int(packed), LISTED=int(density is not None), POWERS=int(E is not None))
                 r = 0
                 for s in which:
                     wide, _, *slims, place = self._series_tables(s, device)
@@ -1140,7 +1153,7 @@ class FastTraced(RayTraced):
                                     sums = out.new_zeros(parts * len(some), into)
                                     G.launch('gather', (-(-len(some) // THREADS), parts, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, some,
                                              planes[at:] if special else planes, Y.reshape(-1)[r * self.rays_per_view * Q + q0:], exact[at:] if special else exact,
-                                             None if codes is None else codes[v0 * lay.pixels * lay.words:], c, sums.reshape(-1)[j0:], None, len(some), v1 - v0,
+                                             None if codes is None else codes[v0 * lay.pixels * lay.words:], c, None, sums.reshape(-1)[j0:], None, len(some), v1 - v0,
                                              parts, lay.pixels, n, *lo, *hi, Q, into, 0.5 * lay.step, self._scale / lay.cell ** 2)
                                     sums = sums if parts == 1 else sums.reshape(parts, len(some), into).sum(0)
                                     f = some.long()
@@ -1151,7 +1164,7 @@ class FastTraced(RayTraced):
                             parts = min(MOST_PARTS, v1 - v0, -(-busy // len(voxels)))
                             places = [None if x is None else x if parts == 1 else x.new_zeros(parts * len(voxels), into) for x in (out, out2)]
                             G.launch('gather', (-(-len(voxels) // THREADS), parts, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, voxels, planes,
-                                     Y.reshape(-1)[r * self.rays_per_view * Q + q0:], exact, None if codes is None else codes[v0 * lay.pixels * lay.words:], c,
+                                     Y.reshape(-1)[r * self.rays_per_view * Q + q0:], exact, None if codes is None else codes[v0 * lay.pixels * lay.words:], c, E,
                                      places[0].reshape(-1)[q0 if C is None else j0:], None if out2 is None else places[1].reshape(-1)[q0:], len(voxels), v1 - v0,
                                      parts, lay.pixels, n, *lo, *hi, Q, into, 0.5 * lay.step, self._scale / lay.cell ** 2)
                             if parts > 1:
@@ -1240,6 +1253,18 @@ class FastTraced(RayTraced):
         x, E = self._volumes(v[..., None] if v.dim() == 3 else v), self._volumes(e)
         c = self._coefficients(w, (sum(self._views), E.shape[1]))
         return self._project(x, CHANNELS, kind=2, E=E, C=c).to(v.dtype)
+
+    def moment_slopes_fwd(self, v, e, d, w):
+        """Returns how the last three outputs of moments change with the strain: the rays (rays, 3) of v t, 2 v s t and 3 v s^2 t. v, e and w are those of moments,
+        and t is the sum over c of w[view, c] d[..., c] for the change d (n, n, n, components) of the strain e."""
+        c = self._coefficients(w, (sum(self._views), e.shape[-1]))
+        return self._project(self._volumes(v[..., None]), 3, kind=4, E=torch.cat([self._volumes(e), self._volumes(d)], 1), C=c).to(v.dtype)
+
+    def moment_slopes_back(self, y, v, e, w):
+        """Returns the adjoint of moment_slopes_fwd in d applied to the rays y (rays, 3): the volumes (n, n, n, components)."""
+        c = self._coefficients(w, (sum(self._views), e.shape[-1]))
+        out = self._back(self._on(y), C=c, E=self._volumes(e)).mul_(self._volumes(v[..., None]))
+        return out.reshape(e.shape).to(v.dtype)
 
     def view_ops(self, v, Q):
         """Returns two functions for view v (counted over all series). The first projects volumes (n, n, n, Q) to that view's rays (rays per view, Q), and the

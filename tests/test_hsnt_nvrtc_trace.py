@@ -405,6 +405,23 @@ def test_moments_are_the_projections_of_the_powers():
         near(f'moment {order}', got[:, order:order + 1], torch.cat(want), CUT_TOL)
 
 
+def test_moment_slopes_are_the_derivatives_of_the_moments():
+    """The slopes are the projections of the powers' derivatives, and the back-projection is their adjoint."""
+    p, q, cut = grouped()
+    views = sum(q._views)
+    e, d, w = 1e-3 * numbers(N, N, N, 6, signed=True), 1e-3 * numbers(N, N, N, 6, seed=1, signed=True), numbers(views, 6)
+    got = q.moment_slopes_fwd(cut, e, d, w)
+    for order in range(1, 4):
+        want = []
+        for v in range(views):
+            s, t = (e * w[v]).sum(-1), (d * w[v]).sum(-1)
+            want.append(p.view_ops(v, 1)[0]((cut * order * s ** (order - 1) * t)[..., None]))
+        near(f'slope {order}', got[:, order - 1:order], torch.cat(want), CUT_TOL)
+    y = rays_of(q, 3) / got.abs().amax(0).to(got.dtype)
+    ahead, behind = (got.double() * y.double()).sum(), (d.double() * q.moment_slopes_back(y, cut, e, w).double()).sum()
+    assert abs(float(ahead - behind)) < CUT_TOL * float((got.double() * y.double()).abs().sum())
+
+
 def test_single_views_and_series():
     p, q, _ = grouped()
     X = numbers(N, N, N, 3)
