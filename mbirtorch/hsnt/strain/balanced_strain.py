@@ -125,14 +125,20 @@ class BalancedStrain:
         self._make_body()
 
     # ---- the body
+    whole_body = None                                                          # the voxels of the whole sample (n, n, n) when it holds other metals too
+
+    def body(self):
+        """Returns the fill (n, n, n) of the voxels that hold strain, and zero elsewhere."""
+        V = self.tf.V.detach()[..., 0].double()
+        fill = (V / full_fraction(self.tf)).clamp(0, 1)
+        return drop_specks(fill * (fill > self.min_fill))
+
     def _make_body(self):
         """Makes the fills, the force balance and the prior's masks from the fit's volume fractions."""
         self.balance = self.held = self.weight = self._bounds = None           # their memory is free for the new ones
         self._smooth = []
-        V = self.tf.V.detach()[..., 0].double()
-        fill = (V / full_fraction(self.tf)).clamp(0, 1)
-        fill = drop_specks(fill * (fill > self.min_fill))
-        self.box = strain_box(fill > 0)
+        fill = self.body()
+        self.box = strain_box(fill > 0 if self.whole_body is None else self.whole_body)
         fill = fill[self.box]
         parts = torch.stack([fill] + [edge_mean(fill, c) for c in SHEAR_AXES])
         parts = parts * (parts > LOCATION_FILL)
@@ -140,7 +146,7 @@ class BalancedStrain:
         places = parts[[0, 0, 0, 1, 2, 3]]
         self.held = places > 0                                                 # (6, m, m, m): the box's locations that hold strain
         self.count = max(int(self.held.sum()), 1)
-        twice = torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=V.device)[:, None, None, None]      # each shear stands for two entries
+        twice = torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=fill.device)[:, None, None, None]   # each shear stands for two entries
         self.weight = torch.where(self.held, places, torch.ones_like(places)) * twice
         for d in range(1, 4):                                                  # along each axis: the differences whose locations all hold strain
             size = self.held.shape[d] - PRIOR_ORDER

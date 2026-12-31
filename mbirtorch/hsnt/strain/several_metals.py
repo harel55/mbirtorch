@@ -7,8 +7,13 @@ metals put on each other must balance.
     fits = split(tf)                         # tf is a TomoFit of all metals
     link(fits)                               # gives them the compiled passes and links their rays
     strain = JointStrain(fits, smooth_sd=3e-4, moduli=[211e9, 193e9])
+    volume, pulse = JointVolume(strain), JointPulse(strain)
     strain.start()
-    strain.step(20)
+    for it in range(iterations):
+        volume.step()
+        strain.refresh_body()
+        strain.step(20)
+        pulse.step()
 
 It needs a CUDA GPU, and the fits' projectors must be FastTraced (nvrtc_trace)."""
 import math
@@ -20,9 +25,16 @@ from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, L
                               BalancedStrain, parabola_minimum)
 from .model import LEGENDRE_DEGREE, FitB, Hybrid2
 from .nvrtc_balance import FastBalance
+from .nvrtc_spectra import band_slopes
+from .offset_grid import VolumeSlopes
+from .pulse import DAMPING, LEAST_DAMPING, MORE_DAMPING, PULSE, SETTLED, SPREAD_UNIT, TRIES, PulseStep, bounded_step
 from .tomo import TomoFit
+from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
+MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
+RIDGE = 1e-9               # the ridge of the spectra's curvature, as a share of its diagonal
+INFORMATION = 1e-12        # a parameter whose curvature is below this share of the largest one stays
 
 
 def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, **options):
@@ -68,16 +80,6 @@ def link(fits):
         tf.fast.others = [other.fast for other in fits if other is not tf]
 
 
-def share_pulse(fits, of):
-    """Gives every fit the instrument's pulse of the fit number of."""
-    at = lambda tf: slice(*tf.fit.M.res_sl)
-    pulse = fits[of].fit.g[at(fits[of])]
-    for tf in fits:
-        if tf is not fits[of] and not torch.equal(tf.fit.g[at(tf)], pulse):
-            g = tf.fit.g.clone()
-            g[at(tf)] = pulse
-            tf.fit.M.lb[at(tf)] = tf.fit.M.ub[at(tf)] = pulse                  # the steps of the other parameters leave it there
-            tf.fit.g = g
 
 
 class JointStrain:
@@ -103,8 +105,9 @@ class JointStrain:
     # ---- the body
     def _make_body(self):
         """Makes the force balance of the whole sample from the metals' fills."""
-        fills = []
+        fills, whole = [], sum(part.body() for part in self.parts) > 0
         for part in self.parts:
+            part.whole_body = whole
             part._make_body()
             w = part.weight / torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=part.weight.device)[:, None, None, None]
             fills.append(torch.where(part.held, w, torch.zeros_like(w)))
@@ -284,3 +287,290 @@ class JointStrain:
                 break
         self.last_amplitude = dict(factor=total)
         return total
+
+
+class SpectraFollowers:
+    """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
+    is one vector with one metal after the other. system holds the rays' curvature (rays, 3 metals, 3 metals) and gradient (rays, 3 metals), and the data loss."""
+
+    def __init__(self, fits):
+        self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
+        for tf, idx in zip(fits, free):
+            if not tf.fast.covers(idx):
+                raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
+        s = fits[0].fast.metals_system(free)
+        self.system, self.shared, H, self.gradient = (s['F'], s['G'], s['loss']), s['Cg'], s['Hg'], s['gg']
+        self.sizes, self.index = [len(idx) for idx in free], [torch.as_tensor(idx, device=H.device) for idx in free]
+        live, a = [], 0
+        for tf, idx, at in zip(fits, free, self.index):
+            pull, stiff = tf.fit.penalty_system(idx)
+            b, M, g = a + len(idx), tf.fit.M, tf.fit.g[at]
+            self.gradient[a:b] += pull
+            H[a:b, a:b] += stiff
+            slope = self.gradient[a:b]
+            live.append(~(((g <= M.lb[at]) & (slope > 0)) | ((g >= M.ub[at]) & (slope < 0))))
+            a = b
+        d = H.diagonal().clone()
+        self.live = torch.cat(live) & (d > INFORMATION * d.max())
+        keep = self.live.to(H.dtype)
+        self.root = torch.linalg.cholesky(H * keep[:, None] * keep + torch.diag(torch.where(self.live, RIDGE * d, torch.ones_like(d))))
+
+    def cross(self, z):
+        """Returns the change of the followers' gradient for the rays' change z (rays, 3 metals)."""
+        return compiled_fit._ray_sums(self.shared, z.to(self.shared.dtype))
+
+    def cross_t(self, u):
+        """Returns the change of the rays' gradient for the followers' step u."""
+        return (self.shared @ u.to(self.shared.dtype)).double()
+
+    def solve(self, b):
+        """Returns the inverse of the followers' curvature times b."""
+        return torch.cholesky_solve((b * self.live)[:, None], self.root)[:, 0]
+
+    def state(self, u=None):
+        """Returns the metals' global parameters after the step u, or the fits' own without u, for install."""
+        if u is None:
+            return [tf.fit.g for tf in self.fits]
+        out = []
+        for tf, at, d in zip(self.fits, self.index, u.split(self.sizes)):
+            g, M = tf.fit.g.clone(), tf.fit.M
+            g[at] = torch.maximum(torch.minimum(g[at] + d.to(g.dtype), M.ub[at]), M.lb[at])
+            out.append(g)
+        return out
+
+    def install(self, state):
+        """Puts values of state into the fits."""
+        for tf, g in zip(self.fits, state):
+            tf.fit.g = g
+
+    def penalty(self):
+        """Returns the penalties on the metals' global parameters."""
+        return sum(float(tf.fit.penalties()) for tf in self.fits)
+
+
+class JointVolume(VolumeStep):
+    """The step on the volume fractions of all metals at once, for the fits of the JointStrain strain. The metals' global parameters follow it. The step works as
+    volume.VolumeStep does, and tol and iters are its options.
+
+    The rays measure the sum of the metals much better than each metal alone, so steps of one metal after the other find very slowly which metal a voxel holds."""
+
+    def __init__(self, strain, tol=3e-2, iters=300, **options):
+        self.strain, self.fits, self.tf = strain, strain.fits, strain.fits[0]
+        self.steps = [VolumeStep(part, **options) for part in strain.parts]
+        self.tol, self.iters = tol, int(iters)
+        self._length, self._limit, self._last_change = 1.0, None, None
+        self.last = {}
+
+    def _solve(self, curvature, g, free, diagonal, x):
+        """VolumeStep._solve with a preconditioner that joins the metals of a voxel. diagonal is their block (n, n, n, metals, metals) for every voxel."""
+        on = free.movedim(0, -1).to(g.dtype)
+        block = diagonal * on[..., None] * on[..., None, :] + torch.diag_embed(1 - on)
+        inverse = torch.linalg.inv(block)
+
+        def precondition(r):
+            return (inverse @ r.movedim(0, -1)[..., None])[..., 0].movedim(-1, 0) * free
+        first = float((g * free * precondition(g * free)).sum())
+        r = (-g - curvature(x) if bool(x.any()) else -g) * free
+        z = precondition(r)
+        d, rz, it = z.clone(), float((r * z).sum()), 0
+        while it < self.iters and rz > self.tol * first:
+            q = curvature(d) * free
+            dq = float((d * q).sum())
+            if not dq > 0:
+                break
+            x = x + rz / dq * d
+            r = r - rz / dq * q
+            z = precondition(r)
+            new = float((r * z).sum())
+            d, rz, it = z + new / rz * d, new, it + 1
+        return x, it
+
+    def _block(self, F, slopes, weights, free):
+        """Returns the preconditioner's block (n, n, n, metals, metals) for every voxel."""
+        R, dt = len(self.fits), self.tf.V.dtype
+        out = torch.zeros(*self.tf.V.shape[:3], R, R, device=F.device, dtype=dt)
+        seen = lambda r, a, b: slopes[r].tangent.with_q(1).back(F[:, SUMS * a, SUMS * b][:, None].to(dt).contiguous())[..., 0]
+        own = [seen(r, r, r) for r in range(R)]
+        for a in range(R):
+            for b in range(a + 1, R):
+                part = sum(seen(r, a, b) / (seen(r, a, a) * seen(r, b, b)).clamp_min(torch.finfo(dt).tiny).sqrt() for r in (a, b)) / 2
+                out[..., a, b] = out[..., b, a] = part.clamp(-MOST_ALIKE, MOST_ALIKE) * (own[a] * own[b]).clamp_min(0).sqrt()
+        for r, tf in enumerate(self.fits):
+            of_prior = tf.dens_diag(weights[r])
+            d = own[r] + (of_prior[..., 0] if of_prior.dim() == 4 else of_prior)
+            out[..., r, r] = d.clamp_min(float(d[free[r]].max()) * DIAGONAL_FLOOR if bool(free[r].any()) else 1.0)
+        return out
+
+    def _use_all(self, projectors, planes_of=None):
+        for r, (step, proj) in enumerate(zip(self.steps, projectors)):
+            step._use(proj, None if planes_of is None else planes_of[r])
+
+    def _put(self, state, block):
+        volumes, projectors, rays, followers = state
+        block.install(followers)
+        for step, V, proj, of in zip(self.steps, volumes, projectors, rays):
+            tf, part = step.tf, step.strain
+            tf.V, tf.proj = V, proj
+            part._rays_of, part._offset_rays = proj, of
+            step._refresh()
+
+    def step(self):
+        """Moves the volume fractions of all metals once, as VolumeStep.step does. Returns the move (RMS over the voxels that may move) and the decrease of the
+        objective."""
+        fits, steps, R = self.fits, self.steps, len(self.fits)
+        volumes = [tf.V for tf in fits]
+        v = torch.stack([V[..., 0] for V in volumes])
+        dt = v.dtype
+        surfaces = [step._surface(V) for step, V in zip(steps, volumes)]
+        self._use_all([step.projector(V, of) for step, V, of in zip(steps, volumes, surfaces)])
+        full = torch.tensor([float(s[0]) for s in surfaces], device=v.device, dtype=dt)[:, None, None, None]
+        near = torch.stack([s[1] for s in surfaces])
+        block = SpectraFollowers(fits)
+        F, G, data = block.system
+        F, G = F.double(), G.double() - block.cross_t(block.solve(block.gradient))
+        of_volumes = lambda: sum(tf._dens_prior_value(tf.V) for tf in fits)
+        before = data + of_volumes() + block.penalty()
+        own = 0.5 * float(block.gradient @ block.solve(block.gradient))
+
+        def curve(z):
+            return torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z)))
+        start_rays = [step.strain._offset() for step in steps]
+        inside = (v >= 0) & (v < full) & near
+        slopes = [VolumeSlopes(rays, V, tf.E, (i / f).to(dt)) for rays, V, tf, i, f in zip(start_rays, volumes, fits, inside, full)]
+        fwd = lambda x: torch.cat([part for s, one in zip(slopes, x) for part in s.fwd(one.contiguous().to(dt))[:SUMS]], 1).double()
+        back = lambda y: torch.stack([s.back(*y[:, SUMS * r:SUMS * (r + 1)].to(dt).split(1, 1)) for r, s in enumerate(slopes)])
+        weights = [tf._dens_wts(V) for tf, V in zip(fits, volumes)]
+        prior = lambda x: torch.stack([tf.dens_lap(one[..., None], w)[..., 0] for tf, one, w in zip(fits, x, weights)])
+        g = back(G) + torch.stack([tf.dens_grad(V, w)[..., 0] for tf, V, w in zip(fits, volumes, weights)])
+        seen = torch.stack([tf.proj.support for tf in fits])
+        free = torch.stack([tf._free_density(V, one[..., None])[..., 0] for tf, V, one in zip(fits, volumes, g)]) & seen
+        top = float(self.tf.v_max)
+        if self._limit is None:
+            self._limit, self._last_change = torch.full_like(v, top), torch.zeros_like(v)
+        fill = v / full
+        limit = torch.minimum(torch.minimum(fill, (1 - fill).abs()).clamp_min(LEAST_MOVE) * full, self._limit)
+        limit = torch.where(near, limit, torch.full_like(v, top))
+        x, info = self._direction(lambda d: back(curve(fwd(d))) + prior(d), g, free, self._block(F, slopes, weights, free), v, limit)
+
+        followers, trials = block.state(), []
+
+        def attempt(length):
+            """Sets the fits to the share length of the step, as in VolumeStep._try."""
+            new = self._clamped(v, length * x, seen)
+            z = fwd(new - v)
+            said = own * length * (2 - length) - float((g * (new - v)).sum() + 0.5 * ((new - v) * prior(new - v)).sum()) - 0.5 * float((z * curve(z)).sum())
+            block.install(followers)
+            state = block.state(-block.solve(length * block.gradient + block.cross(z)))
+            block.install(state)
+            for tf, one in zip(fits, new):
+                tf.V = one[..., None].contiguous()
+            self._use_all([step.projector(tf.V, of) for step, tf, of in zip(steps, fits, surfaces)], start_rays)
+            after = float(self.tf.data_loss()) + of_volumes() + block.penalty()
+            trials.append((length, before - after, said))
+            return length, after, (before - after) / said if said > 0 else math.inf, said, ([tf.V for tf in fits], [tf.proj for tf in fits], [step.strain._offset() for step in steps], state)
+        best, length, passed = None, self._length, False
+        while not passed:
+            here = attempt(length)
+            passed = here[1] < before and here[2] >= ENOUGH
+            if here[1] < before and (best is None or here[1] < best[1]):
+                best = here
+            length *= LINE_SHRINK
+            if here[3] <= ROUNDING * abs(before):
+                break
+        if passed and len(trials) == 1:
+            while best[0] < 1:
+                here = attempt(min(1.0, best[0] / LINE_SHRINK))
+                if here[1] >= best[1]:
+                    break
+                best = here
+        if best is None:
+            length, after, self._length = 0.0, before, 1.0
+            self._put((volumes, [rays.proj for rays in start_rays], start_rays, followers), block)
+        else:
+            length, after, share, _, state = best
+            self._length = min(1.0, length / LINE_SHRINK) if share > GOOD else length
+            self._put(state, block)
+            change = torch.stack([tf.V[..., 0] for tf in fits]) - v
+            turned = change * self._last_change < 0
+            self._limit = torch.where(turned, TURN_SHRINK * change.abs(), TURN_GROW * limit).clamp_max(top)
+            self._last_change = change
+        self.last = dict(length=length, decrease=before - after, trials=trials, **info)
+        moved = torch.stack([tf.V[..., 0] for tf in fits]) - v
+        return math.sqrt(float((moved.double().pow(2) * free).sum()) / max(int(free.sum()), 1)), before - after
+
+
+class JointPulse:
+    """The step on the pulse that all metals share, together with each metal's own spread of strain and spectrum. It works as pulse.PulseStep does, and options are its
+    options."""
+
+    def __init__(self, strain, **options):
+        self.fits, self.parts, self.damping, self.last = strain.fits, [PulseStep(part, **options) for part in strain.parts], DAMPING, {}
+
+    @torch.no_grad()
+    def step(self):
+        """Moves the unknowns once by a damped Gauss-Newton step that lowers the objective. Returns the decrease of the objective, or zero when no step was taken."""
+        fits, parts, lead = self.fits, self.parts, self.parts[0]
+        for tf in fits:
+            tf.refresh_spread()
+            tf._sync_if_needed()
+        inside = lambda M, i: M.res_sl[0] <= i < M.res_sl[1]
+        free = [[i for i in compiled_fit.free_globals(tf.fit) if not inside(tf.fit.M, i)] for tf in fits]
+        pulse, before = lead._pulse(), [p._spread() for p in parts]
+        H, g, data0 = fits[0].fast.metals_pulse_system(free, lead._band_slopes())
+        on = dict(dtype=torch.float64, device=g.device)
+        sizes = [len(idx) for idx in free] + [len(pulse)] + [len(b) for b in before]
+        unit, a = torch.ones(len(g), **on), sum(sizes[:len(fits) + 1])
+        for b in before:
+            unit[a] = SPREAD_UNIT                                          # the passes give this derivative per unit of strain squared
+            a += len(b)
+        H, g, a = H * unit[:, None] * unit, g * unit, 0
+        for tf, idx in zip(fits, free):
+            with torch.enable_grad():
+                pull, stiff = tf.fit.penalty_system(idx)
+            b = a + len(idx)
+            g[a:b] += pull
+            H[a:b, a:b] += stiff
+            a = b
+        at = [torch.as_tensor(idx, device=g.device) for idx in free]
+        x = torch.cat([tf.fit.g[i].double() for tf, i in zip(fits, at)] + [torch.tensor([*pulse.values()] + sum(before, []), **on)])
+        reach = [lead._pulse_reach(q, value) for q, value in pulse.items()] + [r for p in parts for r in p._spread_reach()]
+        low, high = (torch.cat([getattr(tf.fit.M, name)[i].double() for tf, i in zip(fits, at)] + [torch.tensor([r[side] for r in reach], **on)]) for side, name in enumerate(('lb', 'ub')))
+        spreads, squares, old = [tf.fit.eps_sd for tf in fits], [p.strain.microstrain ** 2 for p in parts], [tf.fit.g for tf in fits]
+        penalties = lambda: sum(float(tf.fit.penalties()) for tf in fits)
+        start = data0 + penalties()
+
+        def put(d):
+            """Sets the fits to the state after the step d. Returns the data loss and the objective."""
+            y = torch.minimum(torch.maximum(x + d, low), high).split(sizes)
+            for r, (tf, p) in enumerate(zip(fits, parts)):
+                new = old[r].clone()
+                new[at[r]] = y[r].to(new.dtype)
+                tf.fit.g = p._with_pulse(new, dict(zip(p.places, y[len(fits)].tolist())))
+                p._set_spread(y[len(fits) + 1 + r].tolist())
+                tf.fit.eps_sd = ((spreads[r].double() ** 2 - squares[r] + p.strain.microstrain ** 2).clamp_min(0).sqrt() * (tf.fit.W > 0)).to(spreads[r].dtype)
+                band_slopes(tf.fit)
+            data = float(fits[0].fast.data_loss())
+            return data, data + penalties()
+        damping, taken, value = self.damping, False, start
+        for tries in range(1, TRIES + 1):
+            d = torch.as_tensor(bounded_step(H, g, low - x, high - x, damping), **on)
+            expected = float(-(g @ d) - 0.5 * d @ H @ d)
+            if not expected >= SETTLED:
+                break
+            _, value = put(d)
+            taken = value < start
+            if taken:
+                break
+            damping *= MORE_DAMPING
+        self.damping = max(damping / MORE_DAMPING, LEAST_DAMPING) if taken else DAMPING
+        if not taken:
+            for tf, p, spread, b, g_ in zip(fits, parts, spreads, before, old):
+                tf.fit.eps_sd, tf.fit.g = spread, g_
+                p._set_spread(b)
+                band_slopes(tf.fit)
+        for tf, p in zip(fits, parts):
+            p._hold(tf.fit.g)
+            tf.fit._data_memo = None
+            tf._mark_synced()
+        self.last = dict(taken=taken, tries=tries, expected=expected)
+        return start - value if taken else 0.0

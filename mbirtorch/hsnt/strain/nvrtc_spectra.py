@@ -751,14 +751,21 @@ class FastSpectra:
         return out if shared is None else dict(out, K=shared)
 
     @torch.no_grad()
-    def metals_system(self):
+    def metals_system(self, free=None):
         """Returns ray_system's F and G and the loss with respect to the paths, strain sums and trace sums of all metals: 'F' (rays, 3 metals, 3 metals) and 'G' (rays,
-        3 metals). The first three belong to this metal, and those of the metals in others follow in their order."""
+        3 metals). The first three belong to this metal, and those of the metals in others follow in their order. free holds the indices of each metal's global
+        parameters that a step may move. With it, the result also has these parameters' information 'Hg' and gradient 'gg', without penalties, and what they share with
+        the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other."""
         fit, every = self.fit, [self] + list(self.others)
-        k, G = 3 * len(every), fit.group
-        K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, 2 + 4 * k * G)
-        gradient = torch.zeros(fit.P, k, device=fit.device, dtype=torch.float32)
-        fisher = torch.zeros(fit.P, k, k, device=fit.device, dtype=torch.float32)
+        k, G, dev = 3 * len(every), fit.group, fit.device
+        n = 0 if free is None else sum(len(idx) for idx in free)
+        shared = [] if free is None else [one._shared_columns() for one in every]
+        K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, 2 + 4 * k * G + sum(2 * (2 + one.edges + c['count']) for one, c in zip(every, shared)))
+        made = lambda *shape: torch.zeros(*shape, device=dev, dtype=torch.float32)
+        out = dict(F=made(fit.P, k, k), G=made(fit.P, k))
+        if free is not None:
+            out.update(Hg=torch.zeros(n, n, device=dev, dtype=torch.float64), gg=torch.zeros(n, device=dev, dtype=torch.float64), Cg=made(fit.P, k, n))
+            take = [torch.tensor([c['of'][i] for i in idx], device=dev) for c, idx in zip(shared, free)]
         counts, weight, gain = against
         sums = self._sums()
         for pixels in chunks:
@@ -771,15 +778,47 @@ class FastSpectra:
             self._seen(pixels, model, slopes)
             residual = torch.empty_like(model)
             K.launch('compare', (len(pixels), 1, 1), (SUM_THREADS, 1, 1), pixels, model, self._data(pixels), *against, sums, residual)
-            scale = torch.ones(len(pixels), dtype=torch.float64, device=model.device) if weight is None else weight[pixels]
+            scale = torch.ones(len(pixels), dtype=torch.float64, device=dev) if weight is None else weight[pixels]
             scale = scale if gain is None else scale * gain[pixels]
-            information = scale[:, None].to(torch.float32) * counts.to(torch.float32) / model.clamp_min(LEAST_MODEL) / G
-            rays = (pixels.long()[:, None] * G + torch.arange(G, device=model.device)).view(-1)
+            information = scale[:, None].to(torch.float32) * counts.to(torch.float32) / model.clamp_min(LEAST_MODEL)
+            rays = (pixels.long()[:, None] * G + torch.arange(G, device=dev)).view(-1)
             flat = lambda x: x.reshape(len(rays), *x.shape[2:])
-            gradient[rays] = flat(-torch.einsum('pgkb,pb->pgk', slopes, residual) / G)
-            rows = flat(slopes * information.sqrt()[:, None, None])
-            fisher[rays] = torch.bmm(rows, rows.transpose(1, 2))
-        return dict(F=fisher, G=gradient, loss=float(sums[:, 0].sum()))
+            out['G'][rays] = flat(-torch.einsum('pgkb,pb->pgk', slopes, residual) / G)
+            rows = flat(slopes * (information / G).sqrt()[:, None, None])
+            out['F'][rays] = torch.bmm(rows, rows.transpose(1, 2))
+            if free is not None:
+                columns = torch.cat([one._columns(*((K, pixels, inputs) if one is self else (lambda of: (of[0], pixels, of[1]))(one._own_inputs())), groups, c)[1].index_select(1, at)
+                                     for one, c, at in zip(every, shared, take)], 1)
+                out['gg'] += torch.bmm(columns, residual[..., None])[..., 0].sum(0, dtype=torch.float64)
+                weighed = columns * information[:, None]
+                out['Hg'] += torch.einsum('pib,pjb->ij', weighed, columns).double()
+                out['Cg'][rays] = flat(-torch.einsum('pgkb,pnb->pgkn', slopes, weighed) / G)
+        return dict(out, loss=float(sums[:, 0].sum()))
+
+    @torch.no_grad()
+    def metals_pulse_system(self, free, by_unknown):
+        """Returns what pulse_system gives for all metals: the information, the gradient and the deviance. The unknowns are the global parameters free of each metal, one
+        metal after the other, then the pulse's unknowns, and then the numbers of each metal's own spread of strain."""
+        fit, every = self.fit, [self] + list(self.others)
+        shared = [one._shared_columns(by_unknown) for one in every]
+        K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, sum(2 * (3 + one.edges + c['count']) for one, c in zip(every, shared)))
+        dev, first = fit.device, fit.M.res_sl[0]
+        at = lambda places: torch.tensor(places, device=dev, dtype=torch.long)
+        own = [at([c['of'][i] for i in idx]) for c, idx in zip(shared, free)]
+        spread = [at([c['count'] + q for q in range(one.unknowns)]) for one, c in zip(every, shared)]
+        n = sum(map(len, own)) + len(by_unknown) + sum(map(len, spread))
+        H, gradient, sums = torch.zeros(n, n, device=dev, dtype=torch.float64), torch.zeros(n, device=dev, dtype=torch.float64), self._sums()
+        for pixels in chunks:
+            made = []
+            for one, c in zip(every, shared):
+                Kr, of = (K, inputs) if one is self else one._own_inputs()
+                model, columns = one._columns(Kr, pixels, of, groups, c, micro=True)
+                made.append(columns)
+            parts = [x.index_select(1, i) for x, i in zip(made, own)]
+            parts.append(made[0].index_select(1, at([shared[0]['of'][first + q] for q in range(len(by_unknown))])))          # the light of all metals makes these
+            parts += [x.index_select(1, i) for x, i in zip(made, spread)]
+            self._normal_equations(K, pixels, model, torch.cat(parts, 1), against, sums, H, gradient)
+        return H, gradient, float(sums[:, 0].sum())
 
     @torch.no_grad()
     def gain_sums(self):

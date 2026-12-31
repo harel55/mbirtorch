@@ -1,5 +1,7 @@
 """Tests of strain fits of samples of several metals: the compiled passes over the spectra with a second metal in the rays, against the package's own passes in double precision.
 They need a CUDA device."""
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -7,7 +9,8 @@ import torch
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
-from mbirtorch.hsnt.strain.several_metals import JointStrain, link
+from mbirtorch.hsnt.strain.compiled_fit import free_globals
+from mbirtorch.hsnt.strain.several_metals import JointPulse, JointStrain, JointVolume, link
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -160,3 +163,65 @@ def test_the_joint_steps_find_both_metals_strains():
         errors.append(size(strain._state() - true) / size(true))
     assert strain.data_loss() < 0.02 * first
     assert all(b < a for a, b in zip(errors, errors[1:])) and errors[-1] < 0.4
+
+
+def test_the_spectra_and_the_rays_share_what_differences_give():
+    """The gradient with respect to both metals' global parameters agrees with differences of the loss."""
+    strain, true = joint_fit()
+    strain._set(0.8 * true)
+    strain.refresh_spread()
+    fits, free = strain.fits, [free_globals(tf.fit) for tf in strain.fits]
+    s = fits[0].fast.metals_system(free)
+    assert abs(s['loss'] / strain.data_loss() - 1) < 1e-6
+    at = 0
+    for tf, idx in zip(fits, free):
+        for k in (0, len(idx) // 2, len(idx) - 1):
+            g, h = tf.fit.g, 1e-3 / float(s['Hg'][at + k, at + k]) ** 0.5 * strain.data_loss() ** 0.5
+            values = []
+            for sign in (1, -1):
+                new = g.clone()
+                new[idx[k]] += sign * h
+                tf.fit.g = new
+                values.append(strain.data_loss())
+            tf.fit.g = g
+            noise = float(s['Hg'][at + k, at + k]) ** 0.5 * strain.data_loss() ** 0.5
+            assert abs((values[0] - values[1]) / (2 * h) - float(s['gg'][at + k])) < 2e-2 * noise
+        at += len(idx)
+    z = torch.randn(len(s['G']), 6, device='cuda', dtype=torch.float64) * s['F'].diagonal(dim1=1, dim2=2).double().clamp_min(1e-3).rsqrt()
+    cross = torch.einsum('pan,pa->n', s['Cg'].double(), z)                                     # no larger than what both sides' information allow
+    assert float((cross ** 2 / s['Hg'].diagonal()).max()) < float(torch.einsum('pab,pa,pb->', s['F'].double(), z, z))
+
+
+def test_the_joint_volume_step_finds_which_metal_a_voxel_holds():
+    """Both metals' volume fractions start wrong by a smooth exchange that keeps the attenuation nearly the same, and few joint steps undo most of it."""
+    strain, true = joint_fit()
+    strain._set(true)
+    strain.refresh_spread()
+    fits = strain.fits
+    right = [tf.V.clone() for tf in fits]
+    x = (torch.arange(N, device='cuda') - (N - 1) / 2) / N
+    swap = 0.1 * torch.cos(2 * math.pi * x)[:, None, None, None] * right[0]
+    fits[0].V, fits[1].V = right[0] - swap, right[1] + swap
+    for tf in fits:
+        tf.sync()
+    volume = JointVolume(strain)
+    strain.refresh_body()
+    off = lambda: sum(float((tf.V - V).pow(2).sum()) for tf, V in zip(fits, right)) ** 0.5
+    first, loss = off(), strain.data_loss()
+    for _ in range(4):
+        _, decrease = volume.step()
+        assert decrease > 0
+    assert strain.data_loss() < 0.05 * loss and off() < 0.5 * first
+
+
+def test_the_joint_pulse_step_lowers_the_loss():
+    strain, true = joint_fit()
+    strain._set(true)
+    strain.refresh_spread()
+    for tf in strain.fits:
+        g = tf.fit.g.clone()
+        g[tf.fit.M.res_sl[0] + 1] *= 1.3
+        tf.fit.g = g
+    first, pulse = strain.data_loss(), JointPulse(strain)
+    assert pulse.step() > 0 and strain.data_loss() < 0.2 * first
+    assert torch.equal(*[tf.fit.g[slice(*tf.fit.M.res_sl)] for tf in strain.fits])
