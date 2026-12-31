@@ -36,8 +36,10 @@ class SeveralMetalsFit:
     The attributes strain, volume, placement, pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration."""
 
     def __init__(self, fits, moduli, places=True, chips=None, families=False, light=None, each_scan=True, smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES):
+        if not all(tf.edge_spread for tf in fits):
+            raise ValueError('SeveralMetalsFit needs fits with the spread of the strain along the rays. Set edge_spread of each TomoFit to True first')
         self.fits, self.rows, self._damping, self._settled_for = fits, [], [GLOBAL_DAMPING] * len(fits), 0
-        self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[Crystallites(crystallites) for _ in fits])
+        self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[None if crystallites is None else Crystallites(crystallites) for _ in fits])
         self.placement = JointPlacement(self.strain, chips=chips) if places else None
         self.volume, self.pulse = JointVolume(self.strain, placement=self.placement), JointPulse(self.strain)
         self.outline = OutlineMask(self.strain, each_scan=each_scan)
@@ -122,7 +124,7 @@ class SeveralMetalsFit:
         done = self.outline.widths is not None and self.settled.finished() and (self.light is None or self.light.settled())
         self._settled_for = self._settled_for + 1 if done else 0
         self.rows.append(dict(it=it, move=move, left=self.settled.left(), seconds=seconds, data_loss=strain.data_loss(), microstrain=[p.microstrain for p in strain.parts],
-                              crystallites=[p.crystallites.size for p in strain.parts], lattice=[float(tf.fit.g[tf.fit.M.slices[0]['a']]) for tf in self.fits],
+                              crystallites=[None if p.crystallites is None else p.crystallites.size for p in strain.parts], lattice=[float(tf.fit.g[tf.fit.M.slices[0]['a']]) for tf in self.fits],
                               distances=None if self.light is None else self.light.added.distances(), pulse=self.fits[0].fit.g[slice(*self.fits[0].fit.M.res_sl)].tolist()))
         return self.rows[-1]
 

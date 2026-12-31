@@ -43,7 +43,7 @@ def test_the_strain_must_be_at_rest():
     assert not s.at_rest() and not s.finished()
 
 
-@pytest.mark.parametrize('rate', [0.95, 0.9])
+@pytest.mark.parametrize('rate', [0.995, 0.985, 0.95, 0.9])
 def test_left_tells_how_far_the_strain_has_to_go(rate):
     """The strain goes to its end by steps that shrink by rate, and each iteration also throws it to and fro by much more."""
     strain = strain_of_size(SD)
@@ -51,7 +51,7 @@ def test_left_tells_how_far_the_strain_has_to_go(rate):
     make = torch.Generator().manual_seed(1)
     way, unrest = torch.randn(end.shape, generator=make, dtype=end.dtype), torch.randn(end.shape, generator=make, dtype=end.dtype)
     ended = None
-    for it in range(1, 151):
+    for it in range(1, 1000):
         far = 0.3 * SD * rate ** it
         strain.tf.E = end + far * way + 0.002 * SD * (-1) ** it * unrest
         s.after(0.004 * SD)
@@ -61,6 +61,16 @@ def test_left_tells_how_far_the_strain_has_to_go(rate):
             ended = far
             break
     assert ended is not None and ended < 1.5 * LEFT_SHARE * SD
+
+
+def test_a_strain_that_only_goes_to_and_fro_has_nothing_left_to_go():
+    """Each net change is as large as the one before, but it does not go on in the same direction."""
+    strain = strain_of_size(SD)
+    s, end, make = Settled(strain, latest=1000), strain.tf.E.clone(), torch.Generator().manual_seed(1)
+    for it in range(1, 3 * SPAN + 1):
+        strain.tf.E = end + 0.005 * SD * torch.randn(end.shape, generator=make, dtype=end.dtype)
+        s.after(0.007 * SD)
+    assert s.left() < 0.001 * SD and s.finished()
 
 
 def test_nearly_empty_voxels_do_not_keep_a_fit_going():

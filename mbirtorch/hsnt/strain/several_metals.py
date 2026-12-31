@@ -17,12 +17,13 @@ metals put on each other must balance.
 
 It needs a CUDA GPU, and the fits' projectors must be FastTraced (nvrtc_trace)."""
 import math
+import warnings
 
 import torch
 
 from . import compiled_fit
 from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVED,
-                              BalancedStrain, parabola_minimum)
+                              BalancedStrain, drop_specks, parabola_minimum)
 from .geometry import directions_from_weights
 from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2
 from .nvrtc_balance import FastBalance
@@ -34,7 +35,7 @@ from .pulse import (DAMPING, LEAST_DAMPING, MORE_DAMPING, NEW_SIZE, NEW_STEPS, N
                     PulseStep, bounded_step)
 from .spread_slopes import SpreadSlopes
 from .tomo import TomoFit
-from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep
+from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep, choose_levels
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
 WITH_SPREAD = 5            # the same with the variance of the strain along the ray and its third central moment
@@ -77,7 +78,12 @@ def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, texture=None, **options
             own.ray_view = torch.arange(len(weights), device=fit.device).repeat_interleave(tf.proj.rays_per_view)
         anchor = getattr(fit, 'scale_anchor', None)
         if anchor is not None:
-            own.scale_anchor = anchor[0], anchor[1][r:r + 1].clone(), anchor[2]
+            weight = anchor[2]                                 # one number, or one for each metal
+            own.scale_anchor = anchor[0], anchor[1][r:r + 1].clone(), weight[r:r + 1].clone() if torch.is_tensor(weight) and weight.dim() else weight
+        scale = getattr(fit, 'spline_scale', None)
+        if scale is not None:
+            own.spline_scale = scale[r:r + 1].clone()
+        own.detector_gain = getattr(fit, 'detector_gain', None)
         prior = getattr(fit, 'height_prior', None)
         if prior is not None and r in prior['targets']:
             own.height_prior = dict(targets={0: prior['targets'][r]}, sd=prior['sd'])
@@ -149,7 +155,9 @@ class JointStrain:
     # ---- the body
     def _make_body(self):
         """Makes the force balance of the whole sample from the metals' fills."""
-        fills, whole = [], sum(part.body() for part in self.parts) > 0
+        fills = [part.fills() for part in self.parts]
+        whole = drop_specks(sum(fills).clamp(max=1)) > 0                       # a thin part of one metal next to another metal is no speck
+        fills = []
         for part in self.parts:
             part.whole_body = whole
             part._make_body()
@@ -483,6 +491,7 @@ class JointVolume(VolumeStep):
         self.tol, self.iters = tol, int(iters)
         self._length, self._limit, self._last_change = 1.0, None, None
         self.last = {}
+        self._use_all([tf.proj for tf in self.fits])                           # each metal's own step made a projector that knows nothing of the others
 
     def _solve(self, curvature, g, free, diagonal, x):
         """VolumeStep._solve with a preconditioner that joins the metals of a voxel. diagonal is their block (n, n, n, metals, metals) for every voxel."""
@@ -531,6 +540,10 @@ class JointVolume(VolumeStep):
         for step in self.steps:                     # the first projection takes the planes of all metals
             step._refresh()
 
+    def _loss_here(self):
+        self._use_all([step.projector(tf.V) for step, tf in zip(self.steps, self.fits)])
+        return float(self.tf.data_loss())
+
     def _put(self, state, block):
         volumes, projectors, rays, followers, places = state
         block.install(followers)
@@ -547,6 +560,7 @@ class JointVolume(VolumeStep):
         volumes = [tf.V for tf in fits]
         v = torch.stack([V[..., 0] for V in volumes])
         dt = v.dtype
+        choose_levels(steps, self._loss_here)
         surfaces = [step._surface(V) for step, V in zip(steps, volumes)]
         self._use_all([step.projector(V, of) for step, V, of in zip(steps, volumes, surfaces)])
         full = torch.tensor([float(s[0]) for s in surfaces], device=v.device, dtype=dt)[:, None, None, None]
@@ -696,10 +710,18 @@ class JointPulse:
             data = float(fits[0].fast.data_loss())
             return data, data + penalties()
         damping, taken, value = self.damping, False, start
+        first = sum(len(idx) for idx in free)
+        held = range(first, first + len(PULSE)) if lead.hold_pulse else ()
+        moves = torch.tensor([i for i in range(len(g)) if i not in held], device=g.device)
         for tries in range(1, TRIES + 1):
-            d = torch.as_tensor(bounded_step(H, g, low - x, high - x, damping), **on)
+            d = torch.zeros_like(g)
+            d[moves] = torch.as_tensor(bounded_step(H[moves][:, moves], g[moves], (low - x)[moves], (high - x)[moves], damping), **on)
             expected = float(-(g @ d) - 0.5 * d @ H @ d)
-            if not expected >= SETTLED:
+            if not math.isfinite(expected):
+                warnings.warn("The pulse step's equations have no finite solution. So the pulse, the microstrain and the spectra stay as they are in this "
+                              'iteration, and the fit goes on. If it recurs, look for the step before it that made a state without a finite loss.')
+                break
+            if expected < SETTLED:
                 break
             _, value = put(d)
             taken = value < start
@@ -742,17 +764,19 @@ class JointPulse:
 
     def search(self):
         """Looks for a better pulse with a new tail, as pulse.PulseStep.search does. Returns the decrease of the objective, or zero when the present pulse stays."""
+        if self.parts[0].hold_pulse:
+            return 0.0
         for tf in self.fits:
             tf.refresh_spread()
             tf._sync_if_needed()
         M = self.fits[0].fit.M
-        first, shortest, longest = M.res_sl[0], float(M.lam.min()), float(M.lam.max())
+        shortest, longest = float(M.lam.min()), float(M.lam.max())
         old, start = self._state(), self._objective()
         best, found = start, old
         for share in NEW_TAILS:
             each = []
-            for g, eps_sd, spread in old[0]:
-                g = g.clone()
+            for tf, (g, eps_sd, spread) in zip(self.fits, old[0]):
+                g, first = g.clone(), tf.fit.M.res_sl[0]                       # the metals have different numbers of edges before the pulse
                 g[first + PULSE['storage_from']] = shortest + share * (longest - shortest)
                 for name in ('gauss', 'slowing_down', 'tail'):
                     g[first + PULSE[name]] = NEW_SIZE * UNIT[PULSE[name]]

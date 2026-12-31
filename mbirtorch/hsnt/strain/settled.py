@@ -14,8 +14,7 @@ REST_SHARE = 0.03         # at rest: their median is below this share of the str
 LEFT_SHARE = 0.02         # the fit can end once the strain has less than about this share of its own size to go (left)
 REST_DEG, REST_PX = 0.05, 0.03      # no scan and no chip may have moved by more than this between the last two placement steps
 SPAN, COPY_EVERY = 10, 5  # left() compares net changes over this many iterations, and it does so every COPY_EVERY iterations
-MOST_RATE = 0.8           # the largest ratio of two such changes that left() goes on with. Near the end, both are the same small unrest
-COPY_UNIT = 1e3           # the strain's copies in half precision hold the strain times this
+MOST_RATE = 0.96          # the largest ratio of two such changes that left() goes on with
 NORMAL = 3                # the strain's first components are the normal strains, and the others are shears
 LATEST = 20               # a fit that is not at rest after this many iterations is taken as it is
 
@@ -36,8 +35,8 @@ class Settled:
     def __init__(self, strain, placement=None, latest=LATEST):
         self.strain, self.placement, self.latest = strain, placement, latest
         self.moves, self.places = [], []
-        self.changes = {}
-        self.copies, self.net = {}, []           # the strain some iterations ago, and its net changes over SPAN iterations (those of the last two spans)
+        self.copy, self.changes = None, []       # the strain when it was last looked at, and its changes since the time before, for the last two spans
+        self.net = None                          # its net change over the last span, and the share of the span before that it repeats (_net)
 
     def after(self, move, placed=False):
         """Records an iteration. move is the strain's RMS change over the whole iteration, and placed says whether the placement took a step."""
@@ -46,10 +45,19 @@ class Settled:
             self.places.append(self.placement.state())
         it = len(self.moves)
         if it % COPY_EVERY == 0:
-            if it - SPAN in self.copies:
-                self.changes[it] = self._change(self.copies.pop(it - SPAN))
-            self.copies[it] = [(COPY_UNIT * E).to(torch.float16).cpu() for E in self._strains()]
-            self.net = [self.changes[k] for k in (it - SPAN, it) if k in self.changes]
+            new = [E.detach().float().cpu() for E in self._strains()]
+            if self.copy is not None:
+                keep = 2 * SPAN // COPY_EVERY
+                self.changes = (self.changes + [[self._short(a - b) for a, b in zip(new, self.copy)]])[-keep:]
+                if len(self.changes) == keep:
+                    self.net = self._net(self.changes[:keep // 2], self.changes[keep // 2:])
+            self.copy = new
+
+    @staticmethod
+    def _short(x):
+        """Returns x in half precision in units of its largest entry, and that unit."""
+        unit = float(x.abs().max()) or 1.0
+        return (x / unit).to(torch.float16), unit
 
     def size(self):
         """Returns the size of the fit's strain: the root of the mean variance of its components over the metal. A voxel counts by the square of its fill (_mean)."""
@@ -74,21 +82,28 @@ class Settled:
     def _strains(self):
         return [part.tf.E for part in self._parts()]
 
-    def _change(self, old):
-        """Returns the RMS change of the strain over the metal since the copy old. A voxel counts by the square of its fill (_mean)."""
-        squares = []
-        for part, one in zip(self._parts(), old):
-            new, was = part._parts(part.tf.E), part._parts(one.to(part.tf.E.device).to(part.tf.E.dtype) / COPY_UNIT)
-            squares += [self._mean(part, c, (new[c] - was[c])[part.held[c]] ** 2) for c in range(len(new))]
-        return float(torch.stack(squares).nan_to_num().mean().sqrt())
+    def _net(self, first, second):
+        """Returns the RMS of the strain's net change over the metal in the changes second, and the share of the net change in first that it repeats. The share is
+        near one when the strain creeps on in one direction, and it is about zero or below when the strain only goes to and fro. A voxel counts by the square of
+        its fill (_mean)."""
+        now, along, before = [], [], []
+        for r, part in enumerate(self._parts()):
+            E = part.tf.E
+            old, new = (part._parts(sum(unit * x.to(E.device).to(E.dtype) for x, unit in (change[r] for change in span))) for span in (first, second))
+            for c in range(len(new)):
+                a, b = old[c][part.held[c]], new[c][part.held[c]]
+                for out, x in ((now, b ** 2), (along, a * b), (before, a ** 2)):
+                    out.append(self._mean(part, c, x))
+        now, along, before = (float(torch.stack(x).nan_to_num().mean()) for x in (now, along, before))
+        return now ** 0.5, along / before if before > 0 else 0.0
 
     def left(self):
-        """Returns about how far the strain still has to go (an RMS). It compares the strain's net changes over the last two spans of SPAN iterations and goes on with
-        their ratio. Single steps do not tell this, because most of them go up and down. It returns infinity before there are two spans."""
-        if len(self.net) < 2:
+        """Returns about how far the strain still has to go (an RMS). It takes the strain's net change over the last span of SPAN iterations and the share of the
+        span before that it repeats, and goes on with this share. Single steps do not tell this, because most of them go up and down. It returns infinity before
+        there are two spans."""
+        if self.net is None:
             return np.inf
-        before, now = self.net[-2:]
-        rate = min(now / before, MOST_RATE) if before > 0 else MOST_RATE
+        now, rate = self.net[0], min(max(self.net[1], 0.0), MOST_RATE)
         return now * rate / (1 - rate)
 
     def displaced(self):
@@ -121,5 +136,6 @@ class Settled:
         return True
 
     def finished(self):
-        """Returns whether the strain has stopped to change in a way that matters. The fit can then end."""
-        return self._below(REST_SHARE) and self.left() < LEFT_SHARE * self.size()
+        """Returns whether the strain has stopped to change in a way that matters. The fit can then end. Neither the strain's net change over the last span nor
+        what is left to go may exceed LEFT_SHARE of the strain's size."""
+        return self._below(REST_SHARE) and self.net is not None and max(self.net[0], self.left()) < LEFT_SHARE * self.size()

@@ -31,7 +31,27 @@ TURN_GROW = 2.0         # ... and the limit of the other ones grows by this fact
 LINE_SHRINK = 0.5       # the line search: the factor between the tried step lengths
 ENOUGH = 0.25           # ... it stops at a trial that lowers the objective by at least this share of what the model says
 GOOD = 0.75             # ... and above this share the next step starts from a longer trial
+LEVEL_CHANGE = 1e-3     # another volume fraction of a full voxel is tried when it differs by more than this share
 ROUNDING = 1e-7         # ... and it ends where the model promises less than this share of the objective
+
+
+def choose_levels(steps, loss):
+    """Chooses the volume fraction that counts as a full voxel (TomoFit.full_voxel) for the fit of each of the VolumeSteps steps. loss() puts the present levels
+    into the fits' projectors and returns the data loss. A level is replaced only by one with a lower loss. The median of the fractions alone would not do: where
+    most voxels of a metal lie at its surface, it moves with every step, and the loss rises."""
+    best = None
+    for step in steps:
+        tf = step.tf
+        tf.full_voxel = full_fraction(tf)
+        for level in step.other_levels():
+            held = tf.full_voxel
+            best = loss() if best is None else best
+            tf.full_voxel = level
+            now = loss()
+            if now < best:
+                best = now
+            else:
+                tf.full_voxel = held
 
 
 class VolumeStep:
@@ -56,8 +76,20 @@ class VolumeStep:
     # ---- the projector
     def _surface(self, V):
         """Returns the volume fraction of a full voxel and the voxels (n, n, n) at the material's surface."""
-        full = full_fraction(self.tf, V)
+        full = full_fraction(self.tf)
         return full, boundary_voxels((V[..., 0].double() / full).clamp(0, 1).float())
+
+    def other_levels(self):
+        """Returns the volume fractions that may count as a full voxel in place of the present one: the median over all of the material's voxels, and the median
+        over those away from its surface."""
+        V, (full, near) = self.tf.V.detach().double(), self._surface(self.tf.V)
+        own = self.tf.material_voxels(V)[..., 0]
+        levels = [V[..., 0][on].median() for on in (own, own & ~near) if bool(on.any())]
+        return [x for x in levels if float(x) > 0 and abs(float(x / full) - 1) > LEVEL_CHANGE]
+
+    def _loss_here(self):
+        self._use(self.projector(self.tf.V))
+        return float(self.tf.data_loss())
 
     def projector(self, V, surface=None):
         """Returns the projector for the volume fractions V (n, n, n, 1). Only the surface's voxels are cut. Every other voxel counts as full or empty, and
@@ -150,6 +182,7 @@ class VolumeStep:
         tf, fit, strain, place = self.tf, self.tf.fit, self.strain, self.placement
         V = tf.V
         v = V[..., 0]
+        choose_levels([self], self._loss_here)
         surface = self._surface(V)
         full, near = surface
         self._use(self.projector(V, surface))

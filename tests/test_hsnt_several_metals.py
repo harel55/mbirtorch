@@ -13,7 +13,7 @@ from mbirtorch.hsnt.strain.model import TEXTURE_COEFFS, FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
-from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link
+from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link, split
 from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
 from mbirtorch.hsnt.strain.spread_slopes import SpreadSlopes
@@ -434,7 +434,119 @@ def test_the_whole_fit_settles_at_the_true_strain(larger):
     fill = torch.stack([w / share for w, share in zip(part.stiffness, part.shares)])
     size = lambda x: float((x ** 2 * fill).sum() ** 0.5)
     assert fit.outline.widths is not None and fit.rows[-1]['left'] < 0.05 * part.parts[0].tf.E.abs().max()
-    assert size(part._state() - true) / size(true) < 0.35
+    assert size(part._state() - true) / size(true) < 0.15
+
+
+def test_a_metal_with_few_full_voxels_does_not_make_the_loss_rise():
+    """Most voxels of the core lie at its surface, so the median of its fractions moves with every step."""
+    strain, true = joint_fit(axes=UNEVEN)
+    fit = SeveralMetalsFit(strain.fits, MODULI, places=False, crystallites=None, microstrain=1e-6)
+    with pytest.warns(UserWarning, match='has not settled'):
+        fit.run(12)
+    loss = [row['data_loss'] for row in fit.rows]
+    assert all(b < 1.05 * a for a, b in zip(loss[1:], loss[2:])) and loss[-1] < 0.05 * loss[1]
+    assert fit.rows[-1]['crystallites'] == [None, None]
+    fill = torch.stack([w / share for w, share in zip(fit.strain.stiffness, fit.strain.shares)])
+    size = lambda x: float((x ** 2 * fill).sum() ** 0.5)
+    assert size(fit.strain._state() - true) / size(true) < 0.2
+
+
+def test_the_rays_stay_joined_when_the_volume_step_is_made():
+    strain, true = joint_fit(axes=UNEVEN)
+    volume = JointVolume(strain)
+    volume._use_all([step.projector(tf.V) for step, tf in zip(volume.steps, strain.fits)])
+    joined = [tf.rays(tf.V, tf.E)[0].clone() for tf in strain.fits]
+    JointVolume(strain)
+    for tf, a in zip(strain.fits, joined):
+        assert torch.allclose(tf.rays(tf.V, tf.E)[0], a, atol=1e-4)
+
+
+def test_a_fit_without_the_strains_spread_is_refused():
+    strain, _ = joint_fit()
+    strain.fits[1].edge_spread = False
+    with pytest.raises(ValueError, match='edge_spread'):
+        SeveralMetalsFit(strain.fits, MODULI)
+
+
+def test_a_held_pulse_stays():
+    """The clock's zero is no part of the pulse, and it moves all the same."""
+    strain, true = joint_fit(axes=UNEVEN, microstrain=0.5 * STRAIN)
+    strain._set(0.9 * true)
+    fits = strain.fits
+    pulses = lambda: torch.stack([tf.fit.g[tf.fit.M.res_sl[0]:][:len(PULSE)] for tf in fits])
+    before = pulses()
+    for hold in (True, False):
+        pulse = JointPulse(strain, hold_pulse=hold)
+        for tf in fits:
+            g = tf.fit.g.clone()
+            g[tf.fit.M.slices[0]['h'][0]] *= 1.01
+            tf.fit.g = g
+        assert pulse.step() > 0
+        assert torch.allclose(pulses(), before, rtol=1e-12, atol=0) == hold
+    assert JointPulse(strain, hold_pulse=True).search() == 0
+
+
+def test_search_brings_the_metals_dead_tail_back():
+    strain, true = joint_fit(axes=UNEVEN, microstrain=0.5 * STRAIN)
+    strain._set(true)
+    strain.refresh_spread()
+    fits = strain.fits
+    bright = fits[0].fast.model(torch.arange(len(fits[0].fit._T), device='cuda', dtype=torch.int32))
+    for tf in fits:
+        tf.fit.T = bright
+        tf.sync()
+        g = tf.fit.g.clone()
+        g[tf.fit.M.res_sl[0]:][:6] = torch.tensor([0.0, 0.0010, 0.0, 0.0004, 9.0, 0.0], dtype=g.dtype)
+        tf.fit.g = g
+    pulse = JointPulse(strain)
+    for _ in range(4):
+        pulse.step()
+    assert pulse.tail_died()
+    start = pulse._objective()
+    assert pulse.search() == pytest.approx(start - pulse._objective(), rel=1e-6) and pulse._objective() < 0.25 * start
+    assert not pulse.tail_died()
+    assert torch.equal(*(tf.fit.g[tf.fit.M.res_sl[0]:][:len(PULSE)] for tf in fits))
+
+
+def test_a_thin_part_of_a_metal_inside_the_other_holds_strain():
+    """The second metal is a foil of two voxels inside the first one and a block apart from the foil."""
+    strain, _ = joint_fit()
+    first, second = (torch.zeros(N, N, N, dtype=torch.bool, device='cuda') for _ in range(2))
+    first[2:-2, 2:-2, 2:-2] = True
+    second[3:-3, 9:11, 3:-3] = True
+    foil = second.clone()
+    second[5:9, 3:7, 5:9] = True
+    for tf, on in zip(strain.fits, (first & ~second, second)):
+        tf.V = on.float()[..., None]
+    strain._make_body()
+    whole = torch.zeros(N, N, N, dtype=torch.bool, device='cuda')
+    whole[strain.parts[1].box] = strain.parts[1].held[0]
+    assert bool(whole[foil].all())
+
+
+def test_split_gives_each_metal_its_part_of_the_penalties():
+    """The fit of both metals holds each spectrum's scale, and its spectra have been scaled since the penalties were set."""
+    V, lam = cored_ball(0.36 * N, 0.2 * N, UNEVEN), np.linspace(1.9, 4.5, 80)
+    M = Hybrid2(lam, np.full_like(lam, 1e6), [(l, (a * 0.99, a * 1.01)) for l, a in METALS], n_contam=0, device='cuda')
+    g = torch.zeros(M.n_global, dtype=torch.float64, device='cuda')
+    for r, (_, a) in enumerate(METALS):
+        sl = M.slices[r]
+        M.set_dec(r, np.ones(len(M.mats[r]['ns'])), np.zeros(len(M.mats[r]['ns'])))
+        g[sl['a']] = a; g[sl['h'][0]:sl['h'][1]] = 0.2; g[sl['c'][0]] = 0.1; g[sl['s'][0]:sl['s'][1]] = 0.01
+    g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor(PULSE, dtype=torch.float64)
+    base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 14, [0.0] * 3, False, 2, sub_rays=False)
+    P = sum(base.counts)
+    fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 2, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 4, device='cuda'), chunk=4096)
+    both = TomoFit(fit, base, V, torch.zeros(N, N, N, 2, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=list(zip(MODULI, RATIOS)))
+    at = M.Kf // 2
+    fit.scale_anchor = at, 1.01 * M.spectra(fit.g)[:, at], 1e6
+    for r, factor in enumerate((0.5, 2.0)):
+        fit.rescale_material(r, factor)
+    pixels = torch.arange(len(fit._T), device='cuda')
+    fit.set_detector_gain(pixels // N ** 2, pixels % N ** 2, len(fit._T) // N ** 2, N ** 2)
+    parts = split(both)
+    assert float(fit.penalties()) == pytest.approx(sum(float(tf.fit.penalties()) for tf in parts), rel=1e-6)
+    assert all(tf.fit.detector_gain is fit.detector_gain for tf in parts)
 
 
 def test_a_fit_that_has_not_settled_says_so():

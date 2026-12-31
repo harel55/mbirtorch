@@ -81,10 +81,13 @@ def strain_box(held):
     return tuple(slice(s, s + side) for s in starts)
 
 
-def full_fraction(tf, V=None):
-    """Returns the volume fraction that counts as a full voxel: the median of V (n, n, n, 1), or of the fit's own fractions, over the material's
-    voxels. It is one when the material has none."""
-    V = (tf.V if V is None else V).detach().double()
+def full_fraction(tf):
+    """Returns the volume fraction of the fit tf that counts as a full voxel. It is tf.full_voxel once the volume step has chosen one (volume.choose_levels).
+    Until then it is the median of the fractions over the material's voxels, or one when the material has none."""
+    level = getattr(tf, 'full_voxel', None)
+    if level is not None:
+        return level
+    V = tf.V.detach().double()
     own = tf.material_voxels(V)
     return V[own].median().clamp_min(torch.finfo(V.dtype).tiny) if bool(own.any()) else torch.ones((), dtype=V.dtype, device=V.device)
 
@@ -127,11 +130,15 @@ class BalancedStrain:
     # ---- the body
     whole_body = None                                                          # the voxels of the whole sample (n, n, n) when it holds other metals too
 
-    def body(self):
-        """Returns the fill (n, n, n) of the voxels that hold strain, and zero elsewhere."""
+    def fills(self):
+        """Returns the fill (n, n, n) of the voxels that hold enough of the metal, and zero elsewhere."""
         V = self.tf.V.detach()[..., 0].double()
         fill = (V / full_fraction(self.tf)).clamp(0, 1)
-        return drop_specks(fill * (fill > self.min_fill))
+        return fill * (fill > self.min_fill)
+
+    def body(self):
+        """Returns the fill (n, n, n) of the voxels that hold strain, and zero elsewhere."""
+        return drop_specks(self.fills()) if self.whole_body is None else self.fills() * self.whole_body
 
     def _make_body(self):
         """Makes the fills, the force balance and the prior's masks from the fit's volume fractions."""
