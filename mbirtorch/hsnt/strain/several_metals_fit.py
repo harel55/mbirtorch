@@ -71,14 +71,18 @@ class SeveralMetalsFit:
 
     def iterate(self, last=False):
         """Runs one iteration. last says that no other one follows, so that no step is left out. Returns a dictionary with the strain's change over the whole
-        iteration (move, an RMS), what is left to go (Settled.left), and the seconds that each step took."""
-        it, seconds, old = len(self.rows) + 1, {}, self._state().to('cpu', copy=True)
+        iteration (move, an RMS), what is left to go (Settled.left), the seconds that each step took, and the largest GPU memory
+        during each step in bytes."""
+        it, seconds, memory, old = len(self.rows) + 1, {}, {}, self._state().to('cpu', copy=True)
         clock = [time.time()]
+        torch.cuda.reset_peak_memory_stats()
 
         def took(name):
             torch.cuda.synchronize()
             now = time.time()
             seconds[name], clock[0] = now - clock[0], now
+            memory[name] = torch.cuda.max_memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
 
         def due(every):
             return (it - 1) % every == 0 or last
@@ -123,7 +127,7 @@ class SeveralMetalsFit:
         self.settled.after(move, placed)
         done = self.outline.widths is not None and self.settled.finished() and (self.light is None or self.light.settled())
         self._settled_for = self._settled_for + 1 if done else 0
-        self.rows.append(dict(it=it, move=move, left=self.settled.left(), seconds=seconds, data_loss=strain.data_loss(), microstrain=[p.microstrain for p in strain.parts],
+        self.rows.append(dict(it=it, move=move, left=self.settled.left(), seconds=seconds, memory=memory, data_loss=strain.data_loss(), microstrain=[p.microstrain for p in strain.parts],
                               crystallites=[None if p.crystallites is None else p.crystallites.size for p in strain.parts], lattice=[float(tf.fit.g[tf.fit.M.slices[0]['a']]) for tf in self.fits],
                               distances=None if self.light is None else self.light.added.distances(), pulse=self.fits[0].fit.g[slice(*self.fits[0].fit.M.res_sl)].tolist()))
         return self.rows[-1]
