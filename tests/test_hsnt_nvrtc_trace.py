@@ -357,6 +357,27 @@ def test_combined_projections_are_sums_of_projections():
         q.combined_fwd(X, C[:-1])
 
 
+@pytest.mark.parametrize('block', [1, 2])
+@pytest.mark.parametrize('share', [None, 1e-6])
+def test_combined_projections_of_blocks(block, share, monkeypatch):
+    """Inputs with one value per block of voxels give the same rays as the voxels' own inputs, and the back-projection is the adjoint, also when it takes
+    the voxels in many lists."""
+    if share is not None:
+        monkeypatch.setattr(nvrtc_trace, 'VIEW_VOLUME_SHARE', share)
+    p, q, cut = grouped()
+    m, views = N // block, sum(q._views)
+    X, v, C = numbers(m, m, m, 39), numbers(N, N, N), numbers(views, 3, 39, signed=True)
+    fine = X.repeat_interleave(block, 0).repeat_interleave(block, 1).repeat_interleave(block, 2) * v[..., None]
+    got = q.combined_fwd(X, C, density=v, block=block)
+    near('blocks, fwd', got, q.combined_fwd(fine, C), CUT_TOL)
+    Y = numbers(len(got), 3, signed=True)
+    whole = (q.combined_back(Y, C) * v[..., None]).reshape(m, block, m, block, m, block, 39).sum((1, 3, 5))
+    near('blocks, back', q.combined_back(Y, C, density=v, block=block), whole, CUT_TOL)
+    adjoint('blocks', X, got, Y, q.combined_back(Y, C, density=v, block=block))
+    with pytest.raises(ValueError):
+        q.combined_fwd(X, C, density=v[1:], block=block)
+
+
 @pytest.mark.parametrize('most', [2, 3, 32])
 def test_back_with_several_threads_per_voxel(most, monkeypatch):
     """The volumes do not depend on the number of threads that share a voxel's views."""

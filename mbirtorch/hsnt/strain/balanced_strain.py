@@ -34,6 +34,8 @@ SOLVED = 1e-14             # the step's conjugate gradients end when the precond
 LINE_SHRINK = 0.5          # the line search: the factor between the tried step lengths
 LINE_TRIES = 8             # ... and their number
 PRIOR_ORDER = 2            # the smoothness prior acts on second differences
+BOX_MARGIN = 4             # strain_box: the voxels without strain on every side of the body
+BOX_STEP = 8               # ... and its side is a multiple of this many voxels
 ROUNDS = 2                 # refit_amplitude: its rounds, at most
 MOST_CHANGE = 0.25         # ... the largest relative change of the amplitude in one round
 PROBE = 0.05               # ... the relative changes at which a round takes the data loss
@@ -56,6 +58,25 @@ def drop_specks(fill):
     return fill * torch.as_tensor(keep[pieces], device=fill.device) if keep.any() else fill
 
 
+def strain_box(held):
+    """Returns the slices of a cube of the grid that holds every True voxel of held (n, n, n) with BOX_MARGIN voxels to spare on every side. It is the
+    whole grid when no smaller cube does."""
+    n = held.shape[0]
+    whole = (slice(0, n),) * 3
+    if not bool(held.any()):
+        return whole
+    ends = []
+    for d in range(3):
+        on = held.amax([k for k in range(3) if k != d]).nonzero()
+        ends.append((int(on.min()), int(on.max()) + 1))
+    side = max(b - a for a, b in ends) + 2 * BOX_MARGIN
+    side = -(-side // BOX_STEP) * BOX_STEP
+    if side >= n or any(a < BOX_MARGIN or b > n - BOX_MARGIN for a, b in ends):
+        return whole
+    starts = [min(max((a + b - side) // 2, 0), n - side) for a, b in ends]
+    return tuple(slice(s, s + side) for s in starts)
+
+
 def full_fraction(tf, V=None):
     """Returns the volume fraction that counts as a full voxel: the median of V (n, n, n, 1), or of the fit's own fractions, over the material's
     voxels. It is one when the material has none."""
@@ -76,7 +97,9 @@ class BalancedStrain:
     """The strain step in equilibrium for the TomoFit tf. start() makes the fit use this class's ray model and strain spread.
 
     The step minimizes the data loss plus a smoothness prior over the strains in equilibrium. It solves the data's Gauss-Newton model with
-    conjugate gradients whose search directions are all in equilibrium, and a line search on the true loss follows."""
+    conjugate gradients whose search directions are all in equilibrium, and a line search on the true loss follows.
+
+    The solve works on a cube of m voxels a side around the body (strain_box), because the rest of the grid holds no strain."""
 
     def __init__(self, tf, smooth_sd, min_fill=MIN_FILL, microstrain=0.0, crystallites=None, full_every=5):
         """smooth_sd is the scale of the smoothness prior: second differences of the strain well below it are charged by their square, and larger
@@ -100,19 +123,22 @@ class BalancedStrain:
     # ---- the body
     def _make_body(self):
         """Makes the fills, the force balance and the prior's masks from the fit's volume fractions."""
+        self.balance = self.held = self.weight = self._bounds = None           # their memory is free for the new ones
+        self._smooth = []
         V = self.tf.V.detach()[..., 0].double()
         fill = (V / full_fraction(self.tf)).clamp(0, 1)
         fill = drop_specks(fill * (fill > self.min_fill))
+        self.box = strain_box(fill > 0)
+        fill = fill[self.box]
         parts = torch.stack([fill] + [edge_mean(fill, c) for c in SHEAR_AXES])
         parts = parts * (parts > LOCATION_FILL)
         self.balance = FastBalance(parts, self.nu)
         places = parts[[0, 0, 0, 1, 2, 3]]
-        self.held = places > 0                                                 # (6, n, n, n): the locations that hold strain
+        self.held = places > 0                                                 # (6, m, m, m): the box's locations that hold strain
         self.count = max(int(self.held.sum()), 1)
         twice = torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=V.device)[:, None, None, None]      # each shear stands for two entries
         self.weight = torch.where(self.held, places, torch.ones_like(places)) * twice
-        self._smooth = []                                                      # along each axis: the differences whose locations all hold strain
-        for d in range(1, 4):
+        for d in range(1, 4):                                                  # along each axis: the differences whose locations all hold strain
             size = self.held.shape[d] - PRIOR_ORDER
             on = self.held.narrow(d, 0, size)
             for j in range(1, PRIOR_ORDER + 1):
@@ -120,7 +146,8 @@ class BalancedStrain:
             self._smooth.append(on)
         side = float(getattr(self.tf, 'voxel_scale', 1.0))
         self._scale, self._cell = self.smooth_sd * side ** PRIOR_ORDER, side ** 3
-        self._bounds = None
+        if self._symbol is not None and self._symbol.shape[0] != self.held.shape[1]:
+            self._symbol = None
 
     def refresh_body(self):
         """Takes the body from the fit's present volume fractions and moves the strain to the nearest one in equilibrium there, in the sense of the
@@ -148,12 +175,14 @@ class BalancedStrain:
         self._set(x)
         return math.sqrt(float((x - y).pow(2).sum()) / self.count)
 
-    # ---- the fit's strain (n, n, n, 1, 6) and the same as (6, n, n, n) in double precision
+    # ---- the fit's strain (n, n, n, 1, 6) and the box's part of it as (6, m, m, m) in double precision
     def _parts(self, E):
-        return E[..., 0, :].double().permute(3, 0, 1, 2)
+        return E[self.box][..., 0, :].double().permute(3, 0, 1, 2)
 
     def _whole(self, x):
-        return x.permute(1, 2, 3, 0)[..., None, :].to(self.tf.E.dtype).contiguous()
+        out = torch.zeros_like(self.tf.E)
+        out[self.box] = x.permute(1, 2, 3, 0)[..., None, :].to(out.dtype)
+        return out
 
     def _set(self, x):
         self.tf.E = self._whole(x)
@@ -175,7 +204,9 @@ class BalancedStrain:
 
     def centred(self):
         """Returns the fit's strain (n, n, n, 1, 6) at the voxel centres."""
-        return to_centres(self.tf.E, self.held.permute(1, 2, 3, 0))
+        out = torch.zeros_like(self.tf.E)
+        out[self.box] = to_centres(self.tf.E[self.box], self.held.permute(1, 2, 3, 0))
+        return out
 
     def one_spread(self):
         """Returns the standard deviation of the one normal law that comes closest to the metal's own spread of strain, for the edge at the longest
@@ -210,7 +241,7 @@ class BalancedStrain:
         return x.diff(dim=k + 1, n=PRIOR_ORDER) * self._smooth[k]
 
     def prior(self, x):
-        """Returns the smoothness prior at the strain x (6, n, n, n)."""
+        """Returns the smoothness prior at the strain x (6, m, m, m)."""
         return self._cell * sum(float((tomo.TomoFit._qggmrf_rho(self._differences(x, k), self._scale) * self._smooth[k]).sum()) for k in range(3))
 
     def _prior_gradient(self, x):
@@ -271,7 +302,7 @@ class BalancedStrain:
         return F.float(), G.float()
 
     def _to_strain(self, y):
-        """The gradient with respect to the strain (6, n, n, n) from that with respect to the rays' sums (rays, k)."""
+        """The gradient with respect to the strain (6, m, m, m) from that with respect to the rays' sums (rays, k)."""
         return self._parts(self._offset().back(self.tf.V, y[:, 1:2], y[:, 2:3] if self.tf.anisotropic else None))
 
     def _curvature(self, F, d):
@@ -335,6 +366,7 @@ class BalancedStrain:
             length *= LINE_SHRINK
         else:
             length, after = 0.0, before
+        self._bounds = None
         if length:
             self._set(E + length * d)
         self.last = dict(length=length, decrease=before - after, promised=-(length * slope + 0.5 * length ** 2 * curve), **info)

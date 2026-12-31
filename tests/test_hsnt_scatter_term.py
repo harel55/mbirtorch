@@ -65,7 +65,7 @@ def term(data, texture=None):
     tf = types.SimpleNamespace(R=1, proj=proj, fit=fit, V=torch.ones(4, 4, 4, 1), fast=types.SimpleNamespace(added=None, extinction=None))
     tf.material_voxels = lambda V: V > 0
     if texture is not None:
-        tf.Tx, tf.texture_fine = texture, lambda X: X
+        tf.Tx, tf._texture_coarse = texture, lambda Y: Y
     strain = types.SimpleNamespace(tf=tf, microstrain=0.0, centred=lambda: tf.E)
     return ScatterTerm(strain, [4.0], 0.044, 2500.0, 0.12)
 

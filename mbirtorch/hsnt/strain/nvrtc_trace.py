@@ -162,6 +162,14 @@ __device__ __forceinline__ void values(const float* X, const float*, const float
     EACH(q, Q) out[q] = 0;
     EACH(j, stride) { float x = X[f * stride + j]; EACH(q, Q) out[q] += C[q * stride + j] * x; }
 }
+#elif KIND == 3                                                      // the same for inputs with one value per BLOCK^3 voxels, times the volume E
+__device__ __forceinline__ void values(const float* X, const float* E, const float* C, long long f, int stride, float* out)
+{
+    const long long m = WIDTH / BLOCK, at = (f / WIDTH / WIDTH / BLOCK * m + f / WIDTH % WIDTH / BLOCK) * m + f % WIDTH / BLOCK;
+    const float v = E[f];
+    EACH(q, Q) out[q] = 0;
+    if (v != 0) EACH(j, stride) { float x = v * X[at * stride + j]; EACH(q, Q) out[q] += C[q * stride + j] * x; }
+}
 #elif KIND == 2                                                      // the volume times the powers 0 to 3 of the view's strain
 __device__ __forceinline__ void values(const float* X, const float* E, const float* C, long long f, int stride, float* out)
 {
@@ -370,7 +378,7 @@ extern "C" __global__ void gather(const double* wides, const float* slims, const
     if (which >= count) return;
     const int f = voxels[which], v0 = f / (n * n), v1 = f / n % n, v2 = f % n;
     const int turn_of = blockIdx.y, from = (long long)turn_of * views / parts, until = (long long)(turn_of + 1) * views / parts;   // the views that this thread sums
-    const long long slot = parts > 1 ? turn_of * (long long)count + which : f;                                      // the sums' place: by part and voxel of the list, or by voxel of the volume
+    const long long slot = LISTED || parts > 1 ? turn_of * (long long)count + which : f;                                      // the sums' place: by part and voxel of the list, or by voxel of the volume
     float sum[INPUTS];
     EACH(j, INPUTS) sum[j] = 0;
 #if SPECIAL
@@ -993,10 +1001,11 @@ class FastTraced(RayTraced):
         """Returns the kernels' number for the projection (0), its derivative (1) or both parts of split_fwd (2)."""
         return 2 if split else int(self._tangent)
 
-    def _project(self, X, Q, extra=None, kind=0, E=None, C=None, series=None, view=None):
+    def _project(self, X, Q, extra=None, kind=0, E=None, C=None, series=None, view=None, block=1):
         """Returns the rays (rays, Q) of the volumes X (voxels, volumes). series takes one series, and view one of its views. kind names what
         differs from view to view. 0: nothing. 1: the volumes are the sums of X with the coefficients C (views, Q, volumes). 2: they are X times the powers 0 to 3 of
-        the sum of E (voxels, components) with the coefficients C (views, components). extra are split_fwd's second volumes."""
+        the sum of E (voxels, components) with the coefficients C (views, components). 3: as 1, for X with one value per block^3 voxels, times the
+        volume E (voxels, 1). extra are split_fwd's second volumes."""
         lay, device, mode = self._layout_, X.device, self._mode(extra is not None)
         index, where, planes, exact = self._specials(device, mode > 0)
         lo, hi = self._box()
@@ -1009,7 +1018,7 @@ class FastTraced(RayTraced):
             q = min(CHANNELS, Q - q0)
             room = 4 if q == 3 else q                                       # three channels are stored as four
             defines = dict(Q=q, SPAN_MIN=repr(STRIP_SPAN_MIN), LEAST_EXTENT=repr(LEAST_EXTENT), EDGE=repr(EDGE_TOL), NEAR_PLANE=repr(NEARLY), IN_DOUBT=repr(DOUBT))
-            F = nvrtc.compiled(FILL, ('fill', 'mark'), KIND=kind, **defines)
+            F = nvrtc.compiled(FILL, ('fill', 'mark'), KIND=kind, **defines, **(dict(BLOCK=block, WIDTH=n) if kind == 3 else {}))
 
             def volumes(v0, v1):
                 """Returns the volumes of the views v0 to v1, counted over all series, and the values of the voxels with a plane."""
@@ -1017,9 +1026,9 @@ class FastTraced(RayTraced):
                 vol = torch.empty(m * size, room, device=device, dtype=torch.float32)
                 table, more = torch.empty(m * count, room, device=device), None
                 x = X.reshape(-1)[q0:] if kind == 0 else X
-                e, stride, rows, c = (None, X.shape[1], 0, None) if kind == 0 else (E, X.shape[1] if kind == 1 else E.shape[1],
+                e, stride, rows, c = (None, X.shape[1], 0, None) if kind == 0 else (E, X.shape[1] if kind in (1, 3) else E.shape[1],
                                                                                    C[0].numel(), C[v0:v1].contiguous())
-                if kind == 1 and q0:
+                if kind in (1, 3) and q0:
                     c = C[v0:v1, q0:].contiguous()
                     rows = c[0].numel()
                 F.launch('fill', (-(-size // THREADS), m, 1), (THREADS, 1, 1), x, e, c, seen, vol, stride, rows, n, *lo, *shape)
@@ -1049,9 +1058,10 @@ class FastTraced(RayTraced):
                     r += v1 - v0
         return out
 
-    def _back(self, Y, split=False, C=None, series=None, view=None):
+    def _back(self, Y, split=False, C=None, series=None, view=None, density=None, block=1):
         """Returns the adjoint (voxels, volumes) of _project applied to the rays Y (rays, Q). With split it returns two volumes: the projection's adjoint, and
-        the derivative's minus the projection's. C (views, Q, inputs) are combined_fwd's coefficients."""
+        the derivative's minus the projection's. C (views, Q, inputs) are combined_fwd's coefficients. density (voxels) and block are combined_fwd's, and
+        the result then has one row per block. The voxels are taken in lists whose sums use at most VIEW_VOLUME_SHARE of the GPU's memory."""
         lay, device, mode, Q = self._layout_, Y.device, self._mode(split), Y.shape[1]
         index, _, planes, exact = self._specials(device, mode > 0)
         ordinary = self._ordinary(device, mode > 0)
@@ -1059,7 +1069,8 @@ class FastTraced(RayTraced):
         n = self._mp.n
         busy = FILLS * PROCESSOR_THREADS * torch.cuda.get_device_properties(device).multi_processor_count
         into = Q if C is None else C.shape[2]
-        out = torch.zeros(n ** 3, into, device=device, dtype=torch.float32)
+        out = torch.zeros((n // block) ** 3, into, device=device, dtype=torch.float32)
+        room = VIEW_VOLUME_SHARE * torch.cuda.get_device_properties(device).total_memory / (into * out.element_size())      # the voxels of one list
         out2 = torch.zeros_like(out) if split else None
         which, first = range(len(self._views)) if series is None else [series], self._first_views()
         for q0 in range(0, Q, CHANNELS):
@@ -1068,7 +1079,7 @@ class FastTraced(RayTraced):
                 inputs = q if C is None else min(INPUTS_AT_ONCE, into - j0)
                 # The GPU reads two or four numbers at once only from an address that is a multiple of their size.
                 packed = Q == q and q in (2, 4) and Y.data_ptr() % (q * Y.element_size()) == 0
-                defines = dict(Q=q, INPUTS=inputs, COMBINE=int(C is not None), Q_ALL=Q, GROUP=int(self.group_paths), PACKED=int(packed))
+                defines = dict(Q=q, INPUTS=inputs, COMBINE=int(C is not None), Q_ALL=Q, GROUP=int(self.group_paths), PACKED=int(packed), LISTED=int(density is not None))
                 r = 0
                 for s in which:
                     wide, _, *slims, place = self._series_tables(s, device)
@@ -1079,6 +1090,23 @@ class FastTraced(RayTraced):
                             if len(voxels) == 0:
                                 continue
                             G = nvrtc.compiled(GATHER, ('gather',), SPECIAL=special, MODE=mode if special else 0, **defines, **self._defines(s))
+                            if density is not None:
+                                G = nvrtc.compiled(GATHER, ('gather',), SPECIAL=special, MODE=mode if special else 0, **defines, **self._defines(s))
+                                each = max(1, int(room))
+                                for at in range(0, len(voxels), each):
+                                    some = voxels[at:at + each]
+                                    parts = max(1, min(MOST_PARTS, v1 - v0, -(-busy // len(some)), each // len(some)))
+                                    sums = out.new_zeros(parts * len(some), into)
+                                    G.launch('gather', (-(-len(some) // THREADS), parts, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, some,
+                                             planes[at:] if special else planes, Y.reshape(-1)[r * self.rays_per_view * Q + q0:], exact[at:] if special else exact,
+                                             None if codes is None else codes[v0 * lay.pixels * lay.words:], c, sums.reshape(-1)[j0:], None, len(some), v1 - v0,
+                                             parts, lay.pixels, n, *lo, *hi, Q, into, 0.5 * lay.step, self._scale / lay.cell ** 2)
+                                    sums = sums if parts == 1 else sums.reshape(parts, len(some), into).sum(0)
+                                    f = some.long()
+                                    i, j, k = (torch.div(x, block, rounding_mode='floor') for x in (torch.div(f, n * n, rounding_mode='floor'),
+                                                                                                    torch.div(f, n, rounding_mode='floor') % n, f % n))
+                                    out.index_add_(0, (i * (n // block) + j) * (n // block) + k, sums.mul_(density[f][:, None]))
+                                continue
                             parts = min(MOST_PARTS, v1 - v0, -(-busy // len(voxels)))
                             places = [None if x is None else x if parts == 1 else x.new_zeros(parts * len(voxels), into) for x in (out, out2)]
                             G.launch('gather', (-(-len(voxels) // THREADS), parts, 1), (THREADS, 1, 1), wide[v0:v1], slims[special][v0:v1], place, voxels, planes,
@@ -1128,18 +1156,37 @@ class FastTraced(RayTraced):
             raise ValueError(f'FastTraced: the coefficients have the shape {tuple(C.shape)}, not {shape}')
         return self._on(C)
 
-    def combined_fwd(self, X, C):
+    def _block(self, density, block):
+        """Returns the volume density (n, n, n) in single precision, after a check of it and of the blocks' side."""
+        n = self._mp.n
+        if density.shape != (n, n, n) or block < 1 or n % block:
+            raise ValueError(f'FastTraced: density has the shape {tuple(density.shape)} and block is {block}. They must be {(n, n, n)} and a divisor of {n}')
+        return self._on(density).reshape(-1)
+
+    def combined_fwd(self, X, C, density=None, block=1):
         """Returns the rays (rays, Qout) of volumes that are other sums of the volumes X (n, n, n, Qin) in each view. C (views, Qout, Qin) holds the sums'
         coefficients, with the views counted over all series. Output k of a ray in view v is the sum over j of C[v, k, j] times that ray of fwd(X[..., j]). It costs
-        about as much as fwd of Qout volumes."""
+        about as much as fwd of Qout volumes.
+
+        With density (n, n, n), X holds one value for each block of block^3 voxels, and every voxel's inputs are its block's values times density. This
+        gives the same rays as the voxels' own inputs and needs no array of them."""
+        if density is not None:
+            d = self._block(density, block)
+            x = self._on(X.reshape((self._mp.n // block) ** 3, -1))
+            c = self._coefficients(C, (sum(self._views), None, x.shape[1]))
+            return self._project(x, c.shape[1], kind=3, E=d[:, None], C=c, block=block).to(X.dtype)
         x = self._volumes(X)
         c = self._coefficients(C, (sum(self._views), None, x.shape[1]))
         return self._project(x, c.shape[1], kind=1, C=c).to(X.dtype)
 
-    def combined_back(self, Y, C):
-        """Returns the adjoint of combined_fwd applied to the rays Y (rays, Qout): volumes (n, n, n, Qin)."""
+    def combined_back(self, Y, C, density=None, block=1):
+        """Returns the adjoint of combined_fwd applied to the rays Y (rays, Qout): volumes (n, n, n, Qin), or the blocks' (n / block, n / block, n / block,
+        Qin) with density."""
         n = self._mp.n
         c = self._coefficients(C, (sum(self._views), Y.shape[1], None))
+        if density is not None:
+            d, m = self._block(density, block), n // block
+            return self._back(self._on(Y), C=c, density=d, block=block).reshape(m, m, m, -1).to(Y.dtype)
         return self._back(self._on(Y), C=c).reshape(n, n, n, -1).to(Y.dtype)
 
     def moments(self, v, e, w):

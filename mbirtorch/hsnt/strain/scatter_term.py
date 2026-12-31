@@ -197,8 +197,8 @@ class ScatterTerm:
         if not self.textured:
             return None
         V = self.tf.V[..., 0].detach().double()
-        texture = self.tf.texture_fine(self.tf.Tx[..., 0, :].detach())
-        return (V[..., None] * texture.double()).sum((0, 1, 2)) / V.sum()
+        metal = self.tf._texture_coarse(V[..., None])                          # the metal in each of the texture's blocks
+        return (metal * self.tf.Tx[..., 0, :].detach()).sum((0, 1, 2)) / V.sum()
 
     def heights(self, view, texture):
         """The factor of every edge's height in one view (edges, fine wavelengths) for a sample with the given mean texture, and with the extinction

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain import balanced_strain
-from mbirtorch.hsnt.strain.balanced_strain import BalancedStrain, drop_specks, parabola_minimum
+from mbirtorch.hsnt.strain.balanced_strain import BalancedStrain, drop_specks, parabola_minimum, strain_box
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
@@ -52,6 +52,7 @@ def scene(smooth_sd=WEAK, **options):
     x = (torch.arange(N, dtype=torch.float64, device=DEV) - (N - 1) / 2) / N
     y, x, z = torch.meshgrid(x, x, x, indexing='ij')
     rough = torch.stack([4 * x * y, 6 * z * z - 3 * x, 3 * y + 2 * x * z, 5 * x * x - y, 4 * y * z + x, 3 * z - 5 * x * y])
+    rough = strain._parts(rough.permute(1, 2, 3, 0)[..., None, :])
     true, _ = strain.balance.project(STRAIN * rough * strain.held, 1e-10, 2000)
     strain._set(true)
     tf.refresh_spread()
@@ -137,6 +138,32 @@ def test_the_strain_follows_the_body():
     assert not strain._parts(strain.tf.E)[~strain.held].any()
     assert leftover(strain) < 1e-5
     assert off(strain, true) < 0.8                       # it is still the same field
+
+
+def test_the_box_changes_no_strain(monkeypatch):
+    """The step finds the same strain on the box around the body as on the whole grid."""
+    found, sides = [], []
+    monkeypatch.setattr(balanced_strain, 'BOX_STEP', 2)
+    for margin in (1, N):                                                      # no box has the second margin, so the solve takes the whole grid
+        monkeypatch.setattr(balanced_strain, 'BOX_MARGIN', margin)
+        strain, true = scene(smooth_sd=1e-3)
+        strain.step()
+        found.append(strain.tf.E.double())
+        sides.append(strain.held.shape[1])
+        assert strain._whole(strain._parts(strain.tf.E)).equal(strain.tf.E)
+    assert sides[0] < sides[1] == N
+    assert float((found[0] - found[1]).norm() / found[1].norm()) < 1e-3
+
+
+def test_strain_box():
+    held = torch.zeros(40, 40, 40, dtype=torch.bool, device=DEV)
+    assert strain_box(held) == (slice(0, 40),) * 3
+    held[10:20, 12:25, 5:15] = True
+    box = strain_box(held)
+    assert len({s.stop - s.start for s in box}) == 1 and box[0].stop - box[0].start < 40
+    assert held[box].sum() == held.sum() and all(s.start <= a - 4 and s.stop >= b + 4 for s, a, b in zip(box, (10, 12, 5), (20, 25, 15)))
+    held[0] = True
+    assert strain_box(held) == (slice(0, 40),) * 3
 
 
 def test_other_fits_are_refused():

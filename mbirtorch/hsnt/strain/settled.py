@@ -40,7 +40,7 @@ class Settled:
 
     def size(self):
         """Returns the size of the fit's strain: the root of the mean variance of its components over the metal."""
-        E, held = self.strain.tf.E[..., 0, :].double().movedim(-1, 0), self.strain.held
+        E, held = self.strain._parts(self.strain.tf.E), self.strain.held
         return float(torch.stack([E[c][held[c]].var() for c in range(len(E))]).nan_to_num().mean().sqrt())
 
     def displaced(self):

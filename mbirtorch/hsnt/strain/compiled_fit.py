@@ -131,11 +131,11 @@ def _texture_system(tf):
 
     def A(X):
         """Each ray's texture terms (rays, degrees) for the voxels' coefficients X."""
-        return tf.proj.combined_fwd((v[..., None] * tf.texture_fine(X[..., 0, :])).contiguous(), per_view) * share
+        return tf.proj.combined_fwd(X[..., 0, :], per_view, density=v, block=tf.tex_block) * share
 
     def At(y):
         """A's adjoint."""
-        return tf._texture_coarse(tf.proj.combined_back((y * share).contiguous(), per_view) * v[..., None])[..., None, :]
+        return tf.proj.combined_back(y * share, per_view, density=v, block=tf.tex_block)[..., None, :]
     return At(G), A, At, lambda z: torch.bmm(F, z[..., None])[..., 0]
 
 
