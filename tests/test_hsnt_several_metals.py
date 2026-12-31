@@ -13,7 +13,8 @@ from mbirtorch.hsnt.strain.model import TEXTURE_COEFFS, FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
-from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link, split
+from mbirtorch.hsnt.strain import several_metals
+from mbirtorch.hsnt.strain.several_metals import PIXEL_RANK, TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link, split
 from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
 from mbirtorch.hsnt.strain.spread_slopes import SpreadSlopes
@@ -284,6 +285,38 @@ def test_the_spectra_and_the_rays_share_what_differences_give():
     z = torch.randn(len(s['G']), 6, device='cuda', dtype=torch.float64) * s['F'].diagonal(dim1=1, dim2=2).double().clamp_min(1e-3).rsqrt()
     cross = torch.einsum('pan,pa->n', s['Cg'].double(), z)                                     # no larger than what both sides' information allow
     assert float((cross ** 2 / s['Hg'].diagonal()).max()) < float(torch.einsum('pab,pa,pb->', s['F'].double(), z, z))
+
+
+def test_the_pixels_curvature_in_factors_is_the_whole_one(monkeypatch):
+    """With as many directions as a pixel has numbers, the factors give each ray's own curvature and what the rays share with the global parameters. With PIXEL_RANK
+    directions, a step of the strain and one of the volume are nearly the same as with all of them."""
+    strain, true = joint_fit(axes=UNEVEN, microstrain=0.5 * STRAIN)
+    strain._set(0.6 * true)
+    strain.refresh_spread()
+    fits, free = strain.fits, [free_globals(tf.fit) for tf in strain.fits]
+    fast, group = fits[0].fast, fits[0].fit.group
+    s, low = fast.metals_system(free, True), fast.metals_system(free, True, typical=strain._typical(), rank=1000)
+    L = low['L'].reshape(-1, 10, low['L'].shape[2])
+    typical = strain._typical().float()
+    F = (group * torch.bmm(L, L.transpose(1, 2)) - s['F']) * typical[:, :, None] * typical[:, None]
+    assert float(F.abs().max() / (s['F'] * typical[:, :, None] * typical[:, None]).abs().max()) < 1e-3
+    shared = (low['L'] @ low['R']).view(s['Cg'].shape)
+    of = s['Hg'].diagonal().sqrt().float()
+    assert float(((shared - s['Cg']) * typical[:, :, None] / of).norm() / (s['Cg'] * typical[:, :, None] / of).norm()) < 1e-3
+    assert float((low['G'] - s['G']).norm() / s['G'].norm()) < 1e-5 and low['left'] < 1e-9
+    moves = []
+    for rank in (PIXEL_RANK, 1000):
+        monkeypatch.setattr(several_metals, 'PIXEL_RANK', rank)
+        again, _ = joint_fit(axes=UNEVEN, microstrain=0.5 * STRAIN)
+        again._set(0.6 * true)
+        again.step(iters=30)
+        moved = again._state() - 0.6 * true
+        again._set(0.6 * true)
+        again.refresh_spread()
+        JointVolume(again).step()
+        moves.append((moved, torch.stack([tf.V for tf in again.fits]) - torch.stack([tf.V for tf in fits])))
+    for few, all_ in zip(*moves):
+        assert float((few - all_).norm() / all_.norm()) < 0.02
 
 
 def test_the_strains_gradient_and_curvature_hold_the_spread_along_the_rays():

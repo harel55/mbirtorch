@@ -25,7 +25,7 @@ from . import compiled_fit
 from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVED,
                               BalancedStrain, drop_specks, parabola_minimum)
 from .geometry import directions_from_weights
-from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2
+from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2, _warn_once
 from .nvrtc_balance import FastBalance
 from .nvrtc_spectra import band_slopes
 from .nvrtc_trace import join_groups
@@ -38,6 +38,8 @@ from .tomo import TomoFit
 from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep, choose_levels
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
+PIXEL_RANK = 8             # SpectraFollowers: the directions that the curvature of a detector pixel keeps
+MOST_LEFT = 1e-5           # ... and the share of the curvature left out above which it warns
 WITH_SPREAD = 5            # the same with the variance of the strain along the ray and its third central moment
 TEXTURE_MODEL = 'cubic468'    # the texture's degrees that the compiled passes take
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
@@ -247,11 +249,19 @@ class JointStrain:
             z += [torch.zeros_like(U), U, trace, torch.zeros_like(U).expand(-1, WITH_SPREAD - SUMS) if by is None else by.fwd(one)]
         return torch.cat([x.double() for x in z], 1)
 
-    def _curvature(self, F, d, block, slopes):
+    def _typical(self):
+        """Returns the size of the change of every number of the rays (rays, 5 metals) for a change of the strain by one everywhere. The paths do not change."""
+        out = []
+        for part in self.parts:
+            path, fit = part._offset().fwd(part.tf.V, part.tf.E)[0].double(), part.tf.fit
+            sd = torch.zeros_like(path) if fit.eps_sd is None else fit.eps_sd.double().reshape(path.shape)
+            out += [torch.zeros_like(path), path, path, 2 * sd, 3 * sd ** 2]
+        return torch.cat(out, 1)
+
+    def _curvature(self, d, block, slopes):
         """The data's curvature times d with the followers of block at their best, plus the prior's."""
         z = self._to_rays(d, slopes)
-        y = _bend(F, z) - block.cross_t(block.solve(block.cross(z)))
-        return self._to_strain(y, slopes) + self._each('_prior_curvature', d)
+        return self._to_strain(block.curvature(z), slopes) + self._each('_prior_curvature', d)
 
     def _ray_system(self):
         """The curvature (rays, 3 metals, 3 metals) and the gradient (rays, 3 metals) of the data loss for the rays' sums of every metal."""
@@ -312,12 +322,12 @@ class JointStrain:
         self.refresh_spread()
         for tf in self.fits:
             tf._sync_if_needed()
-        block = SpectraFollowers(self.fits, spread=True)
-        F, G, data = block.system
+        block = SpectraFollowers(self.fits, self._typical(), spread=True)
+        G, data = block.system
         G = G.double() - block.cross_t(block.solve(block.gradient))
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
         slopes = [SpreadSlopes(part) if getattr(part.tf, 'edge_spread', False) else None for part in self.parts]
-        curvature = lambda x: self._curvature(F, x, block, slopes)
+        curvature = lambda x: self._curvature(x, block, slopes)
         g = self._to_strain(G, slopes) + self._each('_prior_gradient', E)
         d, info = self._solve(curvature, g, iters)
         slope, curve = float((g * d).sum()), float((d * curvature(d)).sum())
@@ -373,30 +383,22 @@ class JointStrain:
         return total
 
 
-def _bend(F, z):
-    """Returns the data's curvature F of whole pixels (pixels, rays of a pixel times numbers, the same) times the change z (rays, numbers) of the rays' numbers."""
-    return torch.bmm(F, z.reshape(len(F), -1, 1).to(F.dtype)).view(z.shape).double()
-
-
-def _of_rays(F, numbers):
-    """Returns the curvature of each ray alone (rays, numbers, numbers) from that of whole pixels. It is at least as large as the pixels' own curvature."""
-    group = F.shape[1] // numbers
-    blocks = F.view(len(F), group, numbers, group, numbers).diagonal(dim1=1, dim2=3)          # (pixels, numbers, numbers, rays of a pixel)
-    return group * blocks.permute(0, 3, 1, 2).reshape(-1, numbers, numbers)
-
-
 class SpectraFollowers:
     """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
-    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the pixels' curvature (pixels, 3 metals rays, 3 metals rays) and gradient (rays, 3 metals), and the data loss.
-    With spread, every metal has five numbers per ray in place of three. The curvature is that of whole pixels (FastSpectra.metals_system)."""
+    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the
+    data's gradient (rays, 3 metals) and the data loss. The curvature is that of whole pixels. It is kept in factors of PIXEL_RANK directions per pixel
+    (FastSpectra.metals_system), and typical is that method's. With spread, every metal has five numbers per ray in place of three."""
 
-    def __init__(self, fits, spread=False):
+    def __init__(self, fits, typical, spread=False):
         self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
         for tf, idx in zip(fits, free):
             if not tf.fast.covers(idx):
                 raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
-        s = fits[0].fast.metals_system(free, spread, pixels=True)
-        self.system, self.shared, H, self.gradient = (s['F'], s['G'], s['loss']), s['Cg'], s['Hg'], s['gg']
+        s = fits[0].fast.metals_system(free, spread, typical, PIXEL_RANK)
+        self.system, self.factor, self.shared, H, self.gradient, self.left = (s['G'], s['loss']), s['L'], s['R'], s['Hg'], s['gg'], s['left']
+        if self.left > MOST_LEFT:
+            _warn_once(fits[0], 'pixel_rank', f"The {PIXEL_RANK} directions per detector pixel (PIXEL_RANK) leave out {self.left:.1e} of the data's curvature. The "
+                       'steps of the strain and the volume may be poorer, so the fit may need more iterations. A larger PIXEL_RANK mends this and takes more memory.')
         known = sum(len(idx) for idx in free)
         self.added = fits[0].fast.added if len(self.gradient) > known else None
         self.sizes, self.index = [len(idx) for idx in free] + [len(self.gradient) - known], [torch.as_tensor(idx, device=H.device) for idx in free]
@@ -415,13 +417,34 @@ class SpectraFollowers:
         keep = self.live.to(H.dtype)
         self.root = torch.linalg.cholesky(H * keep[:, None] * keep + torch.diag(torch.where(self.live, RIDGE * d, torch.ones_like(d))))
 
+    def _inside(self, z):
+        """Returns the pixels' factors (pixels, rank) of the rays' change z (rays, numbers)."""
+        return torch.bmm(z.reshape(len(self.factor), 1, -1).to(self.factor.dtype), self.factor)[:, 0]
+
+    def _outside(self, a, shape):
+        """Returns the adjoint of _inside applied to a (pixels, rank), as an array (rays, numbers) of the shape shape."""
+        return torch.bmm(self.factor, a[..., None])[..., 0].view(shape).double()
+
     def cross(self, z):
-        """Returns the change of the followers' gradient for the rays' change z (rays, 3 metals)."""
-        return compiled_fit._ray_sums(self.shared, z.to(self.shared.dtype))
+        """Returns the change of the followers' gradient for the rays' change z (rays, numbers)."""
+        return compiled_fit._ray_sums(self.shared, self._inside(z))
 
     def cross_t(self, u):
         """Returns the change of the rays' gradient for the followers' step u."""
-        return (self.shared @ u.to(self.shared.dtype)).double()
+        return self._outside(self.shared @ u.to(self.shared.dtype), self.system[0].shape)
+
+    def curvature(self, z):
+        """Returns the data's curvature times the rays' change z (rays, numbers) with the followers at their best."""
+        a = self._inside(z)
+        u = self.solve(compiled_fit._ray_sums(self.shared, a))
+        return self._outside(a - self.shared @ u.to(self.shared.dtype), z.shape)
+
+    def of_rays(self):
+        """Returns the curvature of each ray alone (rays, numbers, numbers). It is at least as large as the pixels' own curvature."""
+        numbers = self.system[0].shape[1]
+        group = self.factor.shape[1] // numbers
+        rows = self.factor.reshape(-1, numbers, self.factor.shape[2])
+        return group * torch.bmm(rows, rows.transpose(1, 2))
 
     def solve(self, b):
         """Returns the inverse of the followers' curvature times b."""
@@ -565,20 +588,19 @@ class JointVolume(VolumeStep):
         self._use_all([step.projector(V, of) for step, V, of in zip(steps, volumes, surfaces)])
         full = torch.tensor([float(s[0]) for s in surfaces], device=v.device, dtype=dt)[:, None, None, None]
         near = torch.stack([s[1] for s in surfaces])
-        block = SpectraFollowers(fits)
-        F, G, data = block.system
+        size = max(math.sqrt(float((tf.E.double() ** 2).sum() / tf.V.double().sum())) for tf in fits)           # the strain's, in a voxel of metal
+        block = SpectraFollowers(fits, torch.tensor([1.0, size, size] * R, device=v.device).expand(fits[0].fit.P, -1))
+        G, data = block.system
         G = G.double() - block.cross_t(block.solve(block.gradient))
         of_volumes = lambda: sum(tf._dens_prior_value(tf.V) for tf in fits)
         before = data + of_volumes() + block.penalty()
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
 
-        def curve(z):
-            return _bend(F, z) - block.cross_t(block.solve(block.cross(z)))
-        moved = PlacementFollowers(place, curve, G) if place is not None and place.slopes is not None else None
+        moved = PlacementFollowers(place, block.curvature, G) if place is not None and place.slopes is not None else None
         if moved is not None:
             G, reduced, scans_own = moved.gradient, moved.reduce, moved.own
         else:
-            reduced, scans_own = curve, 0.0
+            reduced, scans_own = block.curvature, 0.0
         start_rays = [step.strain._offset() for step in steps]
         inside = (v >= 0) & (v < full) & near
         slopes = [VolumeSlopes(rays, V, tf.E, (i / f).to(dt)) for rays, V, tf, i, f in zip(start_rays, volumes, fits, inside, full)]
@@ -595,7 +617,7 @@ class JointVolume(VolumeStep):
         fill = v / full
         limit = torch.minimum(torch.minimum(fill, (1 - fill).abs()).clamp_min(LEAST_MOVE) * full, self._limit)
         limit = torch.where(near, limit, torch.full_like(v, top))
-        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, self._block(_of_rays(F, G.shape[1]), slopes, weights, free), v, limit)
+        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, self._block(block.of_rays(), slopes, weights, free), v, limit)
 
         followers, trials, places = block.state(), [], None if moved is None else place.state()
         whole = None if moved is None else place.capped(moved.best(fwd(self._clamped(v, x, seen) - v)))
