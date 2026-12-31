@@ -16,6 +16,7 @@ REST_DEG, REST_PX = 0.05, 0.03      # no scan and no chip may have moved by more
 SPAN, COPY_EVERY = 10, 5  # left() compares net changes over this many iterations, and it does so every COPY_EVERY iterations
 MOST_RATE = 0.8           # the largest ratio of two such changes that left() goes on with. Near the end, both are the same small unrest
 COPY_UNIT = 1e3           # the strain's copies in half precision hold the strain times this
+NORMAL = 3                # the strain's first components are the normal strains, and the others are shears
 LATEST = 20               # a fit that is not at rest after this many iterations is taken as it is
 
 
@@ -51,18 +52,34 @@ class Settled:
             self.net = [self.changes[k] for k in (it - SPAN, it) if k in self.changes]
 
     def size(self):
-        """Returns the size of the fit's strain: the root of the mean variance of its components over the metal."""
-        squares = [E[c][held[c]].var() for E, held in ((part._parts(part.tf.E), part.held) for part in getattr(self.strain, 'parts', [self.strain])) for c in range(len(E))]
+        """Returns the size of the fit's strain: the root of the mean variance of its components over the metal. A voxel counts by the square of its fill (_mean)."""
+        squares = []
+        for part in self._parts():
+            E = part._parts(part.tf.E)
+            for c in range(len(E)):
+                x = E[c][part.held[c]]
+                squares.append(self._mean(part, c, (x - self._mean(part, c, x)) ** 2))
         return float(torch.stack(squares).nan_to_num().mean().sqrt())
 
+    def _parts(self):
+        return getattr(self.strain, 'parts', [self.strain])
+
+    @staticmethod
+    def _mean(part, c, x):
+        """Returns the mean of x over the locations that hold the strain's component c. Each location counts by the square of its fill, because the rays see the
+        strain times the fill. The strain of a nearly empty voxel is hardly measured, and it can change for as long as the fit runs."""
+        w = (part.weight[c][part.held[c]] / (1 if c < NORMAL else 2)).double() ** 2          # weight counts each shear strain twice
+        return (w * x.double()).sum() / w.sum()
+
     def _strains(self):
-        return [part.tf.E for part in getattr(self.strain, 'parts', [self.strain])]
+        return [part.tf.E for part in self._parts()]
 
     def _change(self, old):
-        """Returns the RMS change of the strain over the metal since the copy old."""
-        parts = getattr(self.strain, 'parts', [self.strain])
-        squares = [(new[c] - was[c])[held[c]].double().pow(2).mean() for new, was, held in
-                   ((part._parts(part.tf.E), part._parts(one.to(part.tf.E.device).to(part.tf.E.dtype) / COPY_UNIT), part.held) for part, one in zip(parts, old)) for c in range(len(new))]
+        """Returns the RMS change of the strain over the metal since the copy old. A voxel counts by the square of its fill (_mean)."""
+        squares = []
+        for part, one in zip(self._parts(), old):
+            new, was = part._parts(part.tf.E), part._parts(one.to(part.tf.E.device).to(part.tf.E.dtype) / COPY_UNIT)
+            squares += [self._mean(part, c, (new[c] - was[c])[part.held[c]] ** 2) for c in range(len(new))]
         return float(torch.stack(squares).nan_to_num().mean().sqrt())
 
     def left(self):

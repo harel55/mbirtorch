@@ -18,7 +18,7 @@ def strain_of_size(sd):
     make = torch.Generator().manual_seed(0)
     E = sd * torch.randn(12, 12, 12, 1, 6, generator=make, dtype=torch.float64) + 5 * sd            # a common strain does not count
     parts = lambda E: E[..., 0, :].double().movedim(-1, 0)                                           # as BalancedStrain._parts without a cube around the body
-    return types.SimpleNamespace(tf=types.SimpleNamespace(E=E), _parts=parts, held=torch.ones(6, 12, 12, 12, dtype=torch.bool))
+    return types.SimpleNamespace(tf=types.SimpleNamespace(E=E), _parts=parts, held=torch.ones(6, 12, 12, 12, dtype=torch.bool), weight=torch.ones(6, 12, 12, 12))
 
 
 class Places:
@@ -61,6 +61,20 @@ def test_left_tells_how_far_the_strain_has_to_go(rate):
             ended = far
             break
     assert ended is not None and ended < 1.5 * LEFT_SHARE * SD
+
+
+def test_nearly_empty_voxels_do_not_keep_a_fit_going():
+    """The strain of voxels that hold little metal goes on changing. The fit can end, because the rays do not see it. In full voxels, the same change keeps it going."""
+    for fill, ended in ((0.02, True), (1.0, False)):
+        strain = strain_of_size(SD)
+        strain.weight[:, :3] = fill
+        s, E, make = Settled(strain, latest=1000), strain.tf.E.clone(), torch.Generator().manual_seed(1)
+        for it in range(1, 31):
+            E = E.clone()
+            E[:3] += 0.05 * SD * torch.randn(E[:3].shape, generator=make, dtype=E.dtype)
+            strain.tf.E = E
+            s.after(0.004 * SD)
+        assert s.finished() == ended
 
 
 def test_the_scans_and_chips_must_be_at_rest():
