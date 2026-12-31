@@ -9,6 +9,8 @@ from ..._memory_estimate import device_budget_bytes
 from ._dist import all_min_int
 from .model import _warn_once
 
+HALF_MOST = 1e4               # HalfArray: the largest number over its scale. Half precision ends at 65504
+HALF_ROWS = 2 ** 16           # ... and the rows that come back in single precision at once
 CHUNK_MEMORY_SHARE = 0.5      # a chunked loop may use this share of the memory that is free when the loop starts
 INT32_BYTES = 4               # the size of the pivot indices of an LU factorization
 
@@ -61,3 +63,34 @@ def host_slab_bytes(freqs, elt_inv, elt_f, R, C):
     the GPU and the product with the residual's transform. freqs is the number of frequencies in a plane, and elt_inv
     and elt_f are the bytes per number of the inverse and of the transform."""
     return freqs * (elt_inv * R * C * C + 2 * elt_f * R * C)
+
+
+class HalfArray:
+    """An array (rows, a, b) of single precision numbers that is kept in half precision, for arrays that need no more than three digits. Each index of one of the
+    axes 1 and 2 has a scale of its own, so numbers of very different units may stand next to each other. put() writes rows, and a slice of the array gives them
+    back in single precision."""
+
+    def __init__(self, shape, axis, device):
+        self.half = torch.zeros(shape, dtype=torch.float16, device=device)
+        self.shape, self.over = torch.Size(shape), [d for d in range(3) if d != axis]
+        self.scale = torch.zeros([n if d == axis else 1 for d, n in enumerate(shape)], dtype=torch.float32, device=device)
+
+    def put(self, rows, x):
+        """Writes the rows x at the indices rows. The scales grow when x needs it."""
+        most = x.abs().amax(self.over, keepdim=True)
+        grow = most > HALF_MOST * self.scale
+        if bool(grow.any()):
+            new = torch.where(grow, most, self.scale)
+            self.half *= torch.where(new > 0, self.scale / new.clamp_min(torch.finfo(new.dtype).tiny), torch.ones_like(new)).half()
+            self.scale = new
+        self.half[rows] = (x / torch.where(self.scale > 0, self.scale, torch.ones_like(self.scale))).half()
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, rows):
+        return self.half[rows].float().mul_(self.scale)
+
+    def blocks(self):
+        """Returns slices that cover the rows, with HALF_ROWS rows each."""
+        return [slice(at, at + HALF_ROWS) for at in range(0, len(self), HALF_ROWS)]

@@ -296,11 +296,11 @@ def test_the_pixels_curvature_in_factors_is_the_whole_one(monkeypatch):
     fits, free = strain.fits, [free_globals(tf.fit) for tf in strain.fits]
     fast, group = fits[0].fast, fits[0].fit.group
     s, low = fast.metals_system(free, True), fast.metals_system(free, True, typical=strain._typical(), rank=1000)
-    L = low['L'].reshape(-1, 10, low['L'].shape[2])
+    L = low['L'][:].reshape(-1, 10, low['L'].shape[2])
     typical = strain._typical().float()
     F = (group * torch.bmm(L, L.transpose(1, 2)) - s['F']) * typical[:, :, None] * typical[:, None]
     assert float(F.abs().max() / (s['F'] * typical[:, :, None] * typical[:, None]).abs().max()) < 1e-3
-    shared = (low['L'] @ low['R']).view(s['Cg'].shape)
+    shared = (low['L'][:] @ low['R'][:]).view(s['Cg'].shape)
     of = s['Hg'].diagonal().sqrt().float()
     assert float(((shared - s['Cg']) * typical[:, :, None] / of).norm() / (s['Cg'] * typical[:, :, None] / of).norm()) < 1e-3
     assert float((low['G'] - s['G']).norm() / s['G'].norm()) < 1e-5 and low['left'] < 1e-9

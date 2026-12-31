@@ -419,32 +419,42 @@ class SpectraFollowers:
 
     def _inside(self, z):
         """Returns the pixels' factors (pixels, rank) of the rays' change z (rays, numbers)."""
-        return torch.bmm(z.reshape(len(self.factor), 1, -1).to(self.factor.dtype), self.factor)[:, 0]
+        z = z.reshape(len(self.factor), 1, -1).to(torch.float32)
+        return torch.cat([torch.bmm(z[at], self.factor[at])[:, 0] for at in self.factor.blocks()])
 
     def _outside(self, a, shape):
         """Returns the adjoint of _inside applied to a (pixels, rank), as an array (rays, numbers) of the shape shape."""
-        return torch.bmm(self.factor, a[..., None])[..., 0].view(shape)
+        return torch.cat([torch.bmm(self.factor[at], a[at][..., None])[..., 0] for at in self.factor.blocks()]).view(shape)
+
+    def _sums(self, a):
+        """Returns the followers' numbers that the pixels' factors a (pixels, rank) give."""
+        return sum(compiled_fit._ray_sums(self.shared[at], a[at]) for at in self.shared.blocks())
+
+    def _sums_t(self, u):
+        """Returns the adjoint of _sums applied to the followers' numbers u."""
+        return torch.cat([self.shared[at] @ u.to(torch.float32) for at in self.shared.blocks()])
 
     def cross(self, z):
         """Returns the change of the followers' gradient for the rays' change z (rays, numbers)."""
-        return compiled_fit._ray_sums(self.shared, self._inside(z))
+        return self._sums(self._inside(z))
 
     def cross_t(self, u):
         """Returns the change of the rays' gradient for the followers' step u."""
-        return self._outside(self.shared @ u.to(self.shared.dtype), self.system[0].shape)
+        return self._outside(self._sums_t(u), self.system[0].shape)
 
     def curvature(self, z):
         """Returns the data's curvature times the rays' change z (rays, numbers) with the followers at their best."""
         a = self._inside(z)
-        u = self.solve(compiled_fit._ray_sums(self.shared, a))
-        return self._outside(a - self.shared @ u.to(self.shared.dtype), z.shape).to(z.dtype)
+        return self._outside(a - self._sums_t(self.solve(self._sums(a))), z.shape).to(z.dtype)
 
     def of_rays(self):
         """Returns the curvature of each ray alone (rays, numbers, numbers). It is at least as large as the pixels' own curvature."""
         numbers = self.system[0].shape[1]
-        group = self.factor.shape[1] // numbers
-        rows = self.factor.reshape(-1, numbers, self.factor.shape[2])
-        return group * torch.bmm(rows, rows.transpose(1, 2))
+        group, out = self.factor.shape[1] // numbers, []
+        for at in self.factor.blocks():
+            rows = self.factor[at].reshape(-1, numbers, self.factor.shape[2])
+            out.append(group * torch.bmm(rows, rows.transpose(1, 2)))
+        return torch.cat(out)
 
     def solve(self, b):
         """Returns the inverse of the followers' curvature times b."""

@@ -29,6 +29,7 @@ import math
 import torch
 
 from . import model as strain_model, nvrtc
+from .memory import HalfArray
 
 LEAST_LEFT = 1e-10            # _strongest: a pixel's directions end where less than this share of its largest curvature is left
 LEAST_MODEL = 1e-12            # the smallest modelled transmission, as in the package's own passes
@@ -811,7 +812,7 @@ class FastSpectra:
         With spread, every metal has five numbers per ray in place of three. The last two are the square of the ray's spread of strain and its third cumulant.
         F holds the curvature of each ray alone, which is more than the true curvature, because the detector sees only the mean of a pixel's rays. With rank, the
         result has the curvature of whole pixels in factors in place of F and Cg: 'L' (pixels, rays of a pixel times numbers, rank) and 'R' (pixels, rank, parameters).
-        The pixels' curvature is L L^T, and what the parameters share with the pixels' numbers is L R. typical (rays, numbers) is the typical size of a change of every
+        Both are memory.HalfArray. The pixels' curvature is L L^T, and what the parameters share with the pixels' numbers is L R. typical (rays, numbers) is the typical size of a change of every
         number. The factors hold the rank directions that matter most for changes of that size, and 'left' is the share of the curvature that they leave out."""
         fit, every, own = self.fit, [self] + list(self.others), 5 if spread else 3
         k, G, dev, kernel = own * len(every), fit.group, fit.device, 'light_by_strain_and_spread' if spread else 'light_by_strain'
@@ -823,12 +824,12 @@ class FastSpectra:
         out, low = dict(G=made(fit.P, k)), rank is not None
         if low:
             rank, typical = min(rank, k * G), typical.reshape(-1, k * G)
-            out['L'], kept, whole = made(fit.P // G, k * G, rank), 0.0, 0.0
+            out['L'], kept, whole = HalfArray((fit.P // G, k * G, rank), 1, dev), 0.0, 0.0
         else:
             out['F'] = made(fit.P, k, k)
         if free is not None:
             out.update(Hg=torch.zeros(n, n, device=dev, dtype=torch.float64), gg=torch.zeros(n, device=dev, dtype=torch.float64))
-            out['R' if low else 'Cg'] = made(fit.P // G, rank, n) if low else made(fit.P, k, n)
+            out['R' if low else 'Cg'] = HalfArray((fit.P // G, rank, n), 2, dev) if low else made(fit.P, k, n)
             take = [torch.tensor([c['of'][i] for i in idx], device=dev) for c, idx in zip(shared, free)]
         counts, weight, gain = against
         sums = self._sums()
@@ -851,7 +852,8 @@ class FastSpectra:
             if low:
                 rows = slopes.reshape(len(pixel_rows), G * k, -1) * (information.sqrt() / G)[:, None]
                 L, Q, held, total = _strongest(rows, typical[pixel_rows.long()], rank)
-                out['L'][pixel_rows.long()], kept, whole = L, kept + held, whole + total
+                out['L'].put(pixel_rows.long(), L)
+                kept, whole = kept + held, whole + total
             else:
                 rows = flat(slopes * (information / G).sqrt()[:, None, None])
                 out['F'][rays] = torch.bmm(rows, rows.transpose(1, 2))
@@ -862,7 +864,7 @@ class FastSpectra:
                 weighed = columns * information[:, None]
                 out['Hg'] += torch.einsum('pib,pjb->ij', weighed, columns).double()
                 if low:
-                    out['R'][pixel_rows.long()] = -torch.bmm(Q, (columns * information.sqrt()[:, None]).transpose(1, 2))
+                    out['R'].put(pixel_rows.long(), -torch.bmm(Q, (columns * information.sqrt()[:, None]).transpose(1, 2)))
                 else:
                     out['Cg'][rays] = flat(-torch.einsum('pgkb,pnb->pgkn', slopes, weighed) / G)
         if low:
