@@ -2394,8 +2394,17 @@ class TomoFit:
             df = V.diff(dim=d)
             w = torch.stack([2 * b_tilde_by_definition(df[..., r], float(self.sigma_V[r]), QGGMRF_P, QGGMRF_Q, QGGMRF_T)
                              if torch.isfinite(self.sigma_V[r]) else torch.zeros_like(df[..., r]) for r in range(self.R)], -1)
-            out.append(self.voxel_scale * w)
+            out.append(self.voxel_scale * w * self._dens_pairs(d))
         return out
+
+    def _dens_pairs(self, d):
+        """Returns which pairs of neighbours along the axis d the q-GGMRF density prior holds together, a factor for every pair and material. The attribute density_apart
+        (n, n, n) marks voxels whose pairs it leaves alone. It is None by default, and all pairs then count."""
+        apart = getattr(self, 'density_apart', None)
+        if apart is None:
+            return 1.0
+        k = apart.shape[d]
+        return (~(apart.narrow(d, 0, k - 1) | apart.narrow(d, 1, k - 1)))[..., None]
 
     def dens_grad(self, V, wts):
         """The density prior's gradient at V, with the weights wts of _dens_wts(V)."""
@@ -2444,7 +2453,9 @@ class TomoFit:
             for d in range(3):
                 a = V[..., r].diff(dim=d).double().abs().clamp_min(QGGMRF_T * sx * QGGMRF_FLOOR_REL)
                 ds = (a / (QGGMRF_T * sx)) ** (QGGMRF_Q - QGGMRF_P)
-                tot += float((a ** QGGMRF_P / (QGGMRF_P * sx ** QGGMRF_P) * ds / (1 + ds)).sum())
+                each = a ** QGGMRF_P / (QGGMRF_P * sx ** QGGMRF_P) * ds / (1 + ds)
+                pairs = self._dens_pairs(d)
+                tot += float((each if isinstance(pairs, float) else each * pairs[..., 0]).sum())
         return self.voxel_scale * tot
 
     def material_voxels(self, V=None):

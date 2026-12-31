@@ -203,3 +203,24 @@ def test_the_chips_stay_when_their_step_fails():
     assert np.array_equal(place.state()[1], before)
     place.refresh()
     assert place.chips_follow
+
+
+def test_the_density_prior_can_leave_the_surface_alone():
+    """The prior's value, gradient and curvature leave out the pairs of a marked voxel. The others stay."""
+    volume, V = scene()
+    tf = volume.tf
+    tf.set_density_rel(0.05)
+    make = torch.Generator().manual_seed(4)
+    V = V.double() + 0.05 * torch.rand(V.shape, generator=make, dtype=torch.float64).to(V.device)
+    apart = torch.zeros(V.shape[:3], dtype=torch.bool, device=V.device)
+    apart[N // 2] = True
+    whole = tf._dens_prior_value(V)
+    tf.density_apart = apart
+    assert 0 < tf._dens_prior_value(V) < whole
+    weights = tf._dens_wts(V)
+    assert float(tf.dens_grad(V, weights)[N // 2].abs().max()) == 0 and float(tf.dens_diag(weights)[N // 2].max()) == 0
+    step = 1e-5 * torch.randn(V.shape, generator=make, dtype=torch.float64).to(V.device)
+    change = (tf._dens_prior_value(V + step) - tf._dens_prior_value(V - step)) / 2
+    assert change == pytest.approx(float((tf.dens_grad(V, weights) * step).sum()), rel=1e-3)
+    tf.density_apart = None
+    assert tf._dens_prior_value(V) == whole

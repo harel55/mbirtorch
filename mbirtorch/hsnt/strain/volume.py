@@ -41,14 +41,15 @@ class VolumeStep:
     projector with a cut in its place. edge_fill is the volume fraction from which the slope of an empty or full surface voxel is taken
     (RayTraced's slope_fill). placement (placement.Placement) lets the mounts and chips follow, once its refresh or step has run. curvature_every is the
     number of steps for which the followers keep their curvatures. A fit with the compiled passes (compiled_fit) makes them at every step. The solves take at
-    most iters conjugate-gradient iterations each, and they end when the preconditioned residual's square falls below the share tol."""
+    most iters conjugate-gradient iterations each, and they end when the preconditioned residual's square falls below the share tol. With smooth_surface
+    False, the density prior leaves the voxels at the material's surface alone. With True it holds them to their neighbours, which spreads a sharp surface a little."""
 
-    def __init__(self, strain, edge_fill=0.01, placement=None, curvature_every=5, tol=3e-2, iters=300):
+    def __init__(self, strain, edge_fill=0.01, placement=None, curvature_every=5, tol=3e-2, iters=300, smooth_surface=True):
         self.strain, self.tf, self.placement = strain, strain.tf, placement
         self.edge_fill, self.curvature_every, self.tol, self.iters = edge_fill, int(curvature_every), tol, int(iters)
         proj = self.tf.proj
         self._base, self._options = proj.base, dict(points=proj.points, group_paths=proj.group_paths)
-        self._kept, self._age = None, 0
+        self._kept, self._age, self.smooth_surface = None, 0, smooth_surface
         self._length, self._limit, self._last_change = 1.0, None, None
         self.last = {}
         self._use(self.projector(self.tf.V))
@@ -152,6 +153,7 @@ class VolumeStep:
         v = V[..., 0]
         surface = self._surface(V)
         full, near = surface
+        tf.density_apart = None if self.smooth_surface else near
         self._use(self.projector(V, surface))
         fit.refresh_open_beam()
         block = compiled_fit.followers(tf, self._kept if self._age < self.curvature_every else None)
