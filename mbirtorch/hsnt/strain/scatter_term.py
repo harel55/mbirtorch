@@ -152,7 +152,8 @@ class AddedLight:
 
 
 class ScatterTerm:
-    """The scattered light of the fit that strain (balanced_strain.BalancedStrain) belongs to. The fit needs the compiled passes
+    """The scattered light of the fit that strain (balanced_strain.BalancedStrain) belongs to. strain may also be the JointStrain of several metals, and
+    absorption is then a list with one number for each. The fit needs the compiled passes
     (compiled_fit.install). Make it before the first iteration, and call refresh() when due() says so.
 
     distances holds each series' distance from the rotation axis to the detector in cm, or one that all series share. With free, the fit finds them
@@ -161,11 +162,14 @@ class ScatterTerm:
     the rest of the smooth attenuation. rows sets the light's squares."""
 
     def __init__(self, strain, distances, voxel, flight, absorption, rows=ROWS, free=True):
-        tf = strain.tf
-        if compiled_fit.passes(tf) is None:
+        self.fits, self.parts = getattr(strain, 'fits', None) or [strain.tf], getattr(strain, 'parts', None) or [strain]     # one for each metal
+        tf = self.fits[0]
+        if any(compiled_fit.passes(one) is None for one in self.fits):
             raise ValueError("the scattered light is a part of the compiled passes' model, so it needs a fit that takes them (compiled_fit.install)")
         self.strain, self.tf = strain, tf
-        self.voxel, self.flight, self.absorption = float(voxel), float(flight), float(absorption) * float(voxel)
+        self.voxel, self.flight, self.absorption = float(voxel), float(flight), [float(x) * float(voxel) for x in np.atleast_1d(absorption)]
+        if len(self.absorption) != len(self.fits):
+            raise ValueError(f'the scattered light needs the absorption of {len(self.fits)} metals, not of {len(self.absorption)}')
         parts = tf.proj._mp.parts
         self.views, self.side = [len(p.angles) for _, p in parts], int(tf.proj._mp.n)
         self.rows = min(rows, self.side)
@@ -174,16 +178,16 @@ class ScatterTerm:
         data = tf.fit._T
         if data.shape[0] != sum(self.views) * self.side ** 2:
             raise ValueError(f'{data.shape[0]} rows of data are not {sum(self.views)} views of {self.side} x {self.side} pixels')
-        for name in WITHOUT_LIGHT:
-            setattr(tf.fit, name, refused(name))
+        for one in self.fits:
+            for name in WITHOUT_LIGHT:
+                setattr(one.fit, name, refused(name))
         self.added = AddedLight(sees_air(data, sum(self.views)), self.views, self.side, self.rows, distances, free, tf.fit.device)
-        self.textured = getattr(tf, 'Tx', None) is not None
         # the light in use, its iteration, and the state it was made from (state_now)
         self.light, self.at, self.state = None, None, None
 
-    def metal(self, full):
-        """The solid metal as the fit has it, for scatter_cells.CellLight. full is the fit's value of a full voxel."""
-        M, g = self.tf.fit.M, self.tf.fit.g.detach().double()
+    def metal(self, tf, full, absorption):
+        """The solid metal as its fit tf has it, for scatter_cells.CellLight. full is the fit's value of a full voxel."""
+        M, g = tf.fit.M, tf.fit.g.detach().double()
         part, own = M.mats[0], M.slices[0]
         first, last = own['h']
         edges = 2 * float(g[own['a']]) / part['ns'].cpu().numpy() ** 0.5
@@ -193,40 +197,48 @@ class ScatterTerm:
         rest = full * M.spectra(smooth)[0].double().cpu().numpy()
         one = np.ones(len(edges))
         response = np.stack([part['alpha'].cpu().numpy() if 'alpha' in part else one, part['beta'].cpu().numpy() if 'beta' in part else 0 * one], 1)
-        return dict(edges=edges, jumps=jumps, response=response, rest=rest, even=np.clip(rest - self.absorption * M.lamf.cpu().numpy(), 0, None))
+        return dict(edges=edges, jumps=jumps, response=response, rest=rest, even=np.clip(rest - absorption * M.lamf.cpu().numpy(), 0, None))
 
-    def mean_texture(self):
-        """The coefficients of the fit's texture averaged over the metal, or None when the fit has no texture in each voxel."""
-        if not self.textured:
+    @staticmethod
+    def mean_texture(tf):
+        """The coefficients of the texture of the fit tf averaged over its metal, or None when the fit has no texture in each voxel."""
+        if getattr(tf, 'Tx', None) is None:
             return None
-        V = self.tf.V[..., 0].detach().double()
-        metal = self.tf._texture_coarse(V[..., None])                          # the metal in each of the texture's blocks
-        return (metal * self.tf.Tx[..., 0, :].detach()).sum((0, 1, 2)) / V.sum()
+        V = tf.V[..., 0].detach().double()
+        metal = tf._texture_coarse(V[..., None])                               # the metal in each of the texture's blocks
+        return (metal * tf.Tx[..., 0, :].detach()).sum((0, 1, 2)) / V.sum()
 
-    def heights(self, view, texture):
-        """The factor of every edge's height in one view (edges, fine wavelengths) for a sample with the given mean texture, and with the extinction
-        of the compiled passes."""
-        M, g = self.tf.fit.M, self.tf.fit.g.detach()
+    @staticmethod
+    def heights(tf, view, texture):
+        """The factor of every edge's height in one view (edges, fine wavelengths) for the metal of the fit tf with the given mean texture, and with the
+        extinction of the compiled passes."""
+        M, g = tf.fit.M, tf.fit.g.detach()
         factor = M.texture_factor_rays(g, 0, torch.tensor([view], device=M.dev), texture[None])[0]
-        return factor if self.tf.fast.extinction is None else factor * self.tf.fast.kept(g)[0].to(factor.dtype)
+        return factor if tf.fast.extinction is None else factor * tf.fast.kept(g)[0].to(factor.dtype)
 
     def state_now(self):
-        """The state that the light depends on: the voxels' strain (n, n, n, 6), the mean texture, and the logarithms of the distances."""
-        return self.strain.centred()[..., 0, :].detach().clone(), self.mean_texture(), self.added.at.clone()
+        """The state that the light depends on: the voxels' strain (n, n, n, metals, 6), a list of the metals' mean textures, and the logarithms of the
+        distances."""
+        return torch.cat([part.centred() for part in self.parts], -2).detach(), [self.mean_texture(tf) for tf in self.fits], self.added.at.clone()
+
+    def _inside(self):
+        """Returns which voxels hold mostly each metal (n, n, n, metals)."""
+        return torch.stack([tf.V[..., 0] > SOLID * full_fraction(tf) for tf in self.fits], -1)
 
     def moved(self, since):
         """How far the fit has moved from the state since, in microstrain: the strain's change (RMS inside the metal), the texture's change at
         TEXTURE_UE, and the distance's at DISTANCE_UE. It is infinite when since is None."""
         if since is None:
             return float('inf')
-        inside = self.tf.V[..., 0] > SOLID * full_fraction(self.tf)
-        strain, texture, at = self.state_now()
+        inside = self._inside()
+        strain, textures, at = self.state_now()
         far = float(1e6 * (strain - since[0].to(strain.device))[inside].pow(2).mean().sqrt()) + DISTANCE_UE * float((at - since[2]).abs().max())
-        return far if texture is None else far + TEXTURE_UE * float((texture - since[1]).pow(2).sum().sqrt())
+        turned = [float((now - old).pow(2).sum().sqrt()) for now, old in zip(textures, since[1]) if now is not None]
+        return far + TEXTURE_UE * max(turned, default=0.0)
 
     def strain_size(self):
         """Returns the strain's root mean square inside the metal, in microstrain."""
-        inside = self.tf.V[..., 0] > SOLID * full_fraction(self.tf)
+        inside = self._inside()
         return float(1e6 * self.state_now()[0][inside].pow(2).mean().sqrt())
 
     def settled(self):
@@ -247,15 +259,15 @@ class ScatterTerm:
                           f'{float(added.least.max().exp()):.3g} cm. Check the distance, the voxel size and the shape of the volume.')
             added.at = torch.maximum(added.at, added.least)
 
-    def _views(self, light, band, texture):
+    def _views(self, light, band, textures):
         """The light of every view on the data's bins (views x rows x rows, bins), and its derivative with respect to the logarithm of the distance.
-        light is a CellLight, and texture is the sample's mean texture, or None."""
+        light is a CellLight, and textures holds each metal's mean texture, or None."""
         proj, first, distances, lights, slopes = self.tf.proj, 0, self.added.distances(), [], []
         for s, count in enumerate(self.views):
             turn, shift = (np.asarray(x) for x in proj._transform(s))
             angles, offset, distance = proj._mp.parts[s][1].angles, float(proj._mp.offsets[s]), distances[s % len(distances)]
             for v in range(first, first + count):
-                factor = None if texture is None else self.heights(v, texture)
+                factor = [None if texture is None else self.heights(tf, v, texture) for tf, texture in zip(self.fits, textures)]
                 seen, slope = light.view(turn, shift, offset, float(angles[v - first]), distance, DISTANCE_SPAN, key=v, factor=factor)
                 lights.append((seen @ band.T).flatten(0, 1))
                 slopes.append((slope @ band.T).flatten(0, 1))
@@ -267,24 +279,26 @@ class ScatterTerm:
         """Computes the light from the fit's present state and puts it into the fit's model. Returns a dictionary with what changed, for the log."""
         start = time.time()
         tf, fit = self.tf, self.tf.fit
-        M, full = fit.M, float(full_fraction(tf))
-        V = tf.V[..., 0].detach().double().cpu().numpy() / full
-        strain, texture, _ = self.state_now()
-        light = CellLight(np.where(V > FILL_LEAST, V, 0), strain, M.lamf.cpu().numpy(), self.voxel, self.flight, self.metal(full), self.strain.one_spread(),
+        M, full = fit.M, [float(full_fraction(one)) for one in self.fits]
+        V = np.concatenate([one.V.detach().double().cpu().numpy() / f for one, f in zip(self.fits, full)], -1)
+        strain, textures, _ = self.state_now()
+        metals = [self.metal(one, f, a) for one, f, a in zip(self.fits, full, self.absorption)]
+        light = CellLight(np.where(V > FILL_LEAST, V, 0), strain, M.lamf.cpu().numpy(), self.voxel, self.flight, metals, [part.one_spread() for part in self.parts],
                           self.rows, device=fit.device)
         self._clear(light)
-        now = strain, texture, self.added.at.clone()
+        now = strain, textures, self.added.at.clone()
         moved, old = self.moved(self.state), self.light
-        self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), texture)      # the matrix has (the data's bins, the fine wavelengths)
+        self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), textures)      # the matrix has (the data's bins, the fine wavelengths)
         self.state, self.at = (now[0].cpu(), *now[1:]), it         # the strain is as large as the fit's own, and it is read once per iteration
         self.added.put(self.light, slope if self.added.free else None)
-        tf.fast.added = self.added
-        fit._data_memo = None                                               # the remembered loss was without this light
+        for one in self.fits:
+            one.fast.added = self.added
+            one.fit._data_memo = None                                       # the remembered loss was without this light
         change = None if old is None else float((self.light - old).pow(2).mean().sqrt())
         by_series = self.light.split([count * self.rows ** 2 for count in self.views])
         return dict(it=it, seconds=round(time.time() - start, 1), moved_ue=moved if math.isfinite(moved) else None,
                     mean=[float(x.mean()) for x in by_series], largest=[float(x.max()) for x in by_series], change=change,
-                    texture=None if texture is None else float(texture.pow(2).sum().sqrt()), distance_cm=self.added.distances())
+                    texture=[None if x is None else float(x.pow(2).sum().sqrt()) for x in textures], distance_cm=self.added.distances())
 
     def by_view(self):
         """The light in use averaged over the detector (all views, bins)."""

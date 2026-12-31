@@ -154,3 +154,77 @@ def test_what_the_light_needs():
         ours(None, V=np.zeros((N, N, N)))
     with pytest.raises(ValueError, match='behind the sample'):
         CellLight(body(), None, WAVELENGTHS, VOXEL, FLIGHT, iron(), SPREAD, rows=16).view(*VIEW, 0.5, SPAN)
+
+
+def copper():
+    """Another metal, with edges at other wavelengths and more even scattering."""
+    edges, even = np.array([4.17, 3.61, 2.553]), np.full(len(WAVELENGTHS), 0.008)
+    return dict(edges=edges, jumps=np.array([0.05, 0.03, 0.03]), response=np.array([[0.7, 0.2], [1.4, -0.2], [1.0, 0.0]]), rest=even + 0.03 * WAVELENGTHS, even=even)
+
+
+def halves():
+    """The body cut into two parts along a slanted plane, as volume fractions (N, N, N, 2)."""
+    x = np.arange(N) - (N - 1) / 2
+    Y, X, Z = np.meshgrid(x, x, x, indexing='ij')
+    first = X + 0.4 * Y - 0.3 * Z > 0.7
+    return np.stack([body() * first, body() * ~first], -1)
+
+
+def light_of(V, E, metals, factor=None, spread=(SPREAD, SPREAD), key=0):
+    return CellLight(V, E, WAVELENGTHS, VOXEL, FLIGHT, metals, list(spread), rows=16).view(*VIEW, DISTANCE, SPAN, key=key, factor=factor)
+
+
+def apart(a, b):
+    return float(((a - b) ** 2).mean().sqrt() / (b ** 2).mean().sqrt())
+
+
+def test_a_metal_in_two_parts_scatters_as_one():
+    """Both parts are of the same metal. The parts are separate metals for the calculation, whose cells and random directions then differ from those of the whole."""
+    E, factor = strain(), texture()
+    both = np.stack([E, E], -2)
+    parts = [sum(x) / KEYS for x in zip(*(light_of(halves(), both, [iron(), iron()], [factor, factor], key=k) for k in range(KEYS)))]
+    whole = [sum(x) / KEYS for x in zip(*(ours(E, factor, key=k) for k in range(KEYS)))]
+    assert apart(parts[0], whole[0]) < 0.02 and apart(parts[1], whole[1]) < 0.06
+    assert abs(float(parts[0].mean() / whole[0].mean()) - 1) < 0.01
+
+
+def test_the_order_of_the_metals_does_not_matter():
+    E, V = np.stack([strain(), -0.5 * strain()], -2), halves()
+    spread, factor = (SPREAD, 0.5 * SPREAD), [texture(), 1.1 * texture()]
+    one = [sum(x) / KEYS for x in zip(*(light_of(V, E, [iron(), copper()], factor, spread, k) for k in range(KEYS)))]
+    other = [sum(x) / KEYS for x in zip(*(light_of(V[..., ::-1], E[..., ::-1, :], [copper(), iron()], factor[::-1], spread[::-1], k) for k in range(KEYS)))]
+    assert apart(one[0], other[0]) < 0.02 and apart(one[1], other[1]) < 0.06
+    alone = light_of(np.stack([V[..., 0], 0 * V[..., 0]], -1), E, [iron(), copper()], factor, spread)[0]
+    assert float((alone - ours(E[..., 0, :], factor[0], V=V[..., 0])[0]).abs().max() / alone.max()) < 1e-3        # a metal that is not there
+
+
+def test_one_even_collision_in_a_small_sample_of_two_metals():
+    """Both metals scatter evenly and little, but they absorb much and differently. The light then is a sum over the voxels of what reaches them, scatters and leaves."""
+    n, voxel, distance = 24, 0.1, 6.0
+    x = np.arange(n) - (n - 1) / 2
+    Y, X, Z = np.meshgrid(x, x, x, indexing='ij')
+    inside = (np.abs(X) < 4) & (np.abs(Y) < 5) & (np.abs(Z) < 3)
+    V = np.stack([inside & (Y < 1), inside & (Y >= 1)], -1).astype(float)
+    wavelengths, small, takes = np.arange(3.0, 3.2, 0.01), (2e-4, 5e-4), (0.05, 0.15)
+    metals = [dict(edges=np.array([2.0]), jumps=np.array([0.0]), response=np.array([[1.0, 0.0]]), rest=np.full(len(wavelengths), t), even=np.full(len(wavelengths), e)) for t, e in zip(takes, small)]
+    light = CellLight(V, None, wavelengths, voxel, 1e9, metals, [SPREAD, SPREAD], rows=n, cells=24).view(np.eye(3), np.zeros(3), 0.0, 0.0, distance, 1.2)[0].mean(-1).cpu().numpy()
+    y, kind = np.argwhere(V.sum(-1) > 0) - (n - 1) / 2, np.argwhere(V > 0)[:, 3]                   # the beam runs along the first axis, across the metals' interface
+    ends = np.array([[-5, 5], [-4, 4], [-3, 3]], float)
+
+    def optical(p, d, length):
+        """The optical depth from p along d within length, by many small steps."""
+        a = (np.arange(400) + 0.5) / 400 * length[..., None]
+        q = p[..., None, :] + a[..., None] * d[..., None, :]
+        hit = ((q > ends[:, 0]) & (q < ends[:, 1])).all(-1)
+        return (hit * np.where(q[..., 0] < 1, takes[0], takes[1])).mean(-1) * length
+    come = np.exp(-optical(y, np.broadcast_to([-1.0, 0, 0], y.shape), np.full(len(y), 12.0)))
+    out = np.zeros((n, n))
+    for i in range(0, n, 5):
+        for j in range(0, n, 5):
+            to = np.array([distance / voxel, x[j], x[i]]) - y
+            r = np.linalg.norm(to, axis=1)
+            leave = np.exp(-optical(y, to / r[:, None], np.full(len(y), 16.0)))
+            out[i, j] = (np.array(small)[kind] * come * leave * to[:, 0] / r ** 3).sum() / (4 * np.pi)
+    got = np.array([light[i, j] for i in range(0, n, 5) for j in range(0, n, 5)])
+    want = np.array([out[i, j] for i in range(0, n, 5) for j in range(0, n, 5)])
+    assert np.abs(got / want - 1).max() < 0.03

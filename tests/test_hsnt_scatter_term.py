@@ -144,8 +144,9 @@ def test_mean_texture_is_weighted_by_the_metal():
     texture[:2] = 1.0
     t = term(torch.ones(SIDE * SIDE, BINS), texture)
     t.tf.V[:2] = 3.0
-    assert torch.allclose(t.mean_texture(), torch.full((COEFFICIENTS,), 0.75, dtype=torch.float64))
-    assert term(torch.ones(SIDE * SIDE, BINS)).mean_texture() is None
+    assert torch.allclose(t.mean_texture(t.tf), torch.full((COEFFICIENTS,), 0.75, dtype=torch.float64))
+    t = term(torch.ones(SIDE * SIDE, BINS))
+    assert t.mean_texture(t.tf) is None
 
 
 def test_texture_and_distance_count_in_how_far_the_fit_has_moved():
@@ -180,7 +181,7 @@ def test_heights_are_those_of_a_sample_with_the_mean_texture_everywhere():
     expected = whole.texture_factor(states[0], 0)
     assert float((expected - 1).abs().max()) > 0.01
     for view in range(4):
-        assert torch.allclose(t.heights(view, texture), expected[view], atol=1e-12)
+        assert torch.allclose(t.heights(t.tf, view, texture), expected[view], atol=1e-12)
 
 
 @GPU
@@ -226,8 +227,8 @@ def test_the_fit_finds_the_distance_of_followed_neutrons():
     assert compiled_fit.install(tf) is not None
     term = ScatterTerm(volume.strain, [5.0], voxel=0.2, flight=2500.0, absorption=0.1)
     M, full = fit.M, float(scatter_term.full_fraction(tf))
-    strain, texture, _ = term.state_now()
-    neutrons = nvrtc_scatter.ScatteredLight(tf.V[..., 0].double().cpu().numpy() / full, strain, M.lamf.cpu().numpy(), term.voxel, term.flight, term.metal(full),
+    strain, (texture,), _ = term.state_now()
+    neutrons = nvrtc_scatter.ScatteredLight(tf.V[..., 0].double().cpu().numpy() / full, strain[..., 0, :], M.lamf.cpu().numpy(), term.voxel, term.flight, term.metal(tf, full, term.absorption[0]),
                                             term.strain.one_spread(), term.rows, fit.device)
     band, lights = M.band_matrix(M.band(fit.g), torch.float32), []
     for series, (_, part) in enumerate(tf.proj._mp.parts):
@@ -235,7 +236,7 @@ def test_the_fit_finds_the_distance_of_followed_neutrons():
         for angle in part.angles:
             view = len(lights)
             seeds = range(LAUNCHES * view, LAUNCHES * (view + 1))
-            factor = term.heights(view, texture).cpu().numpy()
+            factor = term.heights(tf, view, texture).cpu().numpy()
             image = neutrons.view(turn, shift, float(tf.proj._mp.offsets[series]), float(angle), [5.0], seeds, factor=factor)[0]
             lights.append((image @ band.T).flatten(0, 1))
     term.added.put(torch.cat(lights), None)

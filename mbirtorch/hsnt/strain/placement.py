@@ -170,6 +170,10 @@ class Placement:
         proj.set_chip_moves(state[1])
         self.tf.refresh_weights()
 
+    def _sync(self):
+        """Makes the fit's rays again after install."""
+        self.tf.sync()
+
     # ---- the step
     def step(self, damp=DAMP):
         """Moves the mounts and chips once, with the volume fractions, the strain and the spectra held. A line search on the data loss takes the step. The
@@ -184,13 +188,13 @@ class Placement:
         start, before, length = self.state(), float(tf.data_loss()), 1.0
         for _ in range(LINE_TRIES):
             self.install(self.after(start, length * m))
-            tf.sync()
+            self._sync()
             after = float(tf.data_loss())
             if after < before:
                 return dict(length=length, decrease=before - after, error=error.tolist())
             length *= LINE_SHRINK
         self.install(start)
-        tf.sync()
+        self._sync()
         return dict(length=0.0, decrease=0.0, error=error.tolist())
 
 

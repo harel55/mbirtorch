@@ -755,10 +755,11 @@ class FastSpectra:
         """Returns ray_system's F and G and the loss with respect to the paths, strain sums and trace sums of all metals: 'F' (rays, 3 metals, 3 metals) and 'G' (rays,
         3 metals). The first three belong to this metal, and those of the metals in others follow in their order. free holds the indices of each metal's global
         parameters that a step may move. With it, the result also has these parameters' information 'Hg' and gradient 'gg', without penalties, and what they share with
-        the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other."""
+        the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other. The unknowns of the added light follow them."""
         fit, every = self.fit, [self] + list(self.others)
         k, G, dev = 3 * len(every), fit.group, fit.device
-        n = 0 if free is None else sum(len(idx) for idx in free)
+        more = 0 if free is None or self.added is None else self.added.unknowns
+        n = 0 if free is None else sum(len(idx) for idx in free) + more
         shared = [] if free is None else [one._shared_columns() for one in every]
         K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, 2 + 4 * k * G + sum(2 * (2 + one.edges + c['count']) for one, c in zip(every, shared)))
         made = lambda *shape: torch.zeros(*shape, device=dev, dtype=torch.float32)
@@ -788,7 +789,7 @@ class FastSpectra:
             out['F'][rays] = torch.bmm(rows, rows.transpose(1, 2))
             if free is not None:
                 columns = torch.cat([one._columns(*((K, pixels, inputs) if one is self else (lambda of: (of[0], pixels, of[1]))(one._own_inputs())), groups, c)[1].index_select(1, at)
-                                     for one, c, at in zip(every, shared, take)], 1)
+                                     for one, c, at in zip(every, shared, take)] + ([self.added.slopes(pixels, model)] if more else []), 1)
                 out['gg'] += torch.bmm(columns, residual[..., None])[..., 0].sum(0, dtype=torch.float64)
                 weighed = columns * information[:, None]
                 out['Hg'] += torch.einsum('pib,pjb->ij', weighed, columns).double()

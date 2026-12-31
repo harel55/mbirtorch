@@ -59,7 +59,14 @@ OFFSETS = 6                           # each wavelength shifts the sequences of 
 SOURCE = r"""
 // A wavelength: the attenuation of all families but the nearest edge's, that family's full attenuation, how far the wavelength is above its edge, its number (-1: none), and how much of the strain along
 // the flight (alpha) and of the strain's trace (beta) it sees. mean and wide describe the normal law from which the strain of the first collision's grains is drawn, and spread is the strain's spread inside a voxel.
-struct Node { float fixed, part, off, near, alpha, beta, mean, wide, spread; };
+struct Node { float fixed, part, off, near, alpha, beta, mean, wide, spread; };       // one for each wavelength and metal, the metals of a wavelength together
+struct Ways { float4 of[METALS]; };                                                   // a way's length in each metal and its strain integrals there
+
+// The families of all metals are numbered in a row. Those of metal a start at BEGIN[a].
+__constant__ int BEGIN[METALS + 1] = BEGINS;
+constexpr int TOTAL = FAMILIES + METALS, POINTS = SIZE * SIZE * SIZE;                 // the ways to scatter: every family, and each metal's even scattering
+constexpr int STRAIN = 4 + 4 * METALS, METAL = STRAIN + 6, CELL = STRAIN + 8;         // the places of a cell's strain and metal among its CELL numbers
+__device__ __forceinline__ int metal_of(int f) { int a = 0; while (a < METALS - 1 && f >= BEGIN[a + 1]) ++a; return a; }
 
 __device__ __forceinline__ float unit(unsigned int x) { return ((x >> 8) + 0.5f) * (1.0f / 16777216.0f); }
 __device__ __forceinline__ float dot(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -79,6 +86,8 @@ __device__ __forceinline__ float depth(const Node& m, const float4& q)
     return q.x * (m.fixed + m.part * open(m, m.alpha * a + m.beta * q.z * r, m.alpha * m.alpha * max(q.w * r - a * a, 0.0f)));
 }
 
+__device__ __forceinline__ float depth(const Node* m, const Ways& q) { float sum = 0; for (int a = 0; a < METALS; ++a) sum += depth(m[a], q.of[a]); return sum; }
+
 // The grid's eight points around y (in steps of the grid) and their weights.
 struct Corners { int at[8]; float w[8]; };
 __device__ __forceinline__ Corners around(const float* y)
@@ -92,19 +101,25 @@ __device__ __forceinline__ Corners around(const float* y)
     return c;
 }
 
-// The share of metal, the beam's way to this place and the strain here. Each grid point holds three vectors: (1, the way's first three integrals), (its fourth, 0, strain 0 and 1), (strain 2 to 5), all
-// times the share of metal.
-__device__ __forceinline__ void look(const float4* grid, const Corners& c, float& full, float4& way, float* e)
+// The share of each metal, the beam's way to this place and each metal's strain here. Returns the share of all metals. Each metal has a grid of its own, whose points hold three
+// vectors: (share, the way's first three integrals), (its fourth, 0, strain 0 and 1), (strain 2 to 5). The way is multiplied by the share of all metals, and the strain by that of its own.
+__device__ __forceinline__ float look(const float4* grid, const Corners& c, float* full, Ways& way, float e[METALS][6])
 {
-    float s[12] = {0};
-    for (int q = 0; q < 8; ++q) {
-        const float4* v = grid + 3 * c.at[q];
-        for (int k = 0; k < 3; ++k) { s[4 * k] += c.w[q] * v[k].x; s[4 * k + 1] += c.w[q] * v[k].y; s[4 * k + 2] += c.w[q] * v[k].z; s[4 * k + 3] += c.w[q] * v[k].w; }
+    float s[METALS][12] = {}, total = 0;
+    for (int a = 0; a < METALS; ++a) {
+        for (int q = 0; q < 8; ++q) {
+            const float4* v = grid + 3 * (a * POINTS + c.at[q]);
+            for (int k = 0; k < 3; ++k) { s[a][4 * k] += c.w[q] * v[k].x; s[a][4 * k + 1] += c.w[q] * v[k].y; s[a][4 * k + 2] += c.w[q] * v[k].z; s[a][4 * k + 3] += c.w[q] * v[k].w; }
+        }
+        full[a] = s[a][0]; total += full[a];
     }
-    full = s[0];
-    const float r = 1 / max(full, 1e-6f);
-    way = {s[1] * r, s[2] * r, s[3] * r, s[4] * r};
-    for (int k = 0; k < 6; ++k) e[k] = s[6 + k] * r;
+    const float r = 1 / max(total, 1e-6f);
+    for (int a = 0; a < METALS; ++a) {
+        const float own = 1 / max(full[a], 1e-6f);
+        way.of[a] = {s[a][1] * r, s[a][2] * r, s[a][3] * r, s[a][4] * r};
+        for (int k = 0; k < 6; ++k) e[a][k] = s[a][6 + k] * own;
+    }
+    return total;
 }
 
 // box holds the grid's first corner, its steps, and the largest tangent of a flight to the detector.
@@ -121,34 +136,41 @@ __device__ __forceinline__ Corners placed(const float* p, const float* d, float 
 }
 
 // The way out of a cell for the tangents t1 and t2, from the cell's table.
-__device__ __forceinline__ float4 out_at(const float4* table, float t1, float t2, float reach)
+__device__ __forceinline__ Ways out_at(const float4* table, float t1, float t2, float reach)
 {
     const float a = min(max((t1 / reach + 1) * 0.5f * (WAYS - 1), 0.0f), WAYS - 1.001f), b = min(max((t2 / reach + 1) * 0.5f * (WAYS - 1), 0.0f), WAYS - 1.001f);
     const int i = (int)a, j = (int)b; const float u = a - i, v = b - j, w[4] = {(1 - u) * (1 - v), (1 - u) * v, u * (1 - v), u * v};
-    const float4* c = table + i * WAYS + j; const float4* q[4] = {c, c + 1, c + WAYS, c + WAYS + 1};
-    float4 s = {0, 0, 0, 0};
-    for (int k = 0; k < 4; ++k) { s.x += w[k] * q[k]->x; s.y += w[k] * q[k]->y; s.z += w[k] * q[k]->z; s.w += w[k] * q[k]->w; }
-    return s;
+    const float4* c = table + (i * WAYS + j) * METALS; const float4* q[4] = {c, c + METALS, c + WAYS * METALS, c + (WAYS + 1) * METALS};
+    Ways out;
+    for (int m = 0; m < METALS; ++m) {
+        float4 s = {0, 0, 0, 0};
+        for (int k = 0; k < 4; ++k) { s.x += w[k] * q[k][m].x; s.y += w[k] * q[k][m].y; s.z += w[k] * q[k][m].z; s.w += w[k] * q[k][m].w; }
+        out.of[m] = s;
+    }
+    return out;
 }
 
-// Each cell (16 numbers) holds its centre of mass, its amount of metal, the beam's way to it, and its strain.
+// A cell holds the metal of one kind in its part of the grid, so a part with two metals has two cells. Its CELL numbers are its centre of mass, its amount of metal, the beam's way to it in each
+// metal, its strain, and the number of its metal.
 extern "C" __global__ void ways_out(const float4* __restrict__ grid, const float* __restrict__ cells, const float* __restrict__ box, float4* __restrict__ out, int count, int steps)
 {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
-    const float* p = cells + 16 * (id / (WAYS * WAYS));
+    const float* p = cells + CELL * (id / (WAYS * WAYS));
     float d[3] = {1, box[6] * (2.0f * (id / WAYS % WAYS) / (WAYS - 1) - 1), box[6] * (2.0f * (id % WAYS) / (WAYS - 1) - 1)};
     const float r = 1 / sqrtf(dot(d, d));
     for (int k = 0; k < 3; ++k) d[k] *= r;
     const float ds = leave(p, d, box) / steps;
-    float4 sum = {0, 0, 0, 0};
+    float4 sum[METALS] = {};
     for (int s = 0; s < steps; ++s) {
-        float full, e[6]; float4 way;
+        float full[METALS], e[METALS][6]; Ways way;
         look(grid, placed(p, d, (s + 0.5f) * ds, box), full, way, e);
-        const float x = along(e, d), l = full * ds;
-        sum.x += l; sum.y += l * x; sum.z += l * (e[0] + e[1] + e[2]); sum.w += l * x * x;
+        for (int a = 0; a < METALS; ++a) {
+            const float x = along(e[a], d), l = full[a] * ds;
+            sum[a].x += l; sum[a].y += l * x; sum[a].z += l * (e[a][0] + e[a][1] + e[a][2]); sum[a].w += l * x * x;
+        }
     }
-    out[id] = sum;
+    for (int a = 0; a < METALS; ++a) out[id * METALS + a] = sum[a];
 }
 
 // The even scattering's light at places x places points of the detector. source (nodes, cells) leaves a unit of metal per steradian. planes holds the three distances, the rotation axis's channel and
@@ -159,12 +181,12 @@ extern "C" __global__ void even_light(const float* __restrict__ cells, const flo
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
     const int g = id % 3, b = id / 3 % places, a = id / 3 / places % places, n = id / 3 / places / places;
-    const Node m = nodes[n];
+    const Node* m = nodes + n * METALS;
     const float r = half * (2.0f * a / (places - 1) - 1), c = half * (2.0f * b / (places - 1) - 1) - planes[3];
     float sum = 0, slow = 0;
     for (int j = 0; j < J; ++j) {
-        const float *p = cells + 16 * j, fly = planes[g] - p[0], t1 = (c - p[1]) / fly, t2 = (r - p[2]) / fly, q = sqrtf(1 + t1 * t1 + t2 * t2);
-        const float w = source[n * J + j] * p[3] * expf(-depth(m, out_at(out + j * WAYS * WAYS, t1, t2, planes[4]))) / (q * q * q * fly * fly);
+        const float *p = cells + CELL * j, fly = planes[g] - p[0], t1 = (c - p[1]) / fly, t2 = (r - p[2]) / fly, q = sqrtf(1 + t1 * t1 + t2 * t2);
+        const float w = source[n * J + j] * p[3] * expf(-depth(m, out_at(out + j * WAYS * WAYS * METALS, t1, t2, planes[4]))) / (q * q * q * fly * fly);
         sum += w; slow += w * (p[0] + fly * q - planes[g]);
     }
     float* at = image + 4 * ((n * places + a) * places + b);
@@ -175,7 +197,7 @@ extern "C" __global__ void even_light(const float* __restrict__ cells, const flo
 __device__ __forceinline__ float grain(float off, float mean, float wide, float chance, float q) { return max(mean - wide * normcdfinvf(max(chance * q, 1e-37f)), off); }
 
 // The neutrons whose last collision is a Bragg reflection. With direct, the beam itself comes to it, and otherwise neutrons that have scattered once.
-// aim (cells, 4) is the direction to the detector's middle, and the cosine of the cone around it that holds the detector. part (nodes, FAMILIES + 1) holds running sums of the scattering, the even one last.
+// aim (cells, 4) is the direction to the detector's middle, and the cosine of the cone around it that holds the detector. part (nodes, TOTAL) holds running sums of the scattering, the even ones last.
 // arrived (nodes, cells) gets the neutrons that come to each cell after one collision.
 extern "C" __global__ void reflected(const float4* __restrict__ grid, const float* __restrict__ cells, const float* __restrict__ aim, const float4* __restrict__ out, const float* __restrict__ lam,
                                      const Node* __restrict__ nodes, const float* __restrict__ part, const float* __restrict__ edge, const unsigned int* __restrict__ shifts, const float* __restrict__ box,
@@ -184,19 +206,20 @@ extern "C" __global__ void reflected(const float4* __restrict__ grid, const floa
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
     const int m1 = id % M1, j = (id / M1) % J, n = id / M1 / J, i1 = j * M1 + m1;
-    const Node m = nodes[n]; const int near = (int)m.near;
-    const float *p = cells + 16 * j, *S = part + (FAMILIES + 1) * n, l = lam[n];
+    const Node* all = nodes + n * METALS;
+    const float *p = cells + CELL * j, *S = part + TOTAL * n, l = lam[n];
     const unsigned int* T = shifts + 6 * n;
-    const float drawn = near >= 0 ? 0.5f * erfcf((m.off - m.mean) * 0.70710678f / m.wide) : 1;          // the open share of the nearest edge's family in S
     float d[3] = {1, 0, 0}, total, path;
-    if (direct) { total = expf(-depth(m, {p[4], p[5], p[6], p[7]})) / M1; path = p[0]; }
+    if (direct) { Ways way; for (int a = 0; a < METALS; ++a) way.of[a] = {p[4 + 4 * a], p[5 + 4 * a], p[6 + 4 * a], p[7 + 4 * a]}; total = expf(-depth(all, way)) / M1; path = p[0]; }
     else {
-        const float pick = unit(i1 * 3679390609u + T[0]) * S[FAMILIES], q = unit(i1 * 3152041523u + T[1]);
+        const float pick = unit(i1 * 3679390609u + T[0]) * S[TOTAL - 1], q = unit(i1 * 3152041523u + T[1]);
         int f = 0;
-        while (f < FAMILIES && S[f] <= pick) ++f;
+        while (f < TOTAL - 1 && S[f] <= pick) ++f;
+        const int own = f < FAMILIES ? metal_of(f) : f - FAMILIES;                                      // the metal of the first collision
+        const Node& m = all[own]; const bool edged = m.near >= 0 && f == (int)m.near;
         float x, G = 0;                                                                                 // the sine of the Bragg angle, and the grain's strain
-        if (f == FAMILIES) x = sqrtf(q);
-        else if (f == near) { G = grain(m.off, m.mean, m.wide, drawn, q); x = min((1 + m.off) / (1 + G), 1.0f); }
+        if (f >= FAMILIES) x = sqrtf(q);
+        else if (edged) { G = grain(m.off, m.mean, m.wide, 0.5f * erfcf((m.off - m.mean) * 0.70710678f / m.wide), q); x = min((1 + m.off) / (1 + G), 1.0f); }
         else x = min(l / edge[f], 1.0f);
         const float az = 6.2831853f * (m1 + unit((unsigned)j * 2700274805u + T[2])) / M1, cs = 1 - 2 * x * x, sn = 2 * x * sqrtf((1 - x) * (1 + x));
         d[0] = cs; d[1] = sn * cosf(az); d[2] = sn * sinf(az);
@@ -204,24 +227,28 @@ extern "C" __global__ void reflected(const float4* __restrict__ grid, const floa
         float between = 0; total = path = 0;
         for (int s = 0; s < steps; ++s) {
             const float a = (s + 0.5f) * ds;
-            float full, e[6]; float4 way;
-            look(grid, placed(p, back, a, box), full, way, e);
-            if (full < 1e-5f) continue;
-            const float trace = e[0] + e[1] + e[2], mu = near >= 0 ? m.fixed + m.part * open(m, m.alpha * along(e, d) + m.beta * trace, 0) : m.fixed;
-            float w = full * expf(-(depth(m, way) + between + 0.5f * mu * full * ds)) * ds;
-            if (f == near && near >= 0) {                                                               // the chance of this grain here, over that in the whole sample
-                const float v = (G - m.alpha * e[0] - m.beta * trace) / m.spread;
+            float full[METALS], e[METALS][6], step = 0; Ways way;
+            if (look(grid, placed(p, back, a, box), full, way, e) < 1e-5f) continue;
+            for (int k = 0; k < METALS; ++k) {
+                const Node& o = all[k];
+                step += full[k] * ds * (o.near >= 0 ? o.fixed + o.part * open(o, o.alpha * along(e[k], d) + o.beta * (e[k][0] + e[k][1] + e[k][2]), 0) : o.fixed);
+            }
+            float w = full[own] * expf(-(depth(all, way) + between + 0.5f * step)) * ds;
+            if (edged) {                                                                                // the chance of this grain here, over that in the whole sample
+                const float v = (G - m.alpha * e[own][0] - m.beta * (e[own][0] + e[own][1] + e[own][2])) / m.spread;
                 w *= m.wide / m.spread * expf(0.5f * (z * z - v * v));
             }
-            between += mu * full * ds; total += w; path += w * (p[0] - a * d[0] + a);
+            between += step; total += w; path += w * (p[0] - a * d[0] + a);
         }
         path /= max(total, 1e-30f);
-        total *= S[FAMILIES] / M1;
+        total *= S[TOTAL - 1] / M1;
         atomicAdd(arrived + n * J + j, total);
     }
-    // the strain that the nearest edge's family sees in this cell, its open share, and how much more it scatters here than in the running sums S
-    const float here = near >= 0 ? m.alpha * along(p + 8, d) + m.beta * (p[8] + p[9] + p[10]) : 0, chance = near >= 0 ? open(m, here, 0) : 0, more = near >= 0 ? m.part * (chance - drawn) : 0;
-    const float top = S[FAMILIES - 1] + more;
+    // the cell's metal: the strain that its nearest edge's family sees in this cell, the family's open share, and how much more it scatters here than in the running sums S
+    const int own = (int)p[METAL], near = (int)all[own].near, first = BEGIN[own], last = BEGIN[own + 1] - 1; const Node& m = all[own];
+    const float *e = p + STRAIN, drawn = near >= 0 ? 0.5f * erfcf((m.off - m.mean) * 0.70710678f / m.wide) : 1, below = first ? S[first - 1] : 0;
+    const float here = near >= 0 ? m.alpha * along(e, d) + m.beta * (e[0] + e[1] + e[2]) : 0, chance = near >= 0 ? open(m, here, 0) : 0, more = near >= 0 ? m.part * (chance - drawn) : 0;
+    const float top = S[last] - below + more;
     if (!(top > 0) || !(total > 0)) return;
     // the last reflection sends the neutrons onto a ring about d. Only the ring's part near the detector is followed, and its azimuths are counted from the direction to the detector's middle
     const float *c = aim + 4 * j, to = dot(d, c);
@@ -233,15 +260,15 @@ extern "C" __global__ void reflected(const float4* __restrict__ grid, const floa
     for (int m2 = 0; m2 < M2; ++m2) {
         const unsigned int i2 = i1 * M2 + m2;
         const float pick = unit(i2 * 2313257607u + T[3]) * top;
-        int f = 0;
-        while (f < FAMILIES - 1 && S[f] + (near >= 0 && f >= near ? more : 0) <= pick) ++f;
+        int f = first;
+        while (f < last && S[f] - below + (near >= 0 && f >= near ? more : 0) <= pick) ++f;
         const float x = f == near ? min((1 + m.off) / (1 + grain(m.off, here, m.spread, chance, unit(i2 * 1697708842u + T[4]))), 1.0f) : min(l / edge[f], 1.0f);
         const float cs = 1 - 2 * x * x, sn = 2 * x * sqrtf((1 - x) * (1 + x)), k = (c[3] - to * cs) / max(norm * sn, 1e-9f);
         if (k >= 1) continue;
         const float far = acosf(max(k, -1.0f)), az = far * (2 * (m2 + shift) / M2 - 1), ca = sn * cosf(az), sa = sn * sinf(az), fwd = cs * d[0] + ca * side[0] + sa * up[0];
         if (fwd < 1e-3f) continue;
         const float t1 = (cs * d[1] + ca * side[1] + sa * up[1]) / fwd, t2 = (cs * d[2] + ca * side[2] + sa * up[2]) / fwd;
-        const float w = weight * (far * 0.31830989f) * expf(-depth(m, out_at(out + j * WAYS * WAYS, t1, t2, planes[4])));
+        const float w = weight * (far * 0.31830989f) * expf(-depth(all, out_at(out + j * WAYS * WAYS * METALS, t1, t2, planes[4])));
         const float late = path + (planes[0] - p[0]) / fwd - planes[0];
         for (int g = 0; g < 3; ++g) {
             const float fly = planes[g] - p[0], cc = (p[1] + t1 * fly + planes[3]) * SCALE + 0.5f * SQUARES - 0.5f, rr = (p[2] + t2 * fly) * SCALE + 0.5f * SQUARES - 0.5f;
@@ -257,28 +284,32 @@ extern "C" __global__ void reflected(const float4* __restrict__ grid, const floa
     }
 }
 
-// The neutrons that come to each cell along each direction (nodes, directions, cells). emit (nodes, directions, grid points) leaves a unit of metal along the direction. Without emit, the beam's first
-// collisions do. mu (nodes) is the attenuation of full metal.
+// The neutrons that come to each cell along each direction (nodes, directions, cells). emit (nodes, directions, metals, grid points) is what a unit of each metal sends along the direction.
+// Without emit, the beam's first collisions in the metal only take its place, one for a unit of that metal. mu (nodes, metals) is the attenuation of the full metals.
 extern "C" __global__ void between_cells(const float4* __restrict__ grid, const float* __restrict__ cells, const float* __restrict__ box, const float* __restrict__ directions, const float* __restrict__ mu,
-                                         const float* __restrict__ emit, float* __restrict__ psi, int count, int J, int D, int steps)
+                                         const float* __restrict__ emit, float* __restrict__ psi, int count, int J, int D, int steps, int only)
 {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
     const int j = id % J, q = id / J % D, n = id / J / D;
-    const float *p = cells + 16 * j, *d = directions + 3 * q, m = mu[n], back[3] = {-d[0], -d[1], -d[2]}, ds = leave(p, back, box) / steps;
-    const float* E = emit ? emit + ((size_t)n * D + q) * SIZE * SIZE * SIZE : 0;
+    const float *p = cells + CELL * j, *d = directions + 3 * q, *m = mu + n * METALS, back[3] = {-d[0], -d[1], -d[2]}, ds = leave(p, back, box) / steps;
+    const float* E = emit ? emit + ((size_t)n * D + q) * METALS * POINTS : 0;
     float between = 0, sum = 0;
     for (int s = 0; s < steps; ++s) {
         const Corners c = placed(p, back, (s + 0.5f) * ds, box);
-        float full = 0, before = 0, e = 0, has = 0;
-        for (int k = 0; k < 8; ++k) {
-            const float4 f = grid[3 * c.at[k]];
-            full += c.w[k] * f.x; before += c.w[k] * f.y;
-            if (E && f.x > 1e-3f) { e += c.w[k] * E[c.at[k]]; has += c.w[k]; }
+        float total = 0, before = 0, step = 0, sent = 0;
+        for (int a = 0; a < METALS; ++a) {
+            float full = 0, way = 0, e = 0, has = 0;
+            for (int k = 0; k < 8; ++k) {
+                const float4 f = grid[3 * (a * POINTS + c.at[k])];
+                full += c.w[k] * f.x; way += c.w[k] * f.y;
+                if (E && f.x > 1e-3f) { e += c.w[k] * E[a * POINTS + c.at[k]]; has += c.w[k]; }
+            }
+            total += full; before += m[a] * way; step += m[a] * full * ds;
+            if (E) sent += (has > 1e-3f ? e / has : 0) * full; else if (a == only) sent = full;
         }
-        if (E) sum += (has > 1e-3f ? e / has : 0) * full * expf(-m * (between + 0.5f * full * ds)) * ds;
-        else sum += full * expf(-m * (before / max(full, 1e-6f) + between + 0.5f * full * ds)) * ds;
-        between += full * ds;
+        sum += sent * expf(-((E ? 0 : before / max(total, 1e-6f)) + between + 0.5f * step)) * ds;
+        between += step;
     }
     psi[((size_t)n * D + q) * J + j] = sum;
 }
@@ -299,29 +330,31 @@ def _between(table, x):
 
 
 class _Cells:
-    """The metal of one view on a grid of size points along each side of its box, joined into cells x cells x cells cells. The box is in the view's frame:
-    along the beam, the channels and the rows, in voxels from the rotation axis."""
+    """The metals of one view on a grid of size points along each side of their box, joined into cells x cells x cells cells for each metal. The box is in the view's
+    frame: along the beam, the channels and the rows, in voxels from the rotation axis."""
 
     def __init__(self, full, strain, low, high, cells, ways, way_steps, reach, kernels):
-        """full (size, size, size) is the share of metal, and strain (6, size, size, size) the strain times that share, in the order of PAIRS."""
-        dev, size = full.device, len(full)
+        """full (metals, size, size, size) is the share of each metal, and strain (metals, 6, size, size, size) its strain times that share, in the order of PAIRS."""
+        dev, metals, size = full.device, len(full), full.shape[-1]
         self.size, self.ways, self.kernels, self.reach = size, ways, kernels, reach
         low, step = (torch.as_tensor(x, dtype=torch.float32, device=dev) for x in (low, (high - low) / size))
         self.box = torch.cat([low, step, low.new_tensor([reach])]).contiguous()
-        E = strain / full.clamp_min(1e-6)
-        way = torch.stack([full, full * E[0], full * E[:3].sum(0), full * E[0] ** 2])
-        way = (way.cumsum(1) - 0.5 * way) * step[0]                                              # the beam's way to each point
-        self.grid = (torch.stack([torch.ones_like(full), *way, torch.zeros_like(full), *E], -1) * full[..., None]).contiguous()
+        E, whole = strain / full.clamp_min(1e-6)[:, None], full.sum(0)
+        way = torch.stack([full, full * E[:, 0], full * E[:, :3].sum(1), full * E[:, 0] ** 2], 1)
+        way = (way.cumsum(2) - 0.5 * way) * step[0]                                              # the beam's way in each metal to each point
+        self.grid = torch.cat([full[:, None], way * whole, torch.zeros_like(full)[:, None], E * full[:, None]], 1).movedim(1, -1).contiguous()
         at = torch.meshgrid(*[(torch.arange(size, device=dev) + 0.5) * step[k] + low[k] for k in range(3)], indexing='ij')
-        joined = F.avg_pool3d(torch.cat([full[None], torch.stack([*at, *way, *E]) * full])[None], size // cells)[0]
-        self.on = torch.nonzero(joined[0] > LEAST_SHARE)
-        joined = joined[(slice(None), *self.on.T)]
-        share, mean = joined[0], (joined[1:] / joined[0]).T
-        self.count = len(share)
-        self.amount = share * step.prod() * (size // cells) ** 3
-        self.place, self.way = mean[:, :3], mean[:, 3:7]
-        self.table = torch.cat([self.place, self.amount[:, None], mean[:, 3:], mean.new_zeros(self.count, 2)], 1).contiguous()
-        self.out = torch.empty(self.count, ways, ways, 4, device=dev)
+        self.on, tables = [], []                                                                 # the parts of the grid in which each metal has a cell
+        for a in range(metals):
+            joined = F.avg_pool3d(torch.cat([full[a][None], torch.stack([*at, *way.flatten(0, 1), *E[a]]) * full[a]])[None], size // cells)[0]
+            self.on.append(torch.nonzero(joined[0] > LEAST_SHARE))
+            joined = joined[(slice(None), *self.on[a].T)]
+            share, mean = joined[0], (joined[1:] / joined[0]).T
+            tables.append(torch.cat([mean[:, :3], (share * step.prod() * (size // cells) ** 3)[:, None], mean[:, 3:], torch.full_like(mean[:, :1], a), torch.zeros_like(mean[:, :1])], 1))
+        self.each, self.table = [len(x) for x in tables], torch.cat(tables).contiguous()          # the cells of one metal after those of the other
+        self.count = len(self.table)
+        self.place, self.amount, self.way = self.table[:, :3], self.table[:, 3], self.table[:, 4:4 + 4 * metals].reshape(-1, metals, 4)
+        self.out = torch.empty(self.count, ways, ways, metals, 4, device=dev)
         count = self.count * ways ** 2
         kernels.launch('ways_out', *_blocks(count), self.grid, self.table, self.box, self.out, count, way_steps)
 
@@ -333,27 +366,36 @@ class CellLight:
     evenly spaced bins in angstrom. The voxels are as wide as the detector's n x n pixels, and voxel is their width in cm. flight is the way from
     the neutrons' source to the detector in cm. metal describes a full voxel as for nvrtc_scatter.ScatteredLight, and spread is the strain's spread inside
     a voxel. The light is made on rows x rows squares that cover the detector. cells is the number of cells along the sample, a multiple of CELLS_STEP. More of
-    them make the light more accurate."""
+    them make the light more accurate.
+
+    A sample of several metals has V (n, n, n, metals), E (n, n, n, metals, 6), a list of metals and a list of spreads. The factor of view() is then a list too."""
 
     def __init__(self, V, E, wavelengths, voxel, flight, metal, spread, rows=32, cells=CELLS, device='cuda'):
         if cells < CELLS_STEP or cells % CELLS_STEP:
             raise ValueError(f'cells must be a multiple of {CELLS_STEP}, not {cells}')
         lam = np.asarray(wavelengths, float)
-        self.keep = metal['edges'] > lam[0] * (1 - MARGIN)
-        self.keep[np.argmax(metal['edges'])] = True                      # the kernels need at least one edge
 
         def put(x):
             return torch.as_tensor(np.ascontiguousarray(x) if not torch.is_tensor(x) else x, dtype=torch.float32, device=device).contiguous()
-        self.V, self.lam = put(V), put(lam)
-        self.edge, self.jump, self.response = (put(np.asarray(metal[k])[self.keep]) for k in ('edges', 'jumps', 'response'))
-        self.rest, self.even = put(metal['rest']), put(metal['even'])
-        self.step, self.spread, self.voxel, self.stretch = float(lam[1] - lam[0]), max(float(spread), LEAST_SPREAD), float(voxel), float(voxel / flight)
-        self.n, self.rows, self.side, self.cells, self.device = len(V), rows, rows + 2 * PAD, cells, device
-        self.strained = torch.zeros(1, 6, *self.V.shape, device=device) if E is None else (put(E).movedim(-1, 0) * self.V)[None]
-        if not float(self.V.sum()) > 0:
+        several = isinstance(metal, (list, tuple))
+        V, metals, spreads = put(V), metal if several else [metal], spread if several else [spread]
+        V, E = V if several else V[..., None], None if E is None else put(E) if several else put(E)[..., None, :]
+        if not float(V.sum()) > 0:
             raise ValueError('the volume holds no metal')
+        self.of = [a for a in range(len(metals)) if float(V[..., a].sum()) > 0]               # a metal that the volume does not hold is left out
+        self.V, self.lam, self.metals, self.begin = V[..., self.of].movedim(-1, 0).contiguous(), put(lam), [], [0]
+        for a in self.of:
+            keep = metals[a]['edges'] > lam[0] * (1 - MARGIN)
+            keep[np.argmax(metals[a]['edges'])] = True                    # the kernels need at least one edge
+            edge, jump, response = (put(np.asarray(metals[a][k])[keep]) for k in ('edges', 'jumps', 'response'))
+            self.metals.append(dict(keep=keep, edge=edge, jump=jump, response=response, rest=put(metals[a]['rest']), even=put(metals[a]['even']), spread=max(float(spreads[a]), LEAST_SPREAD)))
+            self.begin.append(self.begin[-1] + len(edge))
+        self.edge = torch.cat([m['edge'] for m in self.metals]).contiguous()
+        self.step, self.voxel, self.stretch = float(lam[1] - lam[0]), float(voxel), float(voxel / flight)
+        self.n, self.rows, self.side, self.cells, self.device = self.V.shape[-1], rows, rows + 2 * PAD, cells, device
+        self.strained = torch.zeros(len(self.of), 6, *self.V.shape[1:], device=device) if E is None else E[..., self.of, :].movedim((-2, -1), (0, 1)) * self.V[:, None]
         self.first, self.last = self._ends()
-        defines = dict(FAMILIES=len(self.edge), SQUARES=self.side, SCALE=f'{rows / self.n!r}f')
+        defines = dict(METALS=len(self.of), BEGINS='{' + ','.join(map(str, self.begin)) + '}', FAMILIES=len(self.edge), SQUARES=self.side, SCALE=f'{rows / self.n!r}f')
         names = 'ways_out', 'even_light', 'reflected', 'between_cells'
         size = GRID * cells // CELLS
         self.kernels = compiled(SOURCE, names, SIZE=size, WAYS=KNOTS, **defines), compiled(SOURCE, names, SIZE=LATE_CELLS, WAYS=LATE_KNOTS, **defines)
@@ -370,7 +412,7 @@ class CellLight:
         """The first and the last corner of the box around the metal in voxels, without the share OUTSIDE of the metal at each end of each axis."""
         ends = []
         for axis in range(3):
-            passed = self.V.double().sum([k for k in range(3) if k != axis]).cumsum(0)
+            passed = self.V.double().sum([0] + [1 + k for k in range(3) if k != axis]).cumsum(0)
             inside = torch.nonzero((passed > OUTSIDE * passed[-1]) & (passed - passed.diff(prepend=passed[:1] * 0) < (1 - OUTSIDE) * passed[-1]))
             ends.append((float(inside[0]) - 0.5, float(inside[-1]) + 0.5))
         return np.array(ends).T
@@ -384,14 +426,21 @@ class CellLight:
     # ---- the wavelengths of the calculation
     def _wavelengths(self):
         """The wavelengths of the first two collisions, and those of the later ones."""
-        lo, hi, solid = float(self.lam[0]), float(self.lam[-1]), self.V > 0.5 * self.V.max()
-        size = float((self.strained[0, :3] ** 2).sum(0)[solid].mean() + 2 * (self.strained[0, 3:] ** 2).sum(0)[solid].mean()) / 3      # the mean square of a normal strain
-        over = min(OVER * math.sqrt(self.spread ** 2 + size), MARGIN)
-        edges = self.edge.cpu().numpy().astype(float)
-        inside = [k for k, e in enumerate(edges) if lo < e and e * (1 - BELOW[-1]) < hi]
-        below = self.lam.new_tensor([edges[k] * (1 - over) for k in inside])
-        share = self.jump[inside] / self._attenuation(below, self.edge, self.spread, 1.0)[1] if inside else []
-        strong = [k for k, s in zip(inside, share) if s > STRONG]
+        lo, hi = float(self.lam[0]), float(self.lam[-1])
+        edges, inside, strong, wide = self.edge.cpu().numpy().astype(float), [], [], []
+        jumps = torch.cat([m['jump'] for m in self.metals])
+        for V, E, m in zip(self.V, self.strained, self.metals):
+            solid = V > 0.5 * V.max()
+            size = float((E[:3] ** 2).sum(0)[solid].mean() + 2 * (E[3:] ** 2).sum(0)[solid].mean()) / 3       # the mean square of a normal strain
+            wide.append(m['spread'] ** 2 + size)
+        over = min(OVER * math.sqrt(max(wide)), MARGIN)
+        for a, m in enumerate(self.metals):
+            own = m['edge'].cpu().numpy().astype(float)
+            here = [k for k, e in enumerate(own) if lo < e and e * (1 - BELOW[-1]) < hi]
+            below = self.lam.new_tensor([own[k] * (1 - over) for k in here])
+            share = m['jump'][here] / self._attenuation(m, below, m['edge'], m['spread'], 1.0)[1] if here else []
+            inside += [self.begin[a] + k for k in here]
+            strong += [self.begin[a] + k for k, s in zip(here, share) if s > STRONG]
         full = np.concatenate([-np.array(BELOW), np.linspace(0, over, math.ceil(over / BEYOND) + 1)[1:]])
 
         def spaced(near, gap):
@@ -400,7 +449,7 @@ class CellLight:
             steps = [np.linspace(a, b, max(1, math.ceil((b - a) / gap)) + 1)[1:] for a, b in zip(at[:-1], at[1:])]
             return self.lam.new_tensor(np.concatenate([at[:1], *steps])).contiguous()
         first = [edges[k] * (1 + (full if k in strong else -np.array(BELOW_WEAK))) for k in inside]
-        most = [edges[k] * (1 + full) for k in sorted(inside, key=lambda k: -float(self.jump[k]))[:1]]
+        most = [edges[k] * (1 + full) for k in sorted(inside, key=lambda k: -float(jumps[k]))[:1]]
         return spaced(first, GAP), spaced(most, LATE_GAP)
 
     def _bins(self, image, nodes):
@@ -414,28 +463,32 @@ class CellLight:
         """The number of each wavelength in the list of bins, with fractions."""
         return (lam - self.lam[0]) / self.step
 
-    def _attenuation(self, lam, edge, spread, heights):
-        """The scattering of each family (nodes, families) and the whole attenuation (nodes) of full metal per voxel length, for edges at these wavelengths
+    def _attenuation(self, metal, lam, edge, spread, heights):
+        """The scattering of each family (nodes, families) and the whole attenuation (nodes) of the full metal per voxel length, for edges at these wavelengths
         with this spread. heights scales the families."""
         off = lam[:, None] / edge - 1
-        sig = self.jump * (1 + off) ** 2 * heights * 0.5 * torch.erfc(off / (math.sqrt(2) * spread))
-        return sig, _between(self.rest, self._row(lam)) + sig.sum(1)
+        sig = metal['jump'] * (1 + off) ** 2 * heights * 0.5 * torch.erfc(off / (math.sqrt(2) * spread))
+        return sig, _between(metal['rest'], self._row(lam)) + sig.sum(1)
 
     def _table(self, lam, heights, mean, wide):
-        """The wavelengths' numbers for the kernels (nodes, 9), and the running sums of the scattering (nodes, families + 1), the even one last. mean and
-        wide (families) describe the normal law from which the strain of each family's grains is drawn."""
-        off = lam[:, None] / self.edge - 1
-        gap, near = off.abs().min(1)
-        row, has = torch.arange(len(lam), device=lam.device), gap < MARGIN
-        whole = self.jump * (1 + off) ** 2 * heights
-        sig = whole * (off < 0)
-        part, off = torch.where(has, whole[row, near], 0.0), off[row, near]
-        sig[row[has], near[has]] = 0
-        fixed = _between(self.rest, self._row(lam)) + sig.sum(1)
-        wide = wide[near]
-        sig[row[has], near[has]] = (part * 0.5 * torch.erfc((off - mean[near]) / (math.sqrt(2) * wide)))[has]
-        nodes = [fixed, part, off, torch.where(has, near, -1).float(), *self.response[near].T, mean[near], wide, torch.full_like(wide, self.spread)]
-        return torch.stack(nodes, 1).contiguous(), torch.cat([sig, _between(self.even, self._row(lam))[:, None]], 1).cumsum(1).contiguous()
+        """The wavelengths' numbers for the kernels (nodes, metals, 9), and the running sums of the scattering (nodes, families + metals), the even ones last. heights, mean
+        and wide are lists with one entry for each metal. mean and wide (families) describe the normal law from which the strain of each family's grains is drawn."""
+        nodes, scattered, row = [], [], torch.arange(len(lam), device=lam.device)
+        for a, m in enumerate(self.metals):
+            off = lam[:, None] / m['edge'] - 1
+            gap, near = off.abs().min(1)
+            has = gap < MARGIN
+            whole = m['jump'] * (1 + off) ** 2 * heights[a]
+            sig = whole * (off < 0)
+            part, off = torch.where(has, whole[row, near], 0.0), off[row, near]
+            sig[row[has], near[has]] = 0
+            fixed = _between(m['rest'], self._row(lam)) + sig.sum(1)
+            law = mean[a][near], wide[a][near]
+            sig[row[has], near[has]] = (part * 0.5 * torch.erfc((off - law[0]) / (math.sqrt(2) * law[1])))[has]
+            nodes.append(torch.stack([fixed, part, off, torch.where(has, near + self.begin[a], -1).float(), *m['response'][near].T, *law, torch.full_like(fixed, m['spread'])], 1))
+            scattered.append(sig)
+        even = [_between(m['even'], self._row(lam))[:, None] for m in self.metals]
+        return torch.stack(nodes, 1).contiguous(), torch.cat(scattered + even, 1).cumsum(1).contiguous()
 
     # ---- one view
     def view(self, turn, shift, offset, angle, distance, span, key=0, factor=None):
@@ -445,7 +498,8 @@ class CellLight:
         turn, shift, offset, angle and factor are those of nvrtc_scatter.ScatteredLight.view. distance is that from the rotation axis to the detector in cm.
         The derivative is the difference between the distances divided and multiplied by span. key shifts the directions. Views with different keys have
         independent small errors."""
-        heights = None if factor is None else torch.as_tensor(factor, device=self.device).float()[torch.as_tensor(self.keep, device=self.device)].T.contiguous()
+        factors = [None] * len(self.of) if factor is None else [factor[a] for a in self.of] if isinstance(factor, (list, tuple)) else [factor]
+        heights = [None if f is None else torch.as_tensor(f, device=self.device).float()[torch.as_tensor(m['keep'], device=self.device)].T.contiguous() for f, m in zip(factors, self.metals)]
         beam, across, axis = turn @ [math.cos(angle), math.sin(angle), 0.0], turn @ [-math.sin(angle), math.cos(angle), 0.0], turn @ [0.0, 0.0, 1.0]
         frame, centre = np.stack([beam, across, axis]), (self.n - 1) / 2 - turn @ np.asarray(shift, float)
         ends = self.first, self.last
@@ -453,12 +507,15 @@ class CellLight:
         low, high = corners.min(0), corners.max(0)
         full, strain = self._fill(frame, centre, low, high)
         # the strain that each family sees along the beam (families, places): its mean, its scatter and its largest distance from the mean
-        held = full > LEAST_SHARE
-        share = full[held] / full[held].sum()
-        seen = self.response @ (torch.stack([strain[0], strain[:3].sum(0)])[:, held] / full[held])
-        mean = seen @ share
-        var, far = (seen - mean[:, None]) ** 2 @ share, (seen - mean[:, None]).abs().amax(1)
-        wide = torch.sqrt(self.spread ** 2 + torch.maximum(var, (far / FAR) ** 2))
+        mean, var, wide = [], [], []
+        for m, one, E in zip(self.metals, full, strain):
+            held = one > LEAST_SHARE
+            share = one[held] / one[held].sum().clamp_min(torch.finfo(one.dtype).tiny)
+            seen = m['response'] @ (torch.stack([E[0], E[:3].sum(0)])[:, held] / one[held])
+            mean.append(seen @ share)
+            var.append((seen - mean[-1][:, None]) ** 2 @ share)
+            far = (seen - mean[-1][:, None]).abs().amax(1) if len(share) else torch.zeros_like(mean[-1])
+            wide.append(torch.sqrt(m['spread'] ** 2 + torch.maximum(var[-1], (far / FAR) ** 2)))
         distance = distance / self.voxel
         half, rim = 0.5 * self.n * (1 + 2 * PAD / self.rows), max(np.abs(low[1:]).max(), np.abs(high[1:]).max())
         free = distance / span - high[0]
@@ -468,11 +525,11 @@ class CellLight:
         planes = self.lam.new_tensor([distance, distance / span, distance * span, offset, reach])
 
         metal = _Cells(full, strain, low, high, self.cells, KNOTS, WAY_STEPS, reach, self.kernels[0])
-        at = 1.0 if heights is None else _between(heights, self._row(self.nodes))
+        at = [1.0 if h is None else _between(h, self._row(self.nodes)) for h in heights]
         light = self._bins(self._early(metal, at, mean, wide, planes, key), self.nodes)
         pool = self.size // LATE_CELLS
-        metal = _Cells(F.avg_pool3d(full[None, None], pool)[0, 0], F.avg_pool3d(strain[None], pool)[0], low, high, LATE_CELLS, LATE_KNOTS, LATE_WAY_STEPS, reach, self.kernels[1])
-        at = 1.0 if heights is None else _between(heights, self._row(self.late_nodes))
+        metal = _Cells(F.avg_pool3d(full[None], pool)[0], F.avg_pool3d(strain, pool), low, high, LATE_CELLS, LATE_KNOTS, LATE_WAY_STEPS, reach, self.kernels[1])
+        at = [1.0 if h is None else _between(h, self._row(self.late_nodes)) for h in heights]
         light = light + self._bins(self._late(metal, at, mean, var, planes, DETOUR * float(high[0] - low[0])), self.late_nodes)
 
         light, delay, near, far = (light * (self.rows / self.n) ** 2).view(4, -1, self.side, self.side)
@@ -481,7 +538,7 @@ class CellLight:
         return light[:, inner, inner].permute(1, 2, 0), ((far - near) / (2 * math.log(span)))[:, inner, inner].permute(1, 2, 0)
 
     def _fill(self, frame, centre, low, high):
-        """The share of metal on the grid (size, size, size), and the strain in the view's frame times that share (6, size, size, size)."""
+        """The share of each metal on the grid (metals, size, size, size), and its strain in the view's frame times that share (metals, 6, size, size, size)."""
         A, centre, middle, half = (self.lam.new_tensor(x) for x in (frame, centre, (low + high) / 2, (high - low) / 2))
         points = self.size * self.places
         line = torch.linspace(-1 + 1 / points, 1 - 1 / points, points, device=self.device)
@@ -489,11 +546,12 @@ class CellLight:
         for part in line.split(self.places * max(1, SLAB // (self.places * points ** 2))):       # whole grid points, and at most SLAB places at once
             at = torch.stack(torch.meshgrid(part, line, line, indexing='ij'), -1)
             at = ((((at * half + middle) @ A + centre) * 2 + 1) / self.n - 1).flip(-1)[None]
-            parts.append(torch.cat([F.avg_pool3d(F.grid_sample(x, at, mode='nearest', align_corners=False), self.places)[0] for x in (self.V[None, None], self.strained)]))
-        full, xx, yy, zz, xy, yz, xz = torch.cat(parts, 1)
+            parts.append(torch.cat([F.avg_pool3d(F.grid_sample(x, at, mode='nearest', align_corners=False), self.places)[0] for x in (self.V[None], self.strained.flatten(0, 1)[None])]))
+        parts, metals = torch.cat(parts, 1), len(self.of)
+        xx, yy, zz, xy, yz, xz = parts[metals:].unflatten(0, (metals, 6)).unbind(1)
         M = torch.stack([torch.stack(r) for r in ((yy, xy, yz), (xy, xx, xz), (yz, xz, zz))])      # the volume's axes are (y, x, z)
-        M = torch.einsum('ai,ijxyz,bj->abxyz', A, M, A)
-        return full, torch.stack([M[a, b] for a, b in PAIRS])
+        M = torch.einsum('ai,ijmxyz,bj->abmxyz', A, M, A)
+        return parts[:metals], torch.stack([M[a, b] for a, b in PAIRS], 1)
 
     def _spread_out(self, image):
         """Interpolates an image on a few places of the detector and its pad (4, nodes, places, places) to the light of its squares (4, nodes, squares)."""
@@ -519,12 +577,13 @@ class CellLight:
             metal.kernels.launch('reflected', *_blocks(threads), metal.grid, metal.table, aim, metal.out, lam, nodes, part, self.edge, shift.contiguous(), metal.box, planes, image, arrived,
                                  threads, count, before, after, STEPS, direct)
         # what comes to each cell scatters evenly as well
-        length, along, trace, square = (x[None] for x in metal.way.T)
-        fixed, open_, off, near, alpha, beta = (x[:, None] for x in nodes[:, :6].T)
-        r = 1 / length.clamp_min(1e-6)
-        width = torch.sqrt(2 * (self.spread ** 2 + alpha ** 2 * (square * r - (along * r) ** 2).clamp_min(0)))
+        length, along, trace, square = metal.way.unbind(-1)                                         # (cells, metals)
+        fixed, open_, off, near, alpha, beta = (x[:, None] for x in nodes[..., :6].unbind(-1))      # (nodes, 1, metals)
+        spread, r = nodes[:, None, :, 8], 1 / length.clamp_min(1e-6)
+        width = torch.sqrt(2 * (spread ** 2 + alpha ** 2 * (square * r - (along * r) ** 2).clamp_min(0)))
         part_open = torch.where(near >= 0, open_ * 0.5 * torch.erfc((off - (alpha * along + beta * trace) * r) / width), 0.0)
-        source = (_between(self.even, self._row(lam))[:, None] * (arrived + torch.exp(-length * (fixed + part_open))) / (4 * math.pi)).contiguous()
+        even = torch.cat([_between(m['even'], self._row(lam))[:, None].expand(-1, k) for m, k in zip(self.metals, metal.each)], 1)
+        source = (even * (arrived + torch.exp(-(length * (fixed + part_open)).sum(-1))) / (4 * math.pi)).contiguous()
         glow, threads = torch.empty(len(lam), GLOW, GLOW, 4, device=self.device), 3 * len(lam) * GLOW ** 2
         metal.kernels.launch('even_light', *_blocks(threads), metal.table, metal.out, nodes, source, planes, glow, half, threads, count, GLOW)
         return image.permute(3, 0, 1, 2).flatten(2) + self._spread_out(glow.permute(3, 0, 1, 2))
@@ -532,35 +591,46 @@ class CellLight:
     def _late(self, metal, heights, mean, var, planes, detour):
         """The light of three and more collisions (4, nodes, squares). detour is about how much longer their flights are, in voxels."""
         lam, count, size, d, solid = self.late_nodes, metal.count, metal.size, self.directions, 4 * math.pi / DIRECTIONS
-        edge = self.edge * (1 + mean)
-        sig, mu = self._attenuation(lam, edge, torch.sqrt(self.spread ** 2 + var), heights)
-        even, mu = _between(self.even, self._row(lam))[:, None], mu.contiguous()
-        cone = torch.exp(-0.5 * ((self.angles - 2 * torch.asin((lam[:, None] / edge).clamp(max=1))[..., None]) / (0.5 * BLUR * math.sqrt(solid))) ** 2)
-        norm = 2 * math.pi * (cone @ torch.sin(self.angles)) * (self.angles[1] - self.angles[0])
-        table = ((sig / norm)[..., None] * cone).sum(1) + even / (4 * math.pi)                     # per steradian, at each angle
+        mus, flows, starts = [], [], []
+        for a, m in enumerate(self.metals):
+            edge = m['edge'] * (1 + mean[a])
+            sig, mu = self._attenuation(m, lam, edge, torch.sqrt(m['spread'] ** 2 + var[a]), heights[a])
+            even = _between(m['even'], self._row(lam))[:, None]
+            cone = torch.exp(-0.5 * ((self.angles - 2 * torch.asin((lam[:, None] / edge).clamp(max=1))[..., None]) / (0.5 * BLUR * math.sqrt(solid))) ** 2)
+            norm = 2 * math.pi * (cone @ torch.sin(self.angles)) * (self.angles[1] - self.angles[0])
+            table = ((sig / norm)[..., None] * cone).sum(1) + even / (4 * math.pi)                 # per steradian, at each angle
 
-        def scattered(a, b):
-            """The scattering from the directions a into the directions b (nodes, a, b) per steradian."""
-            return table[:, (torch.acos((a @ b.T).clamp(-1, 1)) / math.pi * (ANGLES - 1)).round().long()]
+            def scattered(a, b, table=table):
+                """The scattering from the directions a into the directions b (nodes, a, b) per steradian."""
+                return table[:, (torch.acos((a @ b.T).clamp(-1, 1)) / math.pi * (ANGLES - 1)).round().long()]
 
-        def whole(K):
-            """Scales K so that all directions together take the full scattering."""
-            return K * ((sig.sum(1) + even[:, 0])[:, None, None] / (K.sum(-1, keepdim=True) * solid).clamp_min(1e-30))
-        first, turned = whole(scattered(d.new_tensor([[1.0, 0, 0]]), d))[:, 0], whole(scattered(d, d)) * solid
+            def whole(K, all_=sig.sum(1) + even[:, 0]):
+                """Scales K so that all directions together take the full scattering."""
+                return K * (all_[:, None, None] / (K.sum(-1, keepdim=True) * solid).clamp_min(1e-30))
+            mus.append(mu)
+            starts.append(whole(scattered(d.new_tensor([[1.0, 0, 0]]), d))[:, 0])
+            flows.append((whole(scattered(d, d)) * solid, scattered))
+        mu = torch.stack(mus, 1).contiguous()
         knots = torch.linspace(-1 + 1 / LATE_KNOTS, 1 - 1 / LATE_KNOTS, LATE_KNOTS, device=self.device) * metal.reach
         t1, t2 = (x.reshape(-1) for x in torch.meshgrid(knots, knots, indexing='ij'))
-        away = scattered(d, F.normalize(torch.stack([torch.ones_like(t1), t1, t2], -1), dim=-1)) * solid
+        aways = [scattered(d, F.normalize(torch.stack([torch.ones_like(t1), t1, t2], -1), dim=-1)) * solid for _, scattered in flows]
         psi, threads = torch.empty(len(lam), DIRECTIONS, count, device=self.device), len(lam) * DIRECTIONS * count
 
-        def fly(emit):
-            metal.kernels.launch('between_cells', *_blocks(threads), metal.grid, metal.table, metal.box, d, mu, emit, psi, threads, count, DIRECTIONS, LATE_STEPS)
-        fly(None)
-        psi *= first[..., None]
-        emit, at, seen = torch.zeros(len(lam), DIRECTIONS, size ** 3, device=self.device), (metal.on[:, 0] * size + metal.on[:, 1]) * size + metal.on[:, 2], 0
+        def fly(emit, only=0):
+            metal.kernels.launch('between_cells', *_blocks(threads), metal.grid, metal.table, metal.box, d, mu, emit, psi, threads, count, DIRECTIONS, LATE_STEPS, only)
+        come = 0
+        for a, first in enumerate(starts):
+            fly(None, a)
+            come = come + psi * first[..., None]
+        psi.copy_(come)
+        metals, seen = len(self.of), 0
+        emit = torch.zeros(len(lam), DIRECTIONS, metals * size ** 3, device=self.device)
+        at = [((a * size + on[:, 0]) * size + on[:, 1]) * size + on[:, 2] for a, on in enumerate(metal.on)]
         for _ in range(3, LAST + 1):
-            emit[:, :, at] = torch.bmm(turned.transpose(1, 2), psi)
+            for (turned, _), to, one in zip(flows, at, psi.split(metal.each, -1)):
+                emit[:, :, to] = torch.bmm(turned.transpose(1, 2), one)
             fly(emit)
-            seen = seen + torch.bmm(away.transpose(1, 2), psi)                                     # (nodes, knots, cells)
+            seen = seen + torch.cat([torch.bmm(away.transpose(1, 2), one) for away, one in zip(aways, psi.split(metal.each, -1))], -1)       # (nodes, knots, cells)
         seen = seen.transpose(1, 2).reshape(len(lam), -1)
         half, cell = self._half(), torch.arange(count, device=self.device)[None]
         y = torch.linspace(-half, half, LATE_GLOW, device=self.device)
@@ -573,14 +643,14 @@ class CellLight:
             i, j = a.floor().long(), b.floor().long()
             a, b, start = a - i, b - j, (cell * LATE_KNOTS + i) * LATE_KNOTS + j
             return ((1 - a) * (1 - b), start), ((1 - a) * b, start + 1), (a * (1 - b), start + LATE_KNOTS), (a * b, start + LATE_KNOTS + 1)
-        length = metal.out[..., 0].reshape(-1)
+        lengths = metal.out[..., 0].flatten(0, 2).T                                                # (metals, cells times knots times knots)
         for channel_, plane in ((0, planes[0]), (2, planes[1]), (3, planes[2])):
             way = plane - metal.place[:, 0]
             t1, t2 = (channel - metal.place[:, 1]) / way, (row - metal.place[:, 2]) / way
             q = torch.sqrt(1 + t1 ** 2 + t2 ** 2)
             w = sum(v * seen[:, i] for v, i in corners(t1, t2, knots[0], knots[-1]))
-            gone = sum(v * length[i] for v, i in corners(t1, t2, -metal.reach, metal.reach))
-            w = w * torch.exp(-mu[:, None, None] * gone) * (metal.amount / (q ** 3 * way ** 2))
+            gone = sum(mu[:, a, None, None] * sum(v * length[i] for v, i in corners(t1, t2, -metal.reach, metal.reach)) for a, length in enumerate(lengths))
+            w = w * torch.exp(-gone) * (metal.amount / (q ** 3 * way ** 2))
             out[channel_] = w.sum(-1)
             if channel_ == 0:
                 out[1] = (w * (metal.place[:, 0] + detour + way * q - plane)).sum(-1)

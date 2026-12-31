@@ -11,7 +11,9 @@ from mbirtorch.hsnt.strain.model import TEXTURE_COEFFS, FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
-from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPulse, JointStrain, JointVolume, link
+from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link
+from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
+from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -114,18 +116,21 @@ def test_the_metals_rays_join_the_same_point_rays():
     assert float((alone - height).abs().max()) > 5                                          # each metal's own groups pair rays that do not belong together
 
 
-def cored_ball(outer, inner):
-    """Returns the volume fractions of a shell and of the core that fills it (N, N, N, 2)."""
+def cored_ball(outer, inner, axes=(1.0, 1.0, 1.0)):
+    """Returns the volume fractions of a shell and of the core that fills it (N, N, N, 2). axes stretches both along the three axes."""
     p = (torch.arange(8 * N, dtype=torch.float32, device='cuda') + 0.5) / 8 - N / 2
-    r2 = p[:, None, None] ** 2 + p[None, :, None] ** 2 + p[None, None, :] ** 2
+    r2 = (p / axes[0])[:, None, None] ** 2 + (p / axes[1])[None, :, None] ** 2 + (p / axes[2])[None, None, :] ** 2
     mean = lambda x: x.float().reshape(N, 8, N, 8, N, 8).mean((1, 3, 5))
     return torch.stack([mean((r2 < outer ** 2) & (r2 >= inner ** 2)), mean(r2 < inner ** 2)], -1)
 
 
-def joint_fit(smooth_sd=3e-4, texture=False):
+UNEVEN = 1.0, 0.8, 0.65                    # the axes of an ellipsoid. A ball looks the same from all sides, so a scan of it could turn unseen
+
+
+def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0)):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
     zero. With texture, each metal has a texture in every voxel, which starts as a random powder."""
-    V = cored_ball(0.36 * N, 0.2 * N)
+    V = cored_ball(0.36 * N, 0.2 * N, axes)
     lam = np.linspace(1.9, 4.5, 160)
     fits = []
     for r, (lattice, a) in enumerate(METALS):
@@ -289,3 +294,126 @@ def test_the_joint_pulse_step_lowers_the_loss():
     first, pulse = strain.data_loss(), JointPulse(strain)
     assert pulse.step() > 0 and strain.data_loss() < 0.2 * first
     assert torch.equal(*[tf.fit.g[slice(*tf.fit.M.res_sl)] for tf in strain.fits])
+
+
+def displaced(strain, size):
+    """Returns a JointPlacement whose scans lie off their true places by about size (degrees, voxels, pixels), and the true mounts."""
+    place = JointPlacement(strain)
+    truth = place.state()
+    m = size * (2 * torch.rand(place.n, generator=torch.Generator().manual_seed(0), dtype=torch.float64) - 1).cuda()
+    place.install(place.after(truth, m))
+    for tf in strain.fits:
+        tf.sync()
+    return place, np.array(truth[0])
+
+
+def test_the_joint_placement_brings_the_scans_back():
+    strain, true = joint_fit(axes=UNEVEN)
+    strain._set(true)
+    strain.refresh_spread()
+    place, truth = displaced(strain, 0.15)
+    first = strain.data_loss()
+    for _ in range(9):
+        assert place.step()['decrease'] >= 0
+    assert strain.data_loss() < 1e-5 * first
+    assert np.abs(np.array(place.state()[0]) - truth).max() < 0.01
+    mounts = [np.array([list(turn) + list(shift) for (_, _, shift, turn), _ in tf.proj.parts]) for tf in strain.fits]
+    assert np.array_equal(*mounts)                                                            # both metals have moved with the scans
+
+
+def test_the_scans_follow_the_joint_volume_step():
+    """The fractions and the scans' places start slightly wrong. The step's model, which holds both, says how much the objective falls."""
+    strain, true = joint_fit(axes=UNEVEN)
+    strain._set(true)
+    strain.refresh_spread()
+    fits = strain.fits
+    x = (torch.arange(N, device='cuda') - (N - 1) / 2) / N
+    for tf in fits:
+        tf.V = tf.V * (1 - 0.02 * (1 + torch.cos(2 * math.pi * x)))[:, None, None, None]
+    place, truth = displaced(strain, 0.03)
+    away = lambda: np.abs(np.array(place.state()[0]) - truth).max()
+    volume = JointVolume(strain, placement=place)
+    strain.refresh_body()
+    first, start = strain.data_loss(), away()
+    place.refresh()
+    assert volume.step()[1] > 0
+    length, fell, said = volume.last['trials'][0]
+    assert length == 1 and fell == pytest.approx(said, rel=0.1)
+    assert strain.data_loss() < 0.1 * first and away() < 0.5 * start
+
+
+def test_the_whole_fit_settles_at_the_true_strain():
+    """The fit starts without a strain and with the scans slightly wrong. It ends by itself."""
+    strain, true = joint_fit(axes=UNEVEN)
+    fits = strain.fits
+    displaced(strain, 0.03)
+    fit = SeveralMetalsFit(fits, MODULI, crystallites=1e-3, microstrain=1e-6)
+    assert fit.run(60)
+    part = fit.strain
+    fill = torch.stack([w / share for w, share in zip(part.stiffness, part.shares)])
+    size = lambda x: float((x ** 2 * fill).sum() ** 0.5)
+    assert fit.outline.widths is not None and fit.rows[-1]['left'] < 0.05 * part.parts[0].tf.E.abs().max()
+    assert size(part._state() - true) / size(true) < 0.35
+
+
+def test_a_fit_that_has_not_settled_says_so():
+    strain, _ = joint_fit()
+    with pytest.warns(UserWarning, match='has not settled'):
+        assert not SeveralMetalsFit(strain.fits, MODULI, places=False).run(3)
+
+
+def test_the_volume_step_finds_the_distance_from_both_metals_light():
+    strain, true = joint_fit()
+    strain._set(true)
+    strain.refresh_spread()
+    fits = strain.fits
+    options = dict(voxel=0.2, flight=2500.0, absorption=[0.02, 0.05])
+    ScatterTerm(strain, [5.0], **options).refresh(1)
+    pixels = torch.arange(len(fits[0].fit._T), device='cuda', dtype=torch.int32)
+    bright = fits[0].fast.model(pixels)
+    assert fits[0].fast.added is fits[1].fast.added and torch.allclose(bright, fits[1].fast.model(pixels), rtol=1e-4)
+    for tf in fits:
+        tf.fit.T = bright
+        tf.sync()
+    light, volume = ScatterTerm(strain, [4.0], **options), JointVolume(strain)
+    strain.refresh_body()
+    for it in range(1, 7):
+        light.refresh(it)
+        assert volume.step()[1] >= 0
+    assert light.added.distances()[0] == pytest.approx(5.0, rel=0.02)
+
+
+def test_the_search_finds_a_lost_tail():
+    strain, true = joint_fit()
+    strain._set(true)
+    strain.refresh_spread()
+    best, pulse = strain.data_loss(), JointPulse(strain)
+    for tf in strain.fits:
+        g = tf.fit.g.clone()
+        g[tf.fit.M.res_sl[0] + 5] = 0.0
+        tf.fit.g = g
+        tf.fit._data_memo = None
+    lost = strain.data_loss()
+    assert pulse.tail_died() and pulse.search() > 0
+    assert strain.data_loss() - best < 0.05 * (lost - best) and not pulse.tail_died()
+
+
+def test_the_metals_share_one_detector_gain():
+    """The sensitivity of every pixel drifts by a pattern of its own, times a level that each view has. The levels' mean is zero in each series."""
+    strain, true = joint_fit()
+    strain._set(true)
+    strain.refresh_spread()
+    fits, views = strain.fits, sum(len(ANGLES) for _ in MOUNTS)
+    draw = torch.Generator().manual_seed(2)
+    pattern, level = 0.03 * torch.randn(N * N, generator=draw, dtype=torch.float64).cuda(), torch.randn(len(MOUNTS), len(ANGLES), generator=draw, dtype=torch.float64).cuda()
+    level = (level - level.mean(1, keepdim=True)).view(-1)
+    view, pixel = (torch.arange(views * N * N, device='cuda') // (N * N)), (torch.arange(views * N * N, device='cuda') % (N * N))
+    T = fits[0].fit._T * torch.exp(level[view] * pattern[pixel])[:, None].float()
+    for tf in fits:
+        tf.fit.T = T
+    fits[0].fit.set_detector_gain(view, pixel, views, N * N, series=torch.arange(len(MOUNTS), device='cuda').repeat_interleave(len(ANGLES)))
+    link(fits)
+    before = strain.data_loss()
+    gain_step(fits)
+    assert strain.data_loss() < 0.05 * before
+    assert abs(float(fits[1].fast.data_loss()) / strain.data_loss() - 1) < 1e-2
