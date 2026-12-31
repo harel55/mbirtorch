@@ -242,7 +242,7 @@ class JointStrain:
     def _curvature(self, F, d, block, slopes):
         """The data's curvature times d with the followers of block at their best, plus the prior's."""
         z = self._to_rays(d, slopes)
-        y = torch.bmm(F, z.view(len(F), -1, 1).to(F.dtype)).view(z.shape).double() - block.cross_t(block.solve(block.cross(z)))
+        y = _bend(F, z) - block.cross_t(block.solve(block.cross(z)))
         return self._to_strain(y, slopes) + self._each('_prior_curvature', d)
 
     def _ray_system(self):
@@ -365,17 +365,29 @@ class JointStrain:
         return total
 
 
+def _bend(F, z):
+    """Returns the data's curvature F of whole pixels (pixels, rays of a pixel times numbers, the same) times the change z (rays, numbers) of the rays' numbers."""
+    return torch.bmm(F, z.reshape(len(F), -1, 1).to(F.dtype)).view(z.shape).double()
+
+
+def _of_rays(F, numbers):
+    """Returns the curvature of each ray alone (rays, numbers, numbers) from that of whole pixels. It is at least as large as the pixels' own curvature."""
+    group = F.shape[1] // numbers
+    blocks = F.view(len(F), group, numbers, group, numbers).diagonal(dim1=1, dim2=3)          # (pixels, numbers, numbers, rays of a pixel)
+    return group * blocks.permute(0, 3, 1, 2).reshape(-1, numbers, numbers)
+
+
 class SpectraFollowers:
     """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
-    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the rays' curvature (rays, 3 metals, 3 metals) and gradient (rays, 3 metals), and the data loss.
-    With spread, every metal has five numbers per ray in place of three, and the curvature is that of whole pixels (FastSpectra.metals_system)."""
+    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the pixels' curvature (pixels, 3 metals rays, 3 metals rays) and gradient (rays, 3 metals), and the data loss.
+    With spread, every metal has five numbers per ray in place of three. The curvature is that of whole pixels (FastSpectra.metals_system)."""
 
     def __init__(self, fits, spread=False):
         self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
         for tf, idx in zip(fits, free):
             if not tf.fast.covers(idx):
                 raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
-        s = fits[0].fast.metals_system(free, spread, pixels=spread)
+        s = fits[0].fast.metals_system(free, spread, pixels=True)
         self.system, self.shared, H, self.gradient = (s['F'], s['G'], s['loss']), s['Cg'], s['Hg'], s['gg']
         known = sum(len(idx) for idx in free)
         self.added = fits[0].fast.added if len(self.gradient) > known else None
@@ -541,13 +553,13 @@ class JointVolume(VolumeStep):
         near = torch.stack([s[1] for s in surfaces])
         block = SpectraFollowers(fits)
         F, G, data = block.system
-        F, G = F.double(), G.double() - block.cross_t(block.solve(block.gradient))
+        G = G.double() - block.cross_t(block.solve(block.gradient))
         of_volumes = lambda: sum(tf._dens_prior_value(tf.V) for tf in fits)
         before = data + of_volumes() + block.penalty()
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
 
         def curve(z):
-            return torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z)))
+            return _bend(F, z) - block.cross_t(block.solve(block.cross(z)))
         moved = PlacementFollowers(place, curve, G) if place is not None and place.slopes is not None else None
         if moved is not None:
             G, reduced, scans_own = moved.gradient, moved.reduce, moved.own
@@ -569,7 +581,7 @@ class JointVolume(VolumeStep):
         fill = v / full
         limit = torch.minimum(torch.minimum(fill, (1 - fill).abs()).clamp_min(LEAST_MOVE) * full, self._limit)
         limit = torch.where(near, limit, torch.full_like(v, top))
-        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, self._block(F, slopes, weights, free), v, limit)
+        x, info = self._direction(lambda d: back(reduced(fwd(d))) + prior(d), g, free, self._block(_of_rays(F, G.shape[1]), slopes, weights, free), v, limit)
 
         followers, trials, places = block.state(), [], None if moved is None else place.state()
         whole = None if moved is None else place.capped(moved.best(fwd(self._clamped(v, x, seen) - v)))
