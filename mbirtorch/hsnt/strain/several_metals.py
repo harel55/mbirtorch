@@ -534,8 +534,6 @@ class JointVolume(VolumeStep):
         v = torch.stack([V[..., 0] for V in volumes])
         dt = v.dtype
         surfaces = [step._surface(V) for step, V in zip(steps, volumes)]
-        for tf, step, surface in zip(fits, steps, surfaces):
-            tf.density_apart = None if step.smooth_surface else surface[1]
         self._use_all([step.projector(V, of) for step, V, of in zip(steps, volumes, surfaces)])
         full = torch.tensor([float(s[0]) for s in surfaces], device=v.device, dtype=dt)[:, None, None, None]
         near = torch.stack([s[1] for s in surfaces])
