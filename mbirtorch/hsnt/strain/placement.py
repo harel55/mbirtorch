@@ -13,6 +13,7 @@ RIDGE = 1e-12           # the multiple of the identity that keeps the system reg
 LINE_SHRINK = 0.5       # the line search: the factor between the tried step lengths
 LINE_TRIES = 3          # ... and their number
 ROTATIONS, ROW_SHIFT, OFFSET = (0, 1, 2), 5, 6      # places in a mount, the list of three rotations, three shifts and the offset
+ONE_VIEW = ROTATIONS + (ROW_SHIFT,)                 # what moves in a scan of one view besides its offset
 PROBED = ROTATIONS + (ROW_SHIFT, OFFSET)            # the moves whose derivatives are differences of the rays. The other moves are combinations of them
 
 
@@ -25,7 +26,8 @@ class Placement:
     """The mounts and chips of the BalancedStrain strain's fit, whose projector is traced.
 
     fixed lists the series whose rotations and shifts stay. The first series fixes the sample's frame, so it is among them by default. Every
-    series' offset moves. chips says how the detector's chips move: 'shared' gives them the same places in every series, 'series' gives each series its
+    series' offset moves. In a series of one view, a shift along the beam is not seen and a shift across it is the offset, so only its rotations, its shift along
+    the rows and its offset move. chips says how the detector's chips move: 'shared' gives them the same places in every series, 'series' gives each series its
     own, and None leaves them. The projector then needs set_chip_moves first. The chips' mean displacement stays, because a move
     of all chips together is a move of the scan.
 
@@ -37,7 +39,7 @@ class Placement:
         self.strain, self.tf, self.chips = strain, strain.tf, chips
         proj = self.tf.proj
         self.views = [part[1].V for part in proj.parts]
-        self.names = [(s, k) for s in range(len(self.views)) for k in ((() if s in fixed else tuple(range(6))) + (OFFSET,))]
+        self.names = [(s, k) for s in range(len(self.views)) for k in ((() if s in fixed else ONE_VIEW if self.views[s] == 1 else tuple(range(6))) + (OFFSET,))]
         self.side = 1
         if chips is not None:
             if proj.base_chip_moves() is None:

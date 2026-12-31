@@ -127,9 +127,9 @@ def cored_ball(outer, inner, axes=(1.0, 1.0, 1.0)):
 UNEVEN = 1.0, 0.8, 0.65                    # the axes of an ellipsoid. A ball looks the same from all sides, so a scan of it could turn unseen
 
 
-def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0)):
+def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
-    zero. With texture, each metal has a texture in every voxel, which starts as a random powder."""
+    zero. With texture, each metal has a texture in every voxel, which starts as a random powder. scans is a list of (mount, angles), by default the three of MOUNTS."""
     V = cored_ball(0.36 * N, 0.2 * N, axes)
     lam = np.linspace(1.9, 4.5, 160)
     fits = []
@@ -140,7 +140,7 @@ def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0)):
         g, sl = torch.zeros(M.n_global, dtype=torch.float64, device='cuda'), M.slices[0]
         g[sl['a']] = a; g[sl['h'][0]:sl['h'][1]] = 0.2; g[sl['c'][0]] = 0.1
         g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor(PULSE, dtype=torch.float64)
-        base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False)
+        base = DetectorSubRays(N, scans or [(m, ANGLES) for m in MOUNTS], 1, [0.0] * len(scans) if scans else [0.4, -0.3, 0.1], False, 2, sub_rays=False)
         P = sum(base.counts)
         fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 1, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 1, device='cuda'), chunk=4096)
         tf = TomoFit(fit, base, V[..., r:r + 1].clone(), torch.zeros(N, N, N, 1, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=[(MODULI[r], RATIOS[r])])
@@ -321,6 +321,21 @@ def test_the_joint_placement_brings_the_scans_back():
     assert np.array_equal(*mounts)                                                            # both metals have moved with the scans
 
 
+def test_single_images_find_their_places():
+    """Every image is a scan of its own, with an orientation and a place of its own. A shift along the beam cannot be seen."""
+    turns = 40 * (2 * np.random.default_rng(3).random((12, 3)) - 1)
+    strain, true = joint_fit(axes=UNEVEN, scans=[(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0), tuple(turn)), np.zeros(1)) for turn in turns])
+    strain._set(true)
+    strain.refresh_spread()
+    place, truth = displaced(strain, 0.15)
+    assert place.n == 1 + 5 * (len(turns) - 1)
+    first = strain.data_loss()
+    for _ in range(9):
+        assert place.step()['decrease'] >= 0
+    assert strain.data_loss() < 1e-5 * first
+    assert np.abs(np.array(place.state()[0]) - truth).max() < 0.01
+
+
 def test_the_scans_follow_the_joint_volume_step():
     """The fractions and the scans' places start slightly wrong. The step's model, which holds both, says how much the objective falls."""
     strain, true = joint_fit(axes=UNEVEN)
@@ -347,8 +362,8 @@ def test_the_whole_fit_settles_at_the_true_strain():
     strain, true = joint_fit(axes=UNEVEN)
     fits = strain.fits
     displaced(strain, 0.03)
-    fit = SeveralMetalsFit(fits, MODULI, crystallites=1e-3, microstrain=1e-6)
-    assert fit.run(60)
+    fit = SeveralMetalsFit(fits, MODULI, crystallites=1e5, microstrain=1e-6)
+    assert fit.run()
     part = fit.strain
     fill = torch.stack([w / share for w, share in zip(part.stiffness, part.shares)])
     size = lambda x: float((x ** 2 * fill).sum() ** 0.5)

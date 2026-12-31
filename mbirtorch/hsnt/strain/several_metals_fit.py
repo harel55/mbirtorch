@@ -20,11 +20,9 @@ from .outline import OutlineMask
 from .settled import Settled
 from .scatter_term import ScatterTerm
 from .several_metals import JointPlacement, JointPulse, JointStrain, JointVolume, gain_step
-from .strain_fit import (CRYSTALLITES, FAMILIES_EVERY, GLOBAL_DAMPING, GLOBALS_EVERY, MICROSTRAIN, PLACES_EVERY, PLACES_FROM, PULSE_EVERY, REST_ITERATIONS, SEARCH_PAUSE,
+from .strain_fit import (CRYSTALLITES, FAMILIES_EVERY, GLOBAL_DAMPING, GLOBALS_EVERY, ITERATIONS, MICROSTRAIN, PLACES_EVERY, PLACES_FROM, PULSE_EVERY, REST_ITERATIONS, SEARCH_PAUSE,
                          SMOOTH_SD, STRAIN_FROM, STRAIN_ITERS, TEXTURE_EVERY)
 
-ITERATIONS = 200            # the most iterations of a fit. A fit that needs more has not settled, and run() says so
-LEFT_SHARE = 0.02           # the fit ends once the strain has less than about this share of its own size to go
 
 
 class SeveralMetalsFit:
@@ -121,7 +119,7 @@ class SeveralMetalsFit:
             took('places')
         move = float((self._state() - old.to(strain.held.device)).double().pow(2).sum() / strain.count) ** 0.5
         self.settled.after(move, placed)
-        done = self.outline.widths is not None and self.settled.at_rest() and self.settled.left() < LEFT_SHARE * self.settled.size() and (self.light is None or self.light.settled())
+        done = self.outline.widths is not None and self.settled.finished() and (self.light is None or self.light.settled())
         self._settled_for = self._settled_for + 1 if done else 0
         self.rows.append(dict(it=it, move=move, left=self.settled.left(), seconds=seconds, data_loss=strain.data_loss(), microstrain=[p.microstrain for p in strain.parts],
                               crystallites=[p.crystallites.size for p in strain.parts], lattice=[float(tf.fit.g[tf.fit.M.slices[0]['a']]) for tf in self.fits],

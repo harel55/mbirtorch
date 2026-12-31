@@ -8,7 +8,7 @@ import torch
 
 from mbirtorch.hsnt.strain import compiled_fit
 from mbirtorch.hsnt.strain.outline import EXCESS, OutlineMask, ring_widths, rings
-from mbirtorch.hsnt.strain.settled import END_SHARE, REST_DEG, REST_SHARE, Settled
+from mbirtorch.hsnt.strain.settled import COPY_EVERY, LEFT_SHARE, REST_DEG, SPAN, Settled
 from test_hsnt_volume import DEV, N, scene
 
 SD = 1e-3
@@ -35,12 +35,32 @@ class Places:
 def test_the_strain_must_be_at_rest():
     s = Settled(strain_of_size(SD), latest=100)
     assert s.size() == pytest.approx(SD, rel=0.05)
-    for share, rest, end in ((0.2, False, False), (0.02, False, False), (0.02, True, False), (0.001, True, False), (0.001, True, True)):
+    for share, rest in ((0.2, False), (0.02, False), (0.02, True), (0.001, True)):
         s.after(share * SD)
-        assert (s.at_rest(), s.finished()) == (rest, end) or len(s.moves) < 3
-    assert REST_SHARE > 0.02 > END_SHARE > 0.001
+        assert s.at_rest() == rest
+    assert not s.finished()                              # the strain's net change is not known yet
     s.after(0.0)                                         # a refused step is no sign of rest
     assert not s.at_rest() and not s.finished()
+
+
+@pytest.mark.parametrize('rate', [0.95, 0.9])
+def test_left_tells_how_far_the_strain_has_to_go(rate):
+    """The strain goes to its end by steps that shrink by rate, and each iteration also throws it to and fro by much more."""
+    strain = strain_of_size(SD)
+    s, end = Settled(strain, latest=1000), strain.tf.E.clone()
+    make = torch.Generator().manual_seed(1)
+    way, unrest = torch.randn(end.shape, generator=make, dtype=end.dtype), torch.randn(end.shape, generator=make, dtype=end.dtype)
+    ended = None
+    for it in range(1, 151):
+        far = 0.3 * SD * rate ** it
+        strain.tf.E = end + far * way + 0.002 * SD * (-1) ** it * unrest
+        s.after(0.004 * SD)
+        if it > 2 * SPAN and it % COPY_EVERY == 0 and far > 0.01 * SD:
+            assert s.left() == pytest.approx(far, rel=0.3)
+        if s.finished():
+            ended = far
+            break
+    assert ended is not None and ended < 1.5 * LEFT_SHARE * SD
 
 
 def test_the_scans_and_chips_must_be_at_rest():

@@ -10,10 +10,12 @@ import torch
 from scipy.spatial.transform import Rotation
 
 STEPS = 3                 # the strain's last steps that count
-REST_SHARE = 0.03         # at rest: their median is below this share of the strain's own size ...
-END_SHARE = 0.0075        # ... and below this one, the fit can end
+REST_SHARE = 0.03         # at rest: their median is below this share of the strain's own size
+LEFT_SHARE = 0.02         # the fit can end once the strain has less than about this share of its own size to go (left)
 REST_DEG, REST_PX = 0.05, 0.03      # no scan and no chip may have moved by more than this between the last two placement steps
-RATE_STEPS = 8            # the strain's last steps from which left() takes how fast they shrink
+SPAN, COPY_EVERY = 10, 5  # left() compares net changes over this many iterations, and it does so every COPY_EVERY iterations
+MOST_RATE = 0.8           # the largest ratio of two such changes that left() goes on with. Near the end, both are the same small unrest
+COPY_UNIT = 1e3           # the strain's copies in half precision hold the strain times this
 LATEST = 20               # a fit that is not at rest after this many iterations is taken as it is
 
 
@@ -33,26 +35,44 @@ class Settled:
     def __init__(self, strain, placement=None, latest=LATEST):
         self.strain, self.placement, self.latest = strain, placement, latest
         self.moves, self.places = [], []
+        self.changes = {}
+        self.copies, self.net = {}, []           # the strain some iterations ago, and its net changes over SPAN iterations (those of the last two spans)
 
     def after(self, move, placed=False):
         """Records an iteration. move is the strain's RMS change over the whole iteration, and placed says whether the placement took a step."""
         self.moves.append(float(move))
         if placed and self.placement is not None:
             self.places.append(self.placement.state())
+        it = len(self.moves)
+        if it % COPY_EVERY == 0:
+            if it - SPAN in self.copies:
+                self.changes[it] = self._change(self.copies.pop(it - SPAN))
+            self.copies[it] = [(COPY_UNIT * E).to(torch.float16).cpu() for E in self._strains()]
+            self.net = [self.changes[k] for k in (it - SPAN, it) if k in self.changes]
 
     def size(self):
         """Returns the size of the fit's strain: the root of the mean variance of its components over the metal."""
         squares = [E[c][held[c]].var() for E, held in ((part._parts(part.tf.E), part.held) for part in getattr(self.strain, 'parts', [self.strain])) for c in range(len(E))]
         return float(torch.stack(squares).nan_to_num().mean().sqrt())
 
+    def _strains(self):
+        return [part.tf.E for part in getattr(self.strain, 'parts', [self.strain])]
+
+    def _change(self, old):
+        """Returns the RMS change of the strain over the metal since the copy old."""
+        parts = getattr(self.strain, 'parts', [self.strain])
+        squares = [(new[c] - was[c])[held[c]].double().pow(2).mean() for new, was, held in
+                   ((part._parts(part.tf.E), part._parts(one.to(part.tf.E.device).to(part.tf.E.dtype) / COPY_UNIT), part.held) for part, one in zip(parts, old)) for c in range(len(new))]
+        return float(torch.stack(squares).nan_to_num().mean().sqrt())
+
     def left(self):
-        """Returns about how far the strain still has to go (an RMS), if its steps keep shrinking as the last ones did and all go the same way. Steps that go up and
-        down leave less. It returns infinity while the steps do not shrink and before there are enough of them."""
-        last = np.array(self.moves[-RATE_STEPS:])
-        if len(last) < RATE_STEPS or not last.min() > 0:
+        """Returns about how far the strain still has to go (an RMS). It compares the strain's net changes over the last two spans of SPAN iterations and goes on with
+        their ratio. Single steps do not tell this, because most of them go up and down. It returns infinity before there are two spans."""
+        if len(self.net) < 2:
             return np.inf
-        rate = float(np.exp(np.polyfit(np.arange(len(last)), np.log(last), 1)[0]))
-        return float(np.median(last[-STEPS:])) * rate / (1 - rate) if rate < 1 else np.inf
+        before, now = self.net[-2:]
+        rate = min(now / before, MOST_RATE) if before > 0 else MOST_RATE
+        return now * rate / (1 - rate)
 
     def displaced(self):
         """Returns the largest turn (degrees) and the largest shift (voxels or detector pixels) of the scans and chips between the last two placement
@@ -85,4 +105,4 @@ class Settled:
 
     def finished(self):
         """Returns whether the strain has stopped to change in a way that matters. The fit can then end."""
-        return self._below(END_SHARE)
+        return self._below(REST_SHARE) and self.left() < LEFT_SHARE * self.size()

@@ -11,6 +11,7 @@ be calibrated before.
     strain = fit.strain.centred()"""
 import math
 import time
+import warnings
 
 import torch
 
@@ -25,7 +26,7 @@ from .scatter_term import ScatterTerm
 from .settled import Settled
 from .volume import VolumeStep
 
-ITERATIONS = 60             # the most iterations of a fit
+ITERATIONS = 200            # the most iterations of a fit. A fit that needs more has not settled, and run() says so
 SMOOTH_SD = 3e-4            # the scale of the strain's smoothness prior (BalancedStrain)
 MICROSTRAIN = 850e-6        # the metal's own spread of strain at the start
 CRYSTALLITES = 4000.0       # the size of the metal's crystallites at the start (angstrom)
@@ -143,7 +144,7 @@ class StrainFit:
         self.settled.after(move, placed)
         done = self.outline.widths is not None and self.settled.finished() and (self.light is None or self.light.settled())
         self._settled_for = self._settled_for + 1 if done else 0
-        self.rows.append(dict(it=it, move=move, seconds=seconds, data_loss=float(tf.data_loss()), **self.pulse.values(),
+        self.rows.append(dict(it=it, move=move, left=self.settled.left(), seconds=seconds, data_loss=float(tf.data_loss()), **self.pulse.values(),
                               distances=None if self.light is None else self.light.added.distances()))
         return self.rows[-1]
 
@@ -158,4 +159,6 @@ class StrainFit:
                 raise FloatingPointError(f"the data loss of iteration {row['it']} is not a number")
             if self._settled_for >= REST_ITERATIONS:
                 return True
+        warnings.warn(f'The strain fit ends after {iterations} iterations although it has not settled. Its strain still moves by {self.rows[-1]["move"]:.1e} in one iteration. '
+                      'Allow more iterations.')
         return False
