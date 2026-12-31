@@ -23,7 +23,8 @@ import torch
 from . import compiled_fit
 from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVED,
                               BalancedStrain, parabola_minimum)
-from .model import LEGENDRE_DEGREE, FitB, Hybrid2
+from .geometry import directions_from_weights
+from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2
 from .nvrtc_balance import FastBalance
 from .nvrtc_spectra import band_slopes
 from .nvrtc_trace import join_groups
@@ -33,22 +34,28 @@ from .tomo import TomoFit
 from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
+TEXTURE_MODEL = 'cubic468'    # the texture's degrees that the compiled passes take
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
 RIDGE = 1e-6               # the ridge of the spectra's curvature, as a share of its diagonal. It exceeds the rounding of sums in single precision
 INFORMATION = 1e-12        # a parameter whose curvature is below this share of the largest one stays
 
 
-def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, **options):
+def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, texture=None, **options):
     """Returns one TomoFit for each metal of tf, a TomoFit of several metals. Each keeps its metal's volume fractions and spectrum, and all keep the same data,
-    projector and pulse. The strain starts at zero. smooth_degree and rebin are those that tf's model was made with. options go to each TomoFit."""
+    projector and pulse. The strain starts at zero. smooth_degree and rebin are those that tf's model was made with. texture holds the options of
+    TomoFit.set_texture_voxels. Every metal then has a texture in every voxel, which starts as a random powder, and TomoFit.texture_step moves it. None leaves the
+    texture out. options go to each TomoFit."""
     fit, M = tf.fit, tf.fit.M
     out = []
     for r in range(M.R):
         m, of = M.mats[r], M.slices[r]
-        one = Hybrid2(M.lam.cpu().numpy(), M.d.cpu().numpy(), [(m['lattice'], m['a_range'])], smooth_degree=smooth_degree, n_contam=0, device=fit.device, dtype=M.dt, rebin=rebin)
+        one = Hybrid2(M.lam.cpu().numpy(), M.d.cpu().numpy(), [(m['lattice'], m['a_range'])], smooth_degree=smooth_degree, n_contam=0, device=fit.device, dtype=M.dt, rebin=rebin,
+                      **({} if texture is None else dict(shape_model=TEXTURE_MODEL, texture_basis=TEXTURE_COEFFS[TEXTURE_MODEL])))
         g = torch.zeros(one.n_global, dtype=torch.float64, device=fit.device)
         into = one.slices[0]
         for name, place in of.items():
+            if name == 'x':                                    # the texture of tf's model does not go to the parts
+                continue
             a, b = (place, into[name]) if isinstance(place, int) else (slice(*place), slice(*into[name]))
             g[b], one.lb[b], one.ub[b] = fit.g[a], M.lb[a], M.ub[a]
         a, b = slice(*M.res_sl), slice(*one.res_sl)
@@ -60,14 +67,20 @@ def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, **options):
             one.nb_shape = [shape[r]]
         own = FitB(one, fit._T, g, fit.W[:, r:r + 1].clone(), torch.zeros(0, one.K, device=fit.device, dtype=M.dt), eps=torch.zeros_like(fit.W[:, r:r + 1]), chunk=fit.chunk, inflation=fit.inflation)
         own.ray_weight, own.ray_dose, own.group = fit.ray_weight, fit.ray_dose, fit.group
+        weights = tf.w_ray[::tf.proj.rays_per_view]
+        if texture is not None:
+            one.view_dirs = directions_from_weights(weights.cpu().numpy())
+            own.ray_view = torch.arange(len(weights), device=fit.device).repeat_interleave(tf.proj.rays_per_view)
         anchor = getattr(fit, 'scale_anchor', None)
         if anchor is not None:
             own.scale_anchor = anchor[0], anchor[1][r:r + 1].clone(), anchor[2]
         prior = getattr(fit, 'height_prior', None)
         if prior is not None and r in prior['targets']:
             own.height_prior = dict(targets={0: prior['targets'][r]}, sd=prior['sd'])
-        part = TomoFit(own, tf.proj, tf.V[..., r:r + 1].clone(), torch.zeros(*tf.V.shape[:3], 1, 6, device=tf.V.device, dtype=tf.V.dtype), weights=tf.w_ray[::tf.proj.rays_per_view],
+        part = TomoFit(own, tf.proj, tf.V[..., r:r + 1].clone(), torch.zeros(*tf.V.shape[:3], 1, 6, device=tf.V.device, dtype=tf.V.dtype), weights=weights,
                        elastic=[tf.elastic[r]], **options)
+        if texture is not None:
+            part.set_texture_voxels(**texture)
         out.append(part)
     return out
 
@@ -90,8 +103,6 @@ def link(fits):
 def _join_rays(fits, projectors):
     """Makes the new projectors of the fits' metals join the same point rays to a ray (nvrtc_trace.join_groups)."""
     join_groups(projectors, [float(tf.fit.M.spectra(tf.fit.g)[0].mean()) for tf in fits])
-
-
 
 
 def _shear(nu):

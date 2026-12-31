@@ -6,11 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-from mbirtorch.hsnt.strain.model import FitB, Hybrid2
+from mbirtorch.hsnt.strain.geometry import directions_from_weights
+from mbirtorch.hsnt.strain.model import TEXTURE_COEFFS, FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
-from mbirtorch.hsnt.strain.several_metals import JointPulse, JointStrain, JointVolume, link
+from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPulse, JointStrain, JointVolume, link
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -121,14 +122,15 @@ def cored_ball(outer, inner):
     return torch.stack([mean((r2 < outer ** 2) & (r2 >= inner ** 2)), mean(r2 < inner ** 2)], -1)
 
 
-def joint_fit(smooth_sd=3e-4):
+def joint_fit(smooth_sd=3e-4, texture=False):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
-    zero."""
+    zero. With texture, each metal has a texture in every voxel, which starts as a random powder."""
     V = cored_ball(0.36 * N, 0.2 * N)
     lam = np.linspace(1.9, 4.5, 160)
     fits = []
     for r, (lattice, a) in enumerate(METALS):
-        M = Hybrid2(lam, np.full_like(lam, 1e6), [(lattice, (a * 0.99, a * 1.01))], n_contam=0, device='cuda')
+        M = Hybrid2(lam, np.full_like(lam, 1e6), [(lattice, (a * 0.99, a * 1.01))], n_contam=0, device='cuda',
+                    **(dict(shape_model=TEXTURE_MODEL, texture_basis=TEXTURE_COEFFS[TEXTURE_MODEL]) if texture else {}))
         M.set_dec(0, np.ones(len(M.mats[0]['ns'])), np.zeros(len(M.mats[0]['ns'])))
         g, sl = torch.zeros(M.n_global, dtype=torch.float64, device='cuda'), M.slices[0]
         g[sl['a']] = a; g[sl['h'][0]:sl['h'][1]] = 0.2; g[sl['c'][0]] = 0.1
@@ -137,6 +139,10 @@ def joint_fit(smooth_sd=3e-4):
         P = sum(base.counts)
         fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 1, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 1, device='cuda'), chunk=4096)
         tf = TomoFit(fit, base, V[..., r:r + 1].clone(), torch.zeros(N, N, N, 1, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=[(MODULI[r], RATIOS[r])])
+        if texture:
+            weights = base.strain_weights()
+            M.view_dirs, fit.ray_view = directions_from_weights(weights), torch.arange(len(weights), device='cuda').repeat_interleave(base.rays_per_view)
+            tf.set_texture_voxels()
         tf.set_transmission_average(2)
         tf.proj = FastTraced(tf.proj, cut=V[..., r])
         tf.edge_spread = tf.edge_skew = True
@@ -190,6 +196,32 @@ def test_the_joint_steps_find_both_metals_strains():
         errors.append(size(strain._state() - true) / size(true))
     assert strain.data_loss() < 0.02 * first
     assert all(b < a for a, b in zip(errors, errors[1:])) and errors[-1] < 0.4
+
+
+def test_the_texture_step_of_a_metal_sees_the_other_metal():
+    strain, _ = joint_fit(texture=True)
+    fits = strain.fits
+    true = [0.2 * torch.randn(1, 1, 1, *tf.Tx.shape[3:], generator=torch.Generator('cuda').manual_seed(r), device='cuda').expand(tf.Tx.shape).clone() for r, tf in enumerate(fits)]
+    powder = [tf.Tx for tf in fits]
+    for tf, X in zip(fits, true):
+        tf.Tx = X; tf.sync()
+    T = fits[0].fast.model(torch.arange(len(fits[0].fit._T), device='cuda', dtype=torch.int32))
+    for tf, X in zip(fits, powder):
+        tf.fit.T = T; tf.Tx = X; tf.sync()
+    for r, tf in enumerate(fits):                                                             # the gradient against differences of the loss along one direction
+        gradient = tf._texture_system()[0]
+
+        def loss(t):
+            tf.Tx = powder[r] + t * true[r]; tf.sync()
+            return strain.data_loss()
+        slope = (loss(0.05) - loss(-0.05)) / 0.1
+        tf.Tx = powder[r]; tf.sync()
+        assert abs(float((gradient * true[r]).sum()) / slope - 1) < 0.02
+    first = strain.data_loss()
+    for _ in range(4):
+        for tf in fits:
+            assert tf.texture_step() < 0
+    assert strain.data_loss() < 0.1 * first
 
 
 def test_the_spectra_and_the_rays_share_what_differences_give():
