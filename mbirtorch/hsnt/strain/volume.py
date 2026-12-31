@@ -32,26 +32,26 @@ LINE_SHRINK = 0.5       # the line search: the factor between the tried step len
 ENOUGH = 0.25           # ... it stops at a trial that lowers the objective by at least this share of what the model says
 GOOD = 0.75             # ... and above this share the next step starts from a longer trial
 LEVEL_CHANGE = 1e-3     # another volume fraction of a full voxel is tried when it differs by more than this share
+GIVE_BACK = 0.5         # ... and it may take back this share of what the last volume step won
 ROUNDING = 1e-7         # ... and it ends where the model promises less than this share of the objective
 
 
-def choose_levels(steps, loss):
+def choose_levels(steps, loss, won):
     """Chooses the volume fraction that counts as a full voxel (TomoFit.full_voxel) for the fit of each of the VolumeSteps steps. loss() puts the present levels
-    into the fits' projectors and returns the data loss. A level is replaced only by one with a lower loss. The median of the fractions alone would not do: where
-    most voxels of a metal lie at its surface, it moves with every step, and the loss rises."""
-    best = None
+    into the fits' projectors and returns the data loss, and won is the decrease of the last volume step. The fractions have adapted to the present level, so even
+    a better one raises the loss at first. A new level may therefore take back the share GIVE_BACK of won. Without this bound, the loss would rise from step to step
+    where most voxels of a metal lie at its surface, because their median moves with every step."""
+    most = None
     for step in steps:
         tf = step.tf
-        tf.full_voxel = full_fraction(tf)
+        held = tf.full_voxel = full_fraction(tf)
+        found = []
         for level in step.other_levels():
-            held = tf.full_voxel
-            best = loss() if best is None else best
+            if most is None:
+                most = loss() + GIVE_BACK * max(won, 0.0)
             tf.full_voxel = level
-            now = loss()
-            if now < best:
-                best = now
-            else:
-                tf.full_voxel = held
+            found.append((loss(), float(level), level))
+        tf.full_voxel = min(found)[2] if found and min(found)[0] < most else held
 
 
 class VolumeStep:
@@ -182,7 +182,7 @@ class VolumeStep:
         tf, fit, strain, place = self.tf, self.tf.fit, self.strain, self.placement
         V = tf.V
         v = V[..., 0]
-        choose_levels([self], self._loss_here)
+        choose_levels([self], self._loss_here, self.last.get('decrease', 0.0))
         surface = self._surface(V)
         full, near = surface
         self._use(self.projector(V, surface))

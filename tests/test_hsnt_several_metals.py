@@ -444,7 +444,7 @@ def test_a_metal_with_few_full_voxels_does_not_make_the_loss_rise():
     with pytest.warns(UserWarning, match='has not settled'):
         fit.run(12)
     loss = [row['data_loss'] for row in fit.rows]
-    assert all(b < 1.05 * a for a, b in zip(loss[1:], loss[2:])) and loss[-1] < 0.05 * loss[1]
+    assert all(b < 1.05 * a for a, b in zip(loss[1:], loss[2:])) and loss[-1] < 0.1 * loss[1]
     assert fit.rows[-1]['crystallites'] == [None, None]
     fill = torch.stack([w / share for w, share in zip(fit.strain.stiffness, fit.strain.shares)])
     size = lambda x: float((x ** 2 * fill).sum() ** 0.5)

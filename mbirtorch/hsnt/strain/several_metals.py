@@ -560,7 +560,7 @@ class JointVolume(VolumeStep):
         volumes = [tf.V for tf in fits]
         v = torch.stack([V[..., 0] for V in volumes])
         dt = v.dtype
-        choose_levels(steps, self._loss_here)
+        choose_levels(steps, self._loss_here, self.last.get('decrease', 0.0))
         surfaces = [step._surface(V) for step, V in zip(steps, volumes)]
         self._use_all([step.projector(V, of) for step, V, of in zip(steps, volumes, surfaces)])
         full = torch.tensor([float(s[0]) for s in surfaces], device=v.device, dtype=dt)[:, None, None, None]
