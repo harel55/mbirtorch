@@ -1050,6 +1050,7 @@ class FastTraced(RayTraced):
                 W = nvrtc.compiled(WALK, ('walk',), Q=q, MODE=mode, SPECIAL=int(count > 0), GROUP=int(self.group_paths), **self._defines(s))
                 views = self._views[s]
                 for v0, v1 in self._launches(views, most) if view is None else [(view, view + 1)]:
+                    vol = table = more = None                       # the memory of the last views' volumes is free for the next ones
                     vol, table, more = one or volumes(first[s] + v0, first[s] + v1)
                     W.launch('walk', (-(-lay.pixels // lay.units), v1 - v0, 1), (THREADS, 1, 1), wide[v0:v1], slim[v0:v1], place, vol,
                              ctypes.c_longlong(0 if one else size), planes, exact, table, more, count, None if codes is None else codes[v0 * lay.pixels * lay.words:],
