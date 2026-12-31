@@ -72,6 +72,11 @@ class VolumeStep:
 
     def _use(self, proj, planes_of=None):
         """Gives the fit the projector proj. planes_of, the OffsetRays of another projector, lends its planes' directions."""
+        self._take(proj, planes_of)
+        self._refresh()
+
+    def _take(self, proj, planes_of=None):
+        """Does what _use does, without the new projections."""
         self.tf.proj = proj
         if planes_of is not None:
             proj.hold_planes(planes_of.proj)
@@ -79,7 +84,6 @@ class VolumeStep:
         if planes_of is not None:
             for c, moved in rays.moved.items():
                 moved.hold_planes(planes_of.moved[c])
-        self._refresh()
 
     def _refresh(self):
         tf = self.tf

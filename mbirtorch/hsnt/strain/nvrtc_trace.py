@@ -26,6 +26,7 @@ VIEW_VOLUME_SHARE = 1 / 16      # combined_fwd and moments: the share of the GPU
 COARSEN_BYTES = 2 ** 28         # coarse: about how much memory the grouping of its point rays takes at once
 NUMBER_BYTES = 8                # the size of a double precision number and of a long integer
 LEAST_EXTENT = 1e-20            # the least extent of a segment along a plane's normal that the kernels divide by, in voxels
+SUMS_BYTES = 2 ** 28             # the memory of the paths of several metals while their point rays are sorted, at most
 MOST_PLANES = 2 ** 23 - 3       # the marks that a single precision number that is not a number can hold
 SHADOW_ROOM = 1e-3              # the room around a voxel's shadow on the detector, in distances between point rays
 FAR = 1e30                      # a ray parameter past every volume
@@ -530,9 +531,10 @@ extern "C" __global__ void mark(const int* where, wide_uint* vol, int count)
     if (at < count) vol[where[at]] = BASE + 1 + at;
 }
 
-// planes (count, 4) holds the unit normals and the offsets. Without a volume (vol), a path is the ray's length in the box.
+// planes (count, 4) holds the unit normals and the offsets. Without a volume (vol), a path is the ray's length in the box. For the metals of one sample, one launch per
+// metal adds its paths times weight to sums (views, pixels, POINT_RAYS), and the launch with finish sorts by them. sums is null for one metal.
 extern "C" __global__ void sort(const double* wides, const float* slims, const double* place, const wide_uint* vol, const double* planes, uint* codes,
-                                int pixels, int lo0, int lo1, int lo2, int hi0, int hi1, int hi2, int b1, int b2, double half)
+                                int pixels, int lo0, int lo1, int lo2, int hi0, int hi1, int hi2, int b1, int b2, double half, double* sums, double weight, int finish)
 {
     __shared__ long long key[UNITS * POINT_RAYS];
     __shared__ int code[UNITS * POINT_RAYS];
@@ -591,10 +593,12 @@ extern "C" __global__ void sort(const double* wides, const float* slims, const d
                 }
             }
         }
+        if (sums && unit < pixels) total = sums[((long long)view * pixels + unit) * POINT_RAYS + in] += weight * total;
         // Equal paths keep the package's order of the point rays: ray after ray, and row after row within a ray.
         const int order = ((r / CELL * CELLS + c / CELL) * CELL + r % CELL) * CELL + c % CELL;
         key[own * POINT_RAYS + in] = (long long)rint(total / TIE) * POINT_RAYS + order;
     }
+    if (!finish) return;
     __syncthreads();
     EACH(pass, PASSES) {
         const int k = pass * THREADS + id, own = PASSES > 1 ? 0 : k / POINT_RAYS, in = PASSES > 1 ? k : k % POINT_RAYS;
@@ -654,6 +658,31 @@ class _Layout:
                     WORDS=self.words, UNITS=self.units, PASSES=self.passes, THREADS=THREADS, POINT_ROWS=len(self.place), WIDE=WIDE, SLIM=SLIM,
                     FAR=repr(FAR), STRIP_LEAST=repr(STRIP_MIN), SPAN_MIN=repr(STRIP_SPAN_MIN), LEAST_EXTENT=repr(LEAST_EXTENT), TIE=repr(PATH_TIE),
                     STEP=f'{self.step!r}f', HALF_STEP=repr(0.5 * self.step), STEEP_CUT=repr(STEEP_CUT), EDGE=repr(EDGE_TOL), NEAR_PLANE=repr(NEARLY), IN_DOUBT=repr(DOUBT))
+
+
+class JoinedGroups:
+    """The groups of point rays that the projectors of one sample's metals share (join_groups)."""
+
+    def __init__(self, projectors, weights):
+        self.metals = [(p._copy(_leader=None, _tangent=False), float(w)) for p, w in zip(projectors, weights)]      # copies, so that no projector leads back to itself
+        self._groups, self._geometry = {}, {}
+
+    def _entry(self, s, device):
+        """Finds the groups of series s when they are missing or when the geometry changed."""
+        first = self.metals[0][0]
+        geo = first._series_geometry(s)
+        if s not in self._groups or self._geometry.get(s) != geo:
+            self._groups[s], self._geometry[s] = first._sort(s, _one_name(device), self.metals), geo
+
+
+def join_groups(projectors, weights):
+    """Makes the FastTraced projectors of one sample's metals join the same point rays to a ray. Call it before their first projection. weights holds what a length of
+    each metal takes out of the beam. A ray's transmission is the product of what the metals transmit, so its paths in the metals must belong to the same point rays.
+    Each metal's own groups would join the point rays with a short path in one metal to those with a short path in another."""
+    if projectors[0].group_paths:
+        shared = JoinedGroups(projectors, weights)
+        for p in projectors:
+            p._leader = shared
 
 
 class FastTraced(RayTraced):
@@ -911,13 +940,27 @@ class FastTraced(RayTraced):
             self._groups[s] = self._sort(s, device)             # a new tensor, since others may hold the old one
             self._group_geometry[s] = geo
 
-    def _sort(self, s, device):
-        """Returns each point ray's ray within its pixel, for series s, by the point rays' paths through the material. The numbers are packed into words."""
+    def _sort(self, s, device, metals=None):
+        """Returns each point ray's ray within its pixel, for series s, by the point rays' paths through the material. The numbers are packed into words. metals
+        lists the projectors of a sample's metals with a weight for each, and the paths are then the weighted sums of all metals' paths."""
         lay, views = self._layout_, self._views[s]
-        lo, hi = self._box()
         wide, slim, _, _, place = self._series_tables(s, device)
         K = nvrtc.compiled(SORT, ('fill', 'mark', 'sort'), Q=1, **self._defines(s))
         out = torch.empty(views * lay.pixels * lay.words, dtype=torch.int32, device=device)
+        metals = [(self, 1.0)] if metals is None else metals
+        bodies = [one._sort_volume(K, device) for one, _ in metals]
+        most = None if len(metals) == 1 else max(1, SUMS_BYTES // (8 * lay.pixels * lay.point_rays))
+        for v0, v1 in self._launches(views, most):
+            sums = None if len(metals) == 1 else torch.zeros((v1 - v0) * lay.pixels * lay.point_rays, dtype=torch.float64, device=device)
+            for m, ((_, weight), (vol, planes, lo, hi, shape)) in enumerate(zip(metals, bodies)):
+                K.launch('sort', (-(-lay.pixels // lay.units), v1 - v0, 1), (THREADS, 1, 1), wide[v0:v1], slim[v0:v1], place, vol, planes,
+                         out[v0 * lay.pixels * lay.words:], lay.pixels, *lo, *hi, shape[1], shape[2], ctypes.c_double(0.5 * lay.step), sums, ctypes.c_double(weight),
+                         int(m == len(metals) - 1))
+        return out
+
+    def _sort_volume(self, K, device):
+        """Returns what the kernel sort reads of this projector's cut: the volume, the planes, the box's first and last voxels and the padded box's sides."""
+        lo, hi = self._box()
         vol = planes = None
         shape = self._shape()
         if self.cut is not None:
@@ -934,10 +977,7 @@ class FastTraced(RayTraced):
             cut = self.cut.reshape(-1).to(device, torch.float64).contiguous()
             K.launch('fill', (-(-size // THREADS), 1, 1), (THREADS, 1, 1), cut, vol, n, *lo, *shape)
             K.launch('mark', (-(-len(where) // THREADS), 1, 1), (THREADS, 1, 1), where, vol, len(where))
-        for v0, v1 in self._launches(views):
-            K.launch('sort', (-(-lay.pixels // lay.units), v1 - v0, 1), (THREADS, 1, 1), wide[v0:v1], slim[v0:v1], place, vol, planes,
-                     out[v0 * lay.pixels * lay.words:], lay.pixels, *lo, *hi, shape[1], shape[2], ctypes.c_double(0.5 * lay.step))
-        return out
+        return vol, planes, lo, hi, shape
 
     def _codes(self, s, device):
         """Returns the packed numbers of the rays that series s's point rays join, or None when neighbouring point rays join."""

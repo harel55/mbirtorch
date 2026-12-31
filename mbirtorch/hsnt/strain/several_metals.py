@@ -26,6 +26,7 @@ from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, L
 from .model import LEGENDRE_DEGREE, FitB, Hybrid2
 from .nvrtc_balance import FastBalance
 from .nvrtc_spectra import band_slopes
+from .nvrtc_trace import join_groups
 from .offset_grid import VolumeSlopes
 from .pulse import DAMPING, LEAST_DAMPING, MORE_DAMPING, PULSE, SETTLED, SPREAD_UNIT, TRIES, PulseStep, bounded_step
 from .tomo import TomoFit
@@ -81,6 +82,14 @@ def link(fits):
         tf.fast.others = [other.fast for other in fits if other is not tf]
         M, pulse = tf.fit.M, slice(*tf.fit.M.res_sl)
         M.lb[pulse] = M.ub[pulse] = tf.fit.g[pulse]
+    _join_rays(fits, [tf.proj for tf in fits])
+    for tf in fits:
+        tf.sync()
+
+
+def _join_rays(fits, projectors):
+    """Makes the new projectors of the fits' metals join the same point rays to a ray (nvrtc_trace.join_groups)."""
+    join_groups(projectors, [float(tf.fit.M.spectra(tf.fit.g)[0].mean()) for tf in fits])
 
 
 
@@ -426,8 +435,11 @@ class JointVolume(VolumeStep):
         return out
 
     def _use_all(self, projectors, planes_of=None):
+        _join_rays(self.fits, projectors)
         for r, (step, proj) in enumerate(zip(self.steps, projectors)):
-            step._use(proj, None if planes_of is None else planes_of[r])
+            step._take(proj, None if planes_of is None else planes_of[r])
+        for step in self.steps:                     # the first projection takes the planes of all metals
+            step._refresh()
 
     def _put(self, state, block):
         volumes, projectors, rays, followers = state

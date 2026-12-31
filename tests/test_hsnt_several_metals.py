@@ -8,7 +8,7 @@ import torch
 
 from mbirtorch.hsnt.strain.model import FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
-from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
+from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
 from mbirtorch.hsnt.strain.several_metals import JointPulse, JointStrain, JointVolume, link
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
@@ -91,6 +91,26 @@ ANGLES = np.linspace(0, np.pi, 12, endpoint=False)
 MOUNTS = [((0, 1, 2), (1, 1, 1), (0.3, -0.2, 0.25), (1.0, -0.7, 0.5)), ((1, 2, 0), (1, 1, 1), (0.0, 0.4, -0.3), (1.5, -1.0, 0.5)),
           ((2, 0, 1), (1, 1, 1), (0.2, 0.1, 0.0), (-1.0, 0.5, 0.8))]
 MODULI, RATIOS = [210e9, 140e9], [0.29, 0.34]
+
+
+def test_the_metals_rays_join_the_same_point_rays():
+    """A round plug fills the bore of a block. A ray along the plug is in one metal or in the other, so its paths add up to the block's height."""
+    side, height, radius, fine = 24, 14, 6.3, 16
+    u = (torch.arange(side * fine, dtype=torch.float64) + 0.5) / fine - 0.5 - (side - 1) / 2
+    inside = ((u[:, None] - 0.2) ** 2 + (u[None, :] + 0.3) ** 2 < radius ** 2).double()
+    share = inside.reshape(side, fine, side, fine).mean((1, 3)).cuda()
+    fills = [torch.zeros(side, side, side, device='cuda') for _ in range(2)]
+    low, high = (side - height) // 2, (side + height) // 2
+    fills[0][:, :, low:high], fills[1][:, :, low:high] = (1 - share)[..., None].float(), share[..., None].float()
+    base = DetectorSubRays(side, [(((0, 1, 2), (1, 1, 1), (0.0, 0.0, 0.0), (0.0, 90.0, 0.0)), np.zeros(1))], 1, [0.0], False, 2, sub_rays=True)
+    projectors = [FastTraced(base, points=4, group_paths=True, cut=x) for x in fills]
+    paths = lambda: torch.stack([p.with_q(1).fwd(x[..., None].contiguous())[:, 0] for p, x in zip(projectors, fills)], 1)
+    middle = lambda w: w[(w > 0.5).all(1)]                                                  # the rays with some of both metals
+    alone = middle(paths()).sum(1)
+    join_groups(projectors, [1.3, 0.8])
+    joined = middle(paths()).sum(1)
+    assert len(joined) > 20 and float((joined - height).abs().max()) < 0.03 * height         # the planes of the two metals differ a little at the ends
+    assert float((alone - height).abs().max()) > 5                                          # each metal's own groups pair rays that do not belong together
 
 
 def cored_ball(outer, inner):
