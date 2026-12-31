@@ -81,15 +81,11 @@ class FamilyStrain:
 
     def _rays(self, x):
         """Returns each ray's path times its mean of the unknowns x (rays, 1), in microstrain."""
-        for axis in (1, 2, 3):
-            x = x.repeat_interleave(CELL, axis)
-        return self.tf.proj.combined_fwd(self.tf.V[..., :1].float() * x.movedim(0, -1), self._coefficients())
+        return self.tf.proj.combined_fwd(x.movedim(0, -1).contiguous(), self._coefficients(), density=self.tf.V[..., 0].float(), block=CELL)
 
     def _back(self, y):
         """The transpose of _rays."""
-        z = (self.tf.V[..., :1].float() * self.tf.proj.combined_back(y.float(), self._coefficients())).movedim(-1, 0)
-        a, b, c = self.cells
-        return z.reshape(len(z), a, CELL, b, CELL, c, CELL).sum((2, 4, 6))
+        return self.tf.proj.combined_back(y.float(), self._coefficients(), density=self.tf.V[..., 0].float(), block=CELL).movedim(-1, 0).contiguous()
 
     def by_edge(self):
         """Returns the strain that every edge shows on every ray besides the fit's own strain (rays, edges), in the model's order of the edges."""

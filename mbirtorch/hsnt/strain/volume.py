@@ -153,6 +153,7 @@ class VolumeStep:
         block = compiled_fit.followers(tf, self._kept if self._age < self.curvature_every else None)
         self._kept, self._age = block.kept, 1 if block.fresh else self._age + 1
         F, G, data = block.system
+        block.system = None                                  # F and G go on in double precision, and nothing else reads these
         fit.remember_data_loss(data)
         before = data + tf._dens_prior_value(V) + block.penalty()
         F = F.double()
