@@ -73,32 +73,32 @@ __device__ __forceinline__ double block_sum(double value, double* room)
 #define SUM_TO(value, part) { __shared__ double room_[THREADS]; double s_ = block_sum(value, room_); if (!threadIdx.x) (part)[blockIdx.x] = s_; }
 
 // f = K z at the three faces of a voxel, and the diagonal d of K. c holds the stiffness of the cells and of the xy, yz and zx edges.
-// Returns false where no location with material touches the faces.
+// Its last part holds the cells' stiffness against a change of volume (LAM). Returns false where no location with material touches the faces.
 __device__ __forceinline__ bool stiffness_product(const float* z, const float* c, const Site& s, float* f, float* d)
 {
     const float mu = (float)(MU), lam = (float)(LAM), *cc = c + s.at;
-    float c0 = cc[0], cn[3], e0[3], em[3][2], any = c0;
-    for (int a = 0; a < 3; ++a) { cn[a] = cc[s.p[a]]; any += cn[a]; f[a] = 0; d[a] = 0; }
+    float c0 = cc[0], l0 = cc[4 * s.N], cn[3], ln[3], e0[3], em[3][2], any = c0;
+    for (int a = 0; a < 3; ++a) { cn[a] = cc[s.p[a]]; ln[a] = cc[4 * s.N + s.p[a]]; any += cn[a]; f[a] = 0; d[a] = 0; }
     for (int e = 0; e < 3; ++e) {
         const float* ce = cc + (1 + e) * s.N;
         e0[e] = ce[0]; em[e][0] = ce[s.m[first(e)]]; em[e][1] = ce[s.m[second(e)]];
         any += e0[e] + em[e][0] + em[e][1];
     }
     if (!(any > 0)) return false;
-    for (int a = 0; a < 3; ++a) d[a] = (2 * mu + lam) * (c0 + cn[a]);
+    for (int a = 0; a < 3; ++a) d[a] = 2 * mu * (c0 + cn[a]) + lam * (l0 + ln[a]);
     for (int e = 0; e < 3; ++e) { d[first(e)] += mu * (e0[e] + em[e][1]); d[second(e)] += mu * (e0[e] + em[e][0]); }
     if (!z) return true;
     const float *Z[3] = {z + s.at, z + s.N + s.at, z + 2 * s.N + s.at};
     if (c0 > 0) {
         float t[3];
         for (int a = 0; a < 3; ++a) t[a] = Z[a][0] - Z[a][s.m[a]];
-        float tr = lam * (t[0] + t[1] + t[2]);
-        for (int a = 0; a < 3; ++a) f[a] += c0 * (2 * mu * t[a] + tr);
+        float tr = l0 * lam * (t[0] + t[1] + t[2]);
+        for (int a = 0; a < 3; ++a) f[a] += c0 * 2 * mu * t[a] + tr;
     }
     for (int a = 0; a < 3; ++a) if (cn[a] > 0) {
         float own = 0, tr = 0;
         for (int b = 0; b < 3; ++b) { float t = Z[b][s.p[a]] - (a == b ? Z[b][0] : Z[b][s.p[a] + s.m[b]]); tr += t; if (a == b) own = t; }
-        f[a] -= cn[a] * (2 * mu * own + lam * tr);
+        f[a] -= cn[a] * 2 * mu * own + ln[a] * lam * tr;
     }
     for (int e = 0; e < 3; ++e) {
         int a = first(e), b = second(e);
@@ -259,9 +259,9 @@ extern "C" __global__ void coarsen(const float* c, float* out, int n, int m, flo
     idx M = (idx)m * m * m, N = (idx)n * n * n, at = (idx)blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= M) return;
     int q[3] = {(int)(at / m / m), (int)(at / m % m), (int)(at % m)};
-    for (int e = 0; e < 4; ++e) {
+    for (int e = 0; e < 5; ++e) {                                        // the last part belongs to the cells, as the first
         bool off[3] = {false, false, false};
-        if (e) { off[axis_of(first(e - 1))] = true; off[axis_of(second(e - 1))] = true; }
+        if (e && e < 4) { off[axis_of(first(e - 1))] = true; off[axis_of(second(e - 1))] = true; }
         float sum = 0;
         for (int x = 0; x < 2 + off[0]; ++x) for (int y = 0; y < 2 + off[1]; ++y) for (int z = 0; z < 2 + off[2]; ++z) {
             int u[3] = {x, y, z}, t[3]; float w = 1;
@@ -275,7 +275,7 @@ extern "C" __global__ void coarsen(const float* c, float* out, int n, int m, flo
     }
 }
 
-// ---- the strain, in double precision. fill holds the fill of the cells and of the xy, yz and zx edges, zero without strain.
+// ---- the strain, in double precision. fill holds the fill of the cells and of the xy, yz and zx edges, zero without strain, and the cells' fill for LAM.
 __device__ __forceinline__ double held(const double* fill, const double* w, int e, idx N, idx at)    // fill / w. A null w is the fill.
 {
     return w ? fill[e * N + at] / w[(e ? 2 + e : 0) * N + at] : 1.0;
@@ -286,7 +286,7 @@ extern "C" __global__ void stiffness(const double* fill, const double* w, float*
 {
     idx at = (idx)blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= N) return;
-    for (int e = 0; e < 4; ++e) { double f = fill[e * N + at]; c[e * N + at] = f > 0 ? (float)(f * held(fill, w, e, N, at)) : 0.0f; }
+    for (int e = 0; e < 5; ++e) { double f = fill[e * N + at]; c[e * N + at] = f > 0 ? (float)(f * held(fill, w, e % 4, N, at)) : 0.0f; }
 }
 
 // r = scale times the forces of the strain e at the faces, and the sum of the squared forces without scale. If terms is not zero, the sum is that
@@ -300,19 +300,20 @@ extern "C" __global__ void forces(const int* list, const double* e, const double
         Site s = site_of(n, i, j, k);
         const double *E = e + s.at, *g = fill + s.at;
         double f[3] = {0, 0, 0};
-        auto normal = [&](const double* X, double w, int a) {
-            for (int b = 0; b < 3; ++b) { double t = w * (a == b ? 2 * mu + lam : lam) * X[b * s.N]; squares += t * t; }
+        const double* h = g + 4 * s.N;
+        auto normal = [&](const double* X, double w, double l, int a) {
+            for (int b = 0; b < 3; ++b) { double t = ((a == b ? 2 * mu * w : 0.0) + lam * l) * X[b * s.N]; squares += t * t; }
         };
         auto shear = [&](double t) { squares += 4 * mu * mu * t * t; };
         if (g[0] > 0) {
-            double tr = lam * (E[0] + E[s.N] + E[2 * s.N]);
-            for (int a = 0; a < 3 && terms; ++a) normal(E, g[0], a);
-            for (int a = 0; a < 3; ++a) f[a] += g[0] * (2 * mu * E[a * s.N] + tr);
+            double tr = h[0] * lam * (E[0] + E[s.N] + E[2 * s.N]);
+            for (int a = 0; a < 3 && terms; ++a) normal(E, g[0], h[0], a);
+            for (int a = 0; a < 3; ++a) f[a] += g[0] * 2 * mu * E[a * s.N] + tr;
         }
         for (int a = 0; a < 3; ++a) {
-            const double* X = E + s.p[a]; double w = g[s.p[a]];
-            if (w > 0) f[a] -= w * (2 * mu * X[a * s.N] + lam * (X[0] + X[s.N] + X[2 * s.N]));
-            if (w > 0 && terms) normal(X, w, a);
+            const double* X = E + s.p[a]; double w = g[s.p[a]], l = h[s.p[a]];
+            if (w > 0) f[a] -= w * 2 * mu * X[a * s.N] + l * lam * (X[0] + X[s.N] + X[2 * s.N]);
+            if (w > 0 && terms) normal(X, w, l, a);
         }
         for (int q = 0; q < 3; ++q) {
             int a = first(q), b = second(q);
@@ -431,12 +432,15 @@ class FastBalance:
 
     def __init__(self, fill, nu, w=None):
         """fill (4, n, n, n) holds the fill of the voxels and of the xy, yz and zx edges in double precision. It is zero at every location without
-        strain. nu is Poisson's ratio. w (6, n, n, n) holds the metric's weight of each location, also in double precision. Without w, the metric
+        strain. nu is Poisson's ratio. A body of several metals has fills (5, n, n, n): the first four hold the shear modulus over that of nu at a
+        Young's modulus of one, and the last one holds each voxel's first Lame constant over that of nu. w (6, n, n, n) holds the metric's weight of each location, also in double precision. Without w, the metric
         is the strain energy, and each location's weight is its fill."""
         if not fill.is_cuda:
             raise ValueError('FastBalance needs the fills on a CUDA GPU')
         n = fill.shape[-1]
-        for what, x, parts in (('fills', fill, 4), ('weights w', w, 6)):
+        if len(fill) == 4:
+            fill = torch.cat([fill, fill[:1]])
+        for what, x, parts in (('fills', fill, 5), ('weights w', w, 6)):
             if x is not None and (x.dtype != torch.float64 or x.shape != (parts, n, n, n) or x.device != fill.device):
                 raise ValueError(f'FastBalance needs the {what} in double precision, of shape {(parts, n, n, n)} and on {fill.device}, '
                                  f'not {x.dtype} of shape {tuple(x.shape)} on {x.device}')
@@ -451,14 +455,15 @@ class FastBalance:
         self.K = nvrtc.compiled(SOURCE, NAMES, fast_math=True, BI=BRICK[0], BJ=BRICK[1], BK=BRICK[2], MU=repr(float(mu)), LAM=repr(float(lam)), FULL=f'{full!r}f',
                                 FLOOR=f'{DIAG_FLOOR * full!r}f', SIDE=f'{SIDE_WEIGHT!r}f', RS=RS, OLD=OLD, PQ=PQ, RR=RR)
         # No eigenvalue of K over its diagonal exceeds that of a single cell or a single edge.
-        self.top = max(4.0, 2 * (2 * mu + 3 * lam) / (2 * mu + lam))
-        c = torch.empty(4, n, n, n, device=fill.device)
+        most = lam * float((fill[4] / fill[0].clamp_min(torch.finfo(fill.dtype).tiny) * (fill[0] > 0)).max())
+        self.top = max(4.0, 2 * (2 * mu + 3 * most) / (2 * mu + most))
+        c = torch.empty(5, n, n, n, device=fill.device)
         self.K.launch('stiffness', *flat(n ** 3), self.fill, self.w, c, ctypes.c_longlong(n ** 3))
         self.grids = [Grid(self.K, c, True)]
         while self.grids[-1].n > LAST_SIDE:
             n = self.grids[-1].n
             m = (n + 1) // 2
-            half = torch.empty(4, m, m, m, device=fill.device)
+            half = torch.empty(5, m, m, m, device=fill.device)
             self.K.launch('coarsen', *flat(m ** 3), self.grids[-1].c, half, n, m, COARSE_GAIN)
             self.grids.append(Grid(self.K, half, False))
         g = self.grids[0]

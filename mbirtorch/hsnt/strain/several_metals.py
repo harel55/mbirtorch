@@ -33,7 +33,7 @@ from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GRO
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
-RIDGE = 1e-9               # the ridge of the spectra's curvature, as a share of its diagonal
+RIDGE = 1e-6               # the ridge of the spectra's curvature, as a share of its diagonal. It exceeds the rounding of sums in single precision
 INFORMATION = 1e-12        # a parameter whose curvature is below this share of the largest one stays
 
 
@@ -72,34 +72,45 @@ def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, **options):
 
 
 def link(fits):
-    """Gives each of the fits the compiled passes, and tells the passes of each which other metals its rays go through."""
+    """Gives each of the fits the compiled passes, and tells the passes of each which other metals its rays go through. The steps of one metal then hold the pulse,
+    because all metals share it. JointPulse moves it."""
     for tf in fits:
         if compiled_fit.install(tf) is None:
             raise ValueError('several metals need fits that the compiled passes cover. The warning above says what they do not cover')
     for tf in fits:
         tf.fast.others = [other.fast for other in fits if other is not tf]
+        M, pulse = tf.fit.M, slice(*tf.fit.M.res_sl)
+        M.lb[pulse] = M.ub[pulse] = tf.fit.g[pulse]
 
 
+
+
+def _shear(nu):
+    """Returns the shear modulus of a metal with Poisson's ratio nu and a Young's modulus of one."""
+    return 1 / (2 * (1 + nu))
+
+
+def _volume(nu):
+    """Returns the first Lame constant of a metal with Poisson's ratio nu and a Young's modulus of one."""
+    return nu / ((1 + nu) * (1 - 2 * nu))
 
 
 class JointStrain:
     """The strain step in equilibrium for several metals. fits holds their linked TomoFits, and moduli their Young's moduli.
 
     Every metal has its own strain, so the strain may jump where two metals meet. A voxel that both share carries the forces of both. smooth_sd and options are
-    those of BalancedStrain, and an option may be a list with one entry for each metal. parts holds each metal's BalancedStrain. All metals take one
-    Poisson's ratio in the force balance, the mean of theirs."""
+    those of BalancedStrain, and an option may be a list with one entry for each metal. parts holds each metal's BalancedStrain."""
 
     def __init__(self, fits, smooth_sd, moduli, **options):
         self.fits, R = fits, len(fits)
         self.shares = [float(E) / max(moduli) for E in moduli]
-        nu = sum(float(tf.elastic[0][1]) for tf in fits) / R
-        for tf in fits:
-            tf.elastic = [(tf.elastic[0][0], nu)]
+        self.ratios = [float(tf.elastic[0][1]) for tf in fits]
+        self.nu = sum(self.ratios) / R                                         # the balance's fills are in units of a metal with this ratio
         pick = lambda r: {k: v[r] if isinstance(v, (list, tuple)) else v for k, v in options.items()}
         self.parts = [BalancedStrain(tf, smooth_sd, **pick(r)) for r, tf in enumerate(fits)]
         for part in self.parts:
             part._put_in_balance = lambda: 0.0                                 # one metal alone is not in balance
-        self.nu, self.last, self.last_amplitude = nu, {}, {}
+        self.last, self.last_amplitude = {}, {}
         self._make_body()
 
     # ---- the body
@@ -112,11 +123,14 @@ class JointStrain:
             w = part.weight / torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=part.weight.device)[:, None, None, None]
             fills.append(torch.where(part.held, w, torch.zeros_like(w)))
         self.stiffness = [s * w for s, w in zip(self.shares, fills)]           # (6, n, n, n) for each metal: the fill times the modulus
-        self.total = sum(self.stiffness)
+        self.shear = [w * _shear(nu) / _shear(self.nu) for w, nu in zip(self.stiffness, self.ratios)]
+        self.volume = [w[0] * _volume(nu) / _volume(self.nu) for w, nu in zip(self.stiffness, self.ratios)]
         self.held = torch.stack([part.held for part in self.parts])
         self.count = max(int(self.held.sum()), 1)
-        whole = self.total[[0, 3, 4, 5]]
-        self.balance = FastBalance(whole * (whole > LOCATION_FILL * min(self.shares)), self.nu)
+        self.total = sum(self.shear)
+        self.on = self.total > LOCATION_FILL * min(self.shares)
+        self.bulk = sum(self.volume) * self.on[0]
+        self.balance = FastBalance(torch.cat([(self.total * self.on)[[0, 3, 4, 5]], self.bulk[None]]), self.nu)
 
     def refresh_body(self):
         """Takes the bodies from the present volume fractions and moves the strains to the nearest ones in balance. Returns the move (RMS)."""
@@ -132,9 +146,19 @@ class JointStrain:
     def project(self, y, tol, iters):
         """Returns the strains in balance nearest to y (metals, 6, n, n, n), in the sense of the strain energy, and what the solve took. All metals take the strain of one
         displacement."""
-        mean = sum(w * x for w, x in zip(self.stiffness, y)) / self.total.clamp_min(torch.finfo(torch.float64).tiny) * (self.total > 0)
+        mean = self.common(y)
         put, said = self.balance.project(mean, tol, iters)
         return (y - (mean - put)[None]) * self.held, said
+
+    def common(self, y):
+        """Returns the one strain (6, n, n, n) that puts the same stress on the whole sample's stiffness as the metals' strains y put on theirs."""
+        mu, lam = _shear(self.nu), _volume(self.nu)
+        stress = sum(2 * mu * w * x for w, x in zip(self.shear, y))
+        stress[:3] += sum(lam * w * x[:3].sum(0) for w, x in zip(self.volume, y))
+        least = torch.finfo(torch.float64).tiny
+        trace = stress[:3].sum(0) / (2 * mu * self.total[0] + 3 * lam * self.bulk).clamp_min(least)
+        stress[:3] -= lam * self.bulk * trace
+        return stress / (2 * mu * self.total).clamp_min(least) * self.on
 
     def _put_in_balance(self):
         y = self._state() * self.held

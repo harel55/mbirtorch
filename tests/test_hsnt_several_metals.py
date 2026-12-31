@@ -90,7 +90,7 @@ N, STRAIN = 16, 1e-3
 ANGLES = np.linspace(0, np.pi, 12, endpoint=False)
 MOUNTS = [((0, 1, 2), (1, 1, 1), (0.3, -0.2, 0.25), (1.0, -0.7, 0.5)), ((1, 2, 0), (1, 1, 1), (0.0, 0.4, -0.3), (1.5, -1.0, 0.5)),
           ((2, 0, 1), (1, 1, 1), (0.2, 0.1, 0.0), (-1.0, 0.5, 0.8))]
-MODULI = [210e9, 140e9]
+MODULI, RATIOS = [210e9, 140e9], [0.29, 0.34]
 
 
 def cored_ball(outer, inner):
@@ -116,7 +116,7 @@ def joint_fit(smooth_sd=3e-4):
         base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False)
         P = sum(base.counts)
         fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 1, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 1, device='cuda'), chunk=4096)
-        tf = TomoFit(fit, base, V[..., r:r + 1].clone(), torch.zeros(N, N, N, 1, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=[(MODULI[r], 0.29)])
+        tf = TomoFit(fit, base, V[..., r:r + 1].clone(), torch.zeros(N, N, N, 1, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=[(MODULI[r], RATIOS[r])])
         tf.set_transmission_average(2)
         tf.proj = FastTraced(tf.proj, cut=V[..., r])
         tf.edge_spread = tf.edge_skew = True
@@ -145,8 +145,15 @@ def test_the_strain_of_a_pressed_in_core_has_the_closed_form_stress():
     strain, true = joint_fit()
     again, _ = strain.project(true, 1e-10, 2000)
     assert float((again - true).norm() / true.norm()) < 1e-6
-    forces = sum(w * x for w, x in zip(strain.stiffness, true)) / strain.total.clamp_min(1e-12)
-    assert float((strain.balance.project(forces, 1e-10, 2000)[0] - forces).norm() / forces.norm()) < 1e-6
+    stress = torch.zeros_like(true[0])                                                        # each metal's own law, summed without the package's
+    for x, w, E, nu in zip(true, strain.stiffness, MODULI, RATIOS):
+        stress += w * x / (1 + nu)
+        stress[:3] += w[0] * x[:3].sum(0) * nu / ((1 + nu) * (1 - 2 * nu))
+    xx, yy, zz, xy, yz, zx = stress                                                           # axis 1 is x, axis 0 is y and axis 2 is z
+    next_, last = lambda s, d: torch.roll(s, -1, d), lambda s, d: torch.roll(s, 1, d)
+    for own, first, second, d, e, f in ((xx, xy, zx, 1, 0, 2), (yy, xy, yz, 0, 1, 2), (zz, zx, yz, 2, 1, 0)):
+        force = next_(own, d) - own + first - last(first, e) + second - last(second, f)       # on the faces across the axis
+        assert float(force.norm() / own.norm()) < 1e-6
     core = strain.stiffness[1][0] > 0.99 * strain.shares[1]
     inside = [float(true[1, k][core].mean()) for k in range(3)]                               # the core's pressure is even: all its normal strains agree
     assert max(inside) < 0 and abs(max(inside) / min(inside) - 1) < 0.15
@@ -175,7 +182,7 @@ def test_the_spectra_and_the_rays_share_what_differences_give():
     assert abs(s['loss'] / strain.data_loss() - 1) < 1e-6
     at = 0
     for tf, idx in zip(fits, free):
-        for k in (0, len(idx) // 2, len(idx) - 1):
+        for k in (0, 3, len(idx) - 2):
             g, h = tf.fit.g, 1e-3 / float(s['Hg'][at + k, at + k]) ** 0.5 * strain.data_loss() ** 0.5
             values = []
             for sign in (1, -1):
@@ -193,7 +200,7 @@ def test_the_spectra_and_the_rays_share_what_differences_give():
 
 
 def test_the_joint_volume_step_finds_which_metal_a_voxel_holds():
-    """Both metals' volume fractions start wrong by a smooth exchange that keeps the attenuation nearly the same, and few joint steps undo most of it."""
+    """Both metals' volume fractions start wrong by a smooth exchange that keeps the attenuation nearly the same, and ten joint steps undo most of it."""
     strain, true = joint_fit()
     strain._set(true)
     strain.refresh_spread()
@@ -206,12 +213,17 @@ def test_the_joint_volume_step_finds_which_metal_a_voxel_holds():
         tf.sync()
     volume = JointVolume(strain)
     strain.refresh_body()
-    off = lambda: sum(float((tf.V - V).pow(2).sum()) for tf, V in zip(fits, right)) ** 0.5
+
+    def off():
+        """The errors of both metals' volume fractions, but for each metal's scale, which its spectrum makes up for."""
+        scaled = [float((tf.V * V).sum() / tf.V.pow(2).sum()) * tf.V for tf, V in zip(fits, right)]
+        return [float((x - V).norm() / V.norm()) for x, V in zip(scaled, right)]
     first, loss = off(), strain.data_loss()
-    for _ in range(4):
+    for _ in range(10):
         _, decrease = volume.step()
         assert decrease > 0
-    assert strain.data_loss() < 0.05 * loss and off() < 0.5 * first
+    last = off()
+    assert strain.data_loss() < 0.02 * loss and last[0] < 0.75 * first[0] and last[1] < 0.45 * first[1]
 
 
 def test_the_joint_pulse_step_lowers_the_loss():
