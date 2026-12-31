@@ -87,12 +87,12 @@ class StrainFit:
     def _change(self, old):
         """Returns the RMS change of the strain since it was old, over the voxels that are more than half full."""
         solid = self.tf.V[..., 0] > SOLID_FILL * self.tf.V.max()
-        return float((self.tf.E - old)[..., 0, :][solid].double().pow(2).mean().sqrt())
+        return float((self.tf.E - old.to(self.tf.E.device))[..., 0, :][solid].double().pow(2).mean().sqrt())
 
     def iterate(self, last=False):
         """Runs one iteration. last says that no other one follows, so that no step is left out. Returns a dictionary with the strain's change over the whole
         iteration (move, an RMS) and the seconds that each step took."""
-        it, tf, seconds, old = len(self.rows) + 1, self.tf, {}, self.tf.E.clone()
+        it, tf, seconds, old = len(self.rows) + 1, self.tf, {}, self.tf.E.to('cpu', copy=True)      # old would take the GPU's memory from the steps
         clock = [time.time()]
 
         def took(name):

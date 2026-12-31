@@ -149,6 +149,7 @@ class VolumeSlopes:
         b = self.tangent.with_q(4).back(torch.cat([gW, g[:, :3]], 1).contiguous())
         e = self.strain
         out = b[..., 0] + (b[..., 1:] * e[..., :3]).sum(-1)
+        del b                                                                   # its memory is free for the next projections
         for c, p in self.rays.moved.items():
             h = g[:, c] * self.scale[c]
             whole, plane = (y[..., 0] * e[..., c] + y[..., 1] for y in p.with_q(2).split_back(torch.stack([h, -h * self.mean[c]], 1).contiguous()))

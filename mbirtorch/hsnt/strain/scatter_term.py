@@ -221,7 +221,7 @@ class ScatterTerm:
             return float('inf')
         inside = self.tf.V[..., 0] > SOLID * full_fraction(self.tf)
         strain, texture, at = self.state_now()
-        far = float(1e6 * (strain - since[0])[inside].pow(2).mean().sqrt()) + DISTANCE_UE * float((at - since[2]).abs().max())
+        far = float(1e6 * (strain - since[0].to(strain.device))[inside].pow(2).mean().sqrt()) + DISTANCE_UE * float((at - since[2]).abs().max())
         return far if texture is None else far + TEXTURE_UE * float((texture - since[1]).pow(2).sum().sqrt())
 
     def strain_size(self):
@@ -276,7 +276,7 @@ class ScatterTerm:
         now = strain, texture, self.added.at.clone()
         moved, old = self.moved(self.state), self.light
         self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), texture)      # the matrix has (the data's bins, the fine wavelengths)
-        self.state, self.at = now, it
+        self.state, self.at = (now[0].cpu(), *now[1:]), it         # the strain is as large as the fit's own, and it is read once per iteration
         self.added.put(self.light, slope if self.added.free else None)
         tf.fast.added = self.added
         fit._data_memo = None                                               # the remembered loss was without this light

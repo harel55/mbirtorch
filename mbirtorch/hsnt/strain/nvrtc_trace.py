@@ -1040,7 +1040,7 @@ class FastTraced(RayTraced):
                         F.launch('mark', grid, (THREADS, 1, 1), extra.reshape(-1)[q0:], e, c, index, where, more, None, stride, rows, count,
                                  ctypes.c_longlong(size))
                 return vol, table, more
-            one = volumes(0, 1) if kind == 0 else None
+            one = volumes(0, 1) if kind == 0 or (kind != 2 and len(C) == 1) else None
             budget = VIEW_VOLUME_SHARE * torch.cuda.get_device_properties(device).total_memory
             most = None if one is not None else max(1, int(budget // (size * room * X.element_size())))
             r = 0
@@ -1169,14 +1169,17 @@ class FastTraced(RayTraced):
         about as much as fwd of Qout volumes.
 
         With density (n, n, n), X holds one value for each block of block^3 voxels, and every voxel's inputs are its block's values times density. This
-        gives the same rays as the voxels' own inputs and needs no array of them."""
+        gives the same rays as the voxels' own inputs and needs no array of them.
+
+        A C with one entry in place of one per view holds the coefficients of every view. The sums are then made once."""
+        views = 1 if len(C) == 1 else sum(self._views)
         if density is not None:
             d = self._block(density, block)
             x = self._on(X.reshape((self._mp.n // block) ** 3, -1))
-            c = self._coefficients(C, (sum(self._views), None, x.shape[1]))
+            c = self._coefficients(C, (views, None, x.shape[1]))
             return self._project(x, c.shape[1], kind=3, E=d[:, None], C=c, block=block).to(X.dtype)
         x = self._volumes(X)
-        c = self._coefficients(C, (sum(self._views), None, x.shape[1]))
+        c = self._coefficients(C, (views, None, x.shape[1]))
         return self._project(x, c.shape[1], kind=1, C=c).to(X.dtype)
 
     def combined_back(self, Y, C, density=None, block=1):

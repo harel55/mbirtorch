@@ -88,7 +88,8 @@ class VolumeStep:
 
     # ---- the solve
     def _solve(self, curvature, g, free, diagonal, x):
-        """Solves curvature(x) = -g on the voxels free by conjugate gradients from the start x. Returns the solution and the iterations."""
+        """Solves curvature(x) = -g on the voxels free by conjugate gradients from the start x, which it changes. Returns the solution and the
+        iterations."""
         first = float((g * g * free / diagonal).sum())
         r = (-g - curvature(x) if bool(x.any()) else -g) * free
         z = r / diagonal
@@ -98,7 +99,8 @@ class VolumeStep:
             dq = float((d * q).sum())
             if not dq > 0:
                 break
-            x, r = x + rz / dq * d, r - rz / dq * q
+            x += rz / dq * d
+            r -= rz / dq * q
             z = r / diagonal
             new = float((r * z).sum())
             d, rz, it = z + new / rz * d, new, it + 1

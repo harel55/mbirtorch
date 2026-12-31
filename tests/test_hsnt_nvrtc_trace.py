@@ -374,6 +374,7 @@ def test_combined_projections_of_blocks(block, share, monkeypatch):
     whole = (q.combined_back(Y, C) * v[..., None]).reshape(m, block, m, block, m, block, 39).sum((1, 3, 5))
     near('blocks, back', q.combined_back(Y, C, density=v, block=block), whole, CUT_TOL)
     adjoint('blocks', X, got, Y, q.combined_back(Y, C, density=v, block=block))
+    near('one entry for every view', q.combined_fwd(X, C[:1], density=v, block=block), q.combined_fwd(X, C[:1].expand(views, 3, 39), density=v, block=block), CUT_TOL)
     with pytest.raises(ValueError):
         q.combined_fwd(X, C, density=v[1:], block=block)
 

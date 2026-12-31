@@ -1482,7 +1482,11 @@ class TomoFit:
         k = VOLUME_PROJ_CHANNELS if getattr(self, 'low_memory', False) else TEXTURE_PROJ_CHANNELS
         for j0 in range(0, nc, k):
             Xj = X[..., j0:j0 + k]
-            cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * self.texture_fine(Xj)))
+            if getattr(self, 'tex_block', 1) > 1 and hasattr(self.proj, 'combined_fwd'):
+                each = torch.eye(Xj.shape[-1], dtype=v.dtype, device=v.device)[None]
+                cols.append(self.proj.combined_fwd(Xj.contiguous(), each, density=v, block=self.tex_block))
+            else:
+                cols.append(self.proj.with_q(Xj.shape[-1]).fwd(v[..., None] * self.texture_fine(Xj)))
         return torch.cat(cols, 1)
 
     def _texture_back(self, v, Y):
@@ -1924,6 +1928,9 @@ class TomoFit:
         if getattr(self, 'tex_basis', None) is not None:              # the texture field's ray weights follow the volume
             self.fit.tex_Q = self.texture_q(self.V, self.fit.W)
         elif getattr(self, 'Tx', None) is not None:                   # per-voxel texture: the rays' mean coefficients
+            self.fit.tex_Q = None                                     # the memory of the old ones is free for the new ones
+            if getattr(self, 'fast', None) is not None:
+                self.fast.drop_texture()
             self.fit.tex_Q = self.texture_rays(self.V, self.Tx, self.fit.W)
         self._mark_synced()
 

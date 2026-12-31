@@ -553,6 +553,10 @@ class FastSpectra:
         return out
 
     # ---- the rays' texture terms ----
+    def drop_texture(self):
+        """Forgets the rays' texture terms, which are kept with the fit's tex_Q, so that their memory is free. The next pass makes them again."""
+        self._texture = None
+
     def texture_terms(self, g):
         """Returns one and the rays' texture terms of the degrees 4, 6 and 8 (rays, 4), or None without a texture."""
         fit, M = self.fit, self.fit.M
