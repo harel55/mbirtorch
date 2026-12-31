@@ -395,14 +395,6 @@ def test_single_images_find_their_places():
     assert (np.abs(np.array(place.state()[0]) - truth).max(1) < 0.01).sum() >= len(turns) - 2
 
 
-def test_a_full_voxel_is_measured_away_from_the_surface(larger):
-    """A small sample has many voxels that its surface cuts. They do not lower the volume fraction that counts as full."""
-    V = 0.8 * cored_ball(0.36 * N, 0.2 * N, UNEVEN).double()
-    for r in range(2):
-        tf = types.SimpleNamespace(material_voxels=lambda V: V > 0.5 * V.max())
-        assert float(full_fraction(tf, V[..., r:r + 1])) == pytest.approx(0.8, abs=1e-6)
-
-
 def test_the_scans_follow_the_joint_volume_step(larger):
     """The fractions and the scans' places start slightly wrong. The step's model, which holds both, says how much the objective falls. Further steps bring the
     scans back."""

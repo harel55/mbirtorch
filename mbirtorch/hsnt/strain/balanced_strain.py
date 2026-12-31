@@ -20,7 +20,6 @@ import torch
 from mbirtorch.hsnt.strain import compiled_fit, tomo
 from mbirtorch.hsnt.strain.nvrtc_balance import FastBalance
 from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES, OffsetRays, edge_mean, from_centres, to_centres
-from mbirtorch.hsnt.strain.raytrace import boundary_voxels
 from mbirtorch.qggmrf import b_tilde_by_definition
 
 MIN_FILL = 0.05            # a voxel filled less than this holds no strain
@@ -84,14 +83,10 @@ def strain_box(held):
 
 def full_fraction(tf, V=None):
     """Returns the volume fraction that counts as a full voxel: the median of V (n, n, n, 1), or of the fit's own fractions, over the material's
-    voxels away from its surface. A material without such voxels takes the median over all its voxels. It is one when the material has none."""
+    voxels. It is one when the material has none."""
     V = (tf.V if V is None else V).detach().double()
     own = tf.material_voxels(V)
-    if not bool(own.any()):
-        return torch.ones((), dtype=V.dtype, device=V.device)
-    full = V[own].median().clamp_min(torch.finfo(V.dtype).tiny)
-    inner = own & ~boundary_voxels((V[..., 0] / full).clamp(0, 1).float()).reshape(own.shape)
-    return V[inner].median().clamp_min(torch.finfo(V.dtype).tiny) if bool(inner.any()) else full
+    return V[own].median().clamp_min(torch.finfo(V.dtype).tiny) if bool(own.any()) else torch.ones((), dtype=V.dtype, device=V.device)
 
 
 def parabola_minimum(points):
