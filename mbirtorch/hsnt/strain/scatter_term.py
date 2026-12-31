@@ -24,6 +24,7 @@ import torch
 
 from . import compiled_fit
 from .balanced_strain import full_fraction
+from .outline import PIXELS_AT_ONCE
 from .scatter_cells import CellLight
 
 AIR = 0.05                            # a pixel whose attenuation is below this share of the longest path's in its view sees only air
@@ -53,8 +54,10 @@ def refused(name):
 
 def sees_air(data, views):
     """Returns which pixels see only air. data holds the transmissions (pixels of all views, bins). Views without data have none."""
-    path = -torch.nan_to_num(data.float()).mean(1).clamp_min(torch.finfo(torch.float32).tiny).log().reshape(views, -1)
-    return (path < AIR * torch.quantile(path, LONGEST, dim=1, keepdim=True)).reshape(-1)
+    mean = torch.cat([torch.nan_to_num(some.float()).mean(1) for some in data.split(PIXELS_AT_ONCE)])
+    path = -mean.clamp_min(torch.finfo(torch.float32).tiny).log().reshape(views, -1)
+    longest = torch.stack([torch.quantile(view, LONGEST) for view in path])
+    return (path < AIR * longest[:, None]).reshape(-1)
 
 
 class AddedLight:

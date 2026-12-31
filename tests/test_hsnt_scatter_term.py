@@ -89,6 +89,19 @@ def test_light_is_interpolated_between_the_squares():
     assert torch.allclose(light.light(pixels[5:9]), whole[5:9], atol=1e-7)
 
 
+def test_the_air_is_found_in_parts(monkeypatch):
+    """The pixels that see only air do not depend on how many pixels are read at a time, nor on the precision of the data."""
+    views, side, bins = 3, 16, 5
+    depth = torch.linspace(0, 2, side * side).repeat(views)
+    data = torch.exp(-depth)[:, None].repeat(1, bins)
+    data[7] = float('nan')
+    whole = scatter_term.sees_air(data, views)
+    assert whole.any() and not whole.all()
+    monkeypatch.setattr(scatter_term, 'PIXELS_AT_ONCE', 100)
+    assert torch.equal(scatter_term.sees_air(data, views), whole)
+    assert torch.equal(scatter_term.sees_air(data.half(), views), whole)
+
+
 def test_the_air_sets_the_level():
     light, air = added()
     whole = light.light(torch.arange(len(air))).view(-1, SIDE ** 2, BINS)
