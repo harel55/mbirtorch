@@ -137,7 +137,7 @@ def cored_ball(outer, inner, axes=(1.0, 1.0, 1.0)):
 UNEVEN = 1.0, 0.8, 0.65                    # the axes of an ellipsoid. A ball looks the same from all sides, so a scan of it could turn unseen
 
 
-def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None):
+def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, microstrain=0.0):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
     zero. With texture, each metal has a texture in every voxel, which starts as a random powder. scans is a list of (mount, angles), by default the three of MOUNTS."""
     V = cored_ball(0.36 * N, 0.2 * N, axes)
@@ -164,7 +164,7 @@ def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None):
         tf.sync()
         fits.append(tf)
     link(fits)
-    strain = JointStrain(fits, smooth_sd, MODULI)
+    strain = JointStrain(fits, smooth_sd, MODULI, microstrain=microstrain)
     strain.start()
     misfit = torch.zeros(2, 6, N, N, N, dtype=torch.float64, device='cuda')
     misfit[1, :3] = -2 * STRAIN                                                              # the core was too large for its hole
@@ -307,8 +307,9 @@ def test_the_strains_gradient_and_curvature_hold_the_spread_along_the_rays():
         assert abs(float((held * way).sum()) / by_differences - 1) > 0.05                                  # the spread matters here
         for r, one in enumerate(slopes):
             change = one.fwd(way[r])
+            free = one.varies & ~one.limited                                                                  # the third moment has a corner where its limit begins
             for k in range(2):
-                assert float((change[:, k] - (above[r] - below[r])[:, k] / (2 * step)).norm() / change[:, k].norm()) < 0.03
+                assert float((change[:, k] - (above[r] - below[r])[:, k] / (2 * step))[free].norm() / change[free, k].norm()) < 0.03
             y = torch.randn(change.shape, generator=torch.Generator('cuda').manual_seed(3), device='cuda', dtype=torch.float64) / change.abs().mean(0)
             assert float((one.back(y) * way[r]).sum()) == pytest.approx(float((y * change).sum()), rel=1e-3, abs=1e-3 * float((y * change).abs().sum()))
 

@@ -41,6 +41,8 @@ WITH_SPREAD = 5            # the same with the variance of the strain along the 
 TEXTURE_MODEL = 'cubic468'    # the texture's degrees that the compiled passes take
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
 RIDGE = 1e-6               # the ridge of the spectra's curvature, as a share of its diagonal. It exceeds the rounding of sums in single precision
+LONGER = 1.5               # a strain step that lowers the objective by more than this many times its promise is tried at twice its length
+LONGEST = 8.0              # the longest strain step, as a multiple of the promised one
 INFORMATION = 1e-12        # a parameter whose curvature is below this share of the largest one stays
 
 
@@ -316,25 +318,32 @@ class JointStrain:
         before, start = float(data) + self.prior(E) + block.penalty(), block.state()
         whole, share, crossed = -slope / curve if curve > 0 else 1.0, 1.0, block.cross(self._to_rays(d, slopes))
 
-        def put(share, state):
-            """Puts the share of the step into the fits, with the rays' spread made again, and returns the data loss."""
-            block.install(state)
+        def attempt(share):
+            """Puts the share of the step into the fits, with the rays' spread made again, and returns the objective."""
+            block.install(start)
+            if share:
+                block.install(block.state(-block.solve(share * block.gradient + share * whole * crossed)))
             self._set(E + share * whole * d)
             self.refresh_spread()
             for tf in self.fits:
                 tf.fit._data_memo = None
-            return self.data_loss()
+            return self.data_loss() + self.prior(E + share * whole * d) + block.penalty()
+        promised = lambda share: own * share * (2 - share) - share * whole * (slope + 0.5 * share * whole * curve)
         for _ in range(LINE_TRIES):
-            length = share * whole
-            block.install(start)
-            after = put(share, block.state(-block.solve(share * block.gradient + length * crossed))) + self.prior(E + length * d) + block.penalty()
+            after = attempt(share)
             if after < before:
                 break
             share *= LINE_SHRINK
         else:
-            length, share, after = 0.0, 0.0, before
-            put(0.0, start)
-        self.last = dict(length=length, decrease=before - after, promised=own * share * (2 - share) - (length * slope + 0.5 * length ** 2 * curve), **info)
+            share, after = 0.0, attempt(0.0)
+        while 1 <= share < LONGEST and before - after > LONGER * promised(1.0):
+            longer = attempt(2 * share)
+            if longer >= after:
+                attempt(share)
+                break
+            share, after = 2 * share, longer
+        length = share * whole
+        self.last = dict(length=length, decrease=before - after, promised=promised(min(share, 1.0)), **info)
         return length * math.sqrt(float(d.pow(2).sum()) / self.count), before - after
 
     def refit_amplitude(self):
