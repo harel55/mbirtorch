@@ -104,7 +104,7 @@ def install(tf):
     fit.data_loss, fit.global_system, fit._gain_sums = data_loss, global_system, fast.gain_sums
     fit.fisher_rays, fit.fisher_every = 0, 1                    # every global step has its own information from every ray
     tf._loss_and_rays = loss_and_rays
-    if len(tf.tex_r):
+    if len(getattr(tf, 'tex_r', ())):                           # a fit without a texture has no such list
         tf._texture_system = types.MethodType(_texture_system, tf)
     tf.fast = fast
     return fast

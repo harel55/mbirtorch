@@ -45,7 +45,7 @@ def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, **options):
         shape = getattr(M, 'nb_shape', None)
         if shape is not None and shape[r] is not None:
             one.nb_shape = [shape[r]]
-        own = FitB(one, fit._T, g, fit.W[:, r:r + 1].clone(), torch.zeros(0, one.K, device=fit.device, dtype=M.dt), eps=torch.zeros_like(fit.W[:, r:r + 1]), chunk=fit.chunk)
+        own = FitB(one, fit._T, g, fit.W[:, r:r + 1].clone(), torch.zeros(0, one.K, device=fit.device, dtype=M.dt), eps=torch.zeros_like(fit.W[:, r:r + 1]), chunk=fit.chunk, inflation=fit.inflation)
         own.ray_weight, own.ray_dose, own.group = fit.ray_weight, fit.ray_dose, fit.group
         anchor = getattr(fit, 'scale_anchor', None)
         if anchor is not None:
@@ -76,6 +76,7 @@ def share_pulse(fits, of):
         if tf is not fits[of] and not torch.equal(tf.fit.g[at(tf)], pulse):
             g = tf.fit.g.clone()
             g[at(tf)] = pulse
+            tf.fit.M.lb[at(tf)] = tf.fit.M.ub[at(tf)] = pulse                  # the steps of the other parameters leave it there
             tf.fit.g = g
 
 
