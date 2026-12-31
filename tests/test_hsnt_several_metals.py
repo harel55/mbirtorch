@@ -444,7 +444,8 @@ def test_a_fit_that_has_not_settled_says_so():
 
 
 def test_the_volume_step_finds_the_distance_from_both_metals_light(larger):
-    strain, true = joint_fit()
+    """The metals have a microstrain, because without one the light has a peak at a Bragg edge that is narrower than the wavelengths it is computed at."""
+    strain, true = joint_fit(microstrain=0.5 * STRAIN)
     strain._set(true)
     strain.refresh_spread()
     fits = strain.fits
