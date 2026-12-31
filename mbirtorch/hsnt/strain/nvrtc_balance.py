@@ -15,6 +15,7 @@ kept in double precision. When the residual has fallen by the factor DROP, the s
 strain's own forces. So the strain's forces reach any tolerance that double precision allows. The solve ends early when nothing but rounding errors is
 left of the forces."""
 import ctypes
+import gc
 import math
 
 import torch
@@ -530,12 +531,18 @@ class FastBalance:
         if self.graph is None:
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
-            with torch.cuda.stream(_capture_stream()):
-                graph.capture_begin(capture_error_mode='thread_local')
-                try:
-                    self._iterate()
-                finally:
-                    graph.capture_end()
+            collects = gc.isenabled()
+            gc.disable()                         # Python must not delete another solver's graph here, because CUDA then refuses the recording
+            try:
+                with torch.cuda.stream(_capture_stream()):
+                    graph.capture_begin(capture_error_mode='thread_local')
+                    try:
+                        self._iterate()
+                    finally:
+                        graph.capture_end()
+            finally:
+                if collects:
+                    gc.enable()
             self.graph = graph
         for _ in range(count):
             self.graph.replay()

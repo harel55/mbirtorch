@@ -1,6 +1,8 @@
 """Tests of the compiled projection onto the strains in equilibrium (mbirtorch.hsnt.strain.nvrtc_balance). They need a CUDA device.
 
 The forces here are written with differences of whole arrays, and on a small grid the projection is compared with a dense solution made from them."""
+import gc
+
 import pytest
 import torch
 
@@ -132,3 +134,26 @@ def test_wrong_inputs_are_refused():
         FastBalance(fill.float(), NU)
     with pytest.raises(ValueError, match='shape'):
         FastBalance(fill, NU).project(torch.zeros(6, 4, 4, 4, device=DEV), 1e-6, 10)
+
+
+def test_an_old_solver_may_be_deleted_at_any_time():
+    """Python deletes objects that hold each other at a time of its own choice. That time may be while the next solver records its iteration."""
+    n = 16
+    fill = body(n)
+    y = strain(n, fill, 1)
+    old = FastBalance(fill, NU, None)
+    want, _ = old.project(y, 1e-10, 200)
+    old.itself = old                                     # only the garbage collection can delete it now
+    new = FastBalance(fill, NU, None)
+    iterate, held = new._iterate, [old]
+    old = None
+
+    def interrupted():
+        held.clear()
+        if gc.isenabled():                               # Python would be free to collect here
+            gc.collect()
+        return iterate()
+    new._iterate = interrupted
+    got, _ = new.project(y, 1e-10, 200)
+    assert not held and gc.isenabled()
+    assert torch.allclose(got, want, atol=1e-9 * float(y.abs().max()))
