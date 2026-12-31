@@ -225,13 +225,19 @@ class JointStrain:
         """The gradient with respect to the strains from that with respect to the rays' sums (rays, 3 metals)."""
         return torch.stack([part._to_strain(y[:, SUMS * r:SUMS * (r + 1)]) for r, part in enumerate(self.parts)])
 
-    def _curvature(self, F, d):
+    def _to_rays(self, d):
+        """Returns the change of the rays' sums (rays, 3 metals) for the change d of the strains."""
         z = []
         for part, one in zip(self.parts, d):
             _, U, trace = part._offset().fwd(part.tf.V, part._whole(one))
             z += [torch.zeros_like(U), U, trace]
-        y = torch.einsum('pab,pb->pa', F, torch.cat(z, 1).to(F.dtype))
-        return self._to_strain(y) + self._each('_prior_curvature', d)
+        return torch.cat(z, 1)
+
+    def _curvature(self, F, d, block):
+        """The data's curvature times d with the followers of block at their best, plus the prior's."""
+        z = self._to_rays(d).to(F.dtype)
+        y = torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z))).to(F.dtype)
+        return self._to_strain(y.to(self.fits[0].V.dtype)) + self._each('_prior_curvature', d)
 
     def _ray_system(self):
         """The curvature (rays, 3 metals, 3 metals) and the gradient (rays, 3 metals) of the data loss for the rays' sums of every metal."""
@@ -260,8 +266,8 @@ class JointStrain:
         return sum(part.prior(one) for part, one in zip(self.parts, x))
 
     # ---- the step
-    def _solve(self, F, g, iters):
-        """BalancedStrain._solve for all metals at once."""
+    def _solve(self, curvature, g, iters):
+        """BalancedStrain._solve for all metals at once. curvature(d) applies the curvature of the data and the prior."""
         info = dict(projections=0)
 
         def balanced(r):
@@ -270,7 +276,7 @@ class JointStrain:
             return z
         r = -g * self.held
         z = balanced(r)
-        data = float((z * (self._curvature(F, z) - self._each('_prior_curvature', z))).sum())
+        data = float((z * (curvature(z) - self._each('_prior_curvature', z))).sum())
         first = self.parts[0]
         ratio = first._cell / first._scale ** 2 * float((z * z).sum()) / data if data > 0 else 0.0
         damp = 1 + ratio * first._prior_symbol()
@@ -283,7 +289,7 @@ class JointStrain:
         p, d, rz = z.clone(), torch.zeros_like(g), float((r * z).sum())
         start, it = rz, 0
         while it < iters and rz > SOLVED * start:
-            q = self._curvature(F, p)
+            q = curvature(p)
             pq = float((p * q).sum())
             if not pq > 0:
                 break
@@ -295,25 +301,39 @@ class JointStrain:
         return self.project(d, PROJECT_TOL, PROJECT_ITERS)[0], info
 
     def step(self, iters=100):
-        """Moves the strains of all metals once. iters is the most conjugate-gradient iterations of the solve. Returns the move (RMS) and the decrease of the data loss
-        plus the priors. The attribute last holds more about the step."""
-        E = self._state()
-        F, G = self._ray_system()
-        g = self._to_strain(G) + self._each('_prior_gradient', E)
-        d, info = self._solve(F, g, iters)
-        slope, curve = float((g * d).sum()), float((d * self._curvature(F, d)).sum())
-        before = self.data_loss() + self.prior(E)
-        length = -slope / curve if curve > 0 else 1.0
+        """Moves the strains of all metals once. The metals' global parameters follow, because a metal's lattice constant and its mean strain move its Bragg edges
+        alike, and steps of one after the other part them very slowly. iters is the most conjugate-gradient iterations of the solve. Returns the move (RMS) and the
+        decrease of the data loss plus the priors and penalties. The attribute last holds more about the step."""
+        E, dt = self._state(), self.fits[0].V.dtype
+        self.refresh_spread()
+        for tf in self.fits:
+            tf._sync_if_needed()
+        block = SpectraFollowers(self.fits)
+        F, G, data = block.system
+        F, G = F.double(), G.double() - block.cross_t(block.solve(block.gradient))
+        own = 0.5 * float(block.gradient @ block.solve(block.gradient))
+        curvature = lambda x: self._curvature(F, x, block)
+        g = self._to_strain(G.to(dt)) + self._each('_prior_gradient', E)
+        d, info = self._solve(curvature, g, iters)
+        slope, curve = float((g * d).sum()), float((d * curvature(d)).sum())
+        before, start = float(data) + self.prior(E) + block.penalty(), block.state()
+        whole, share, crossed = -slope / curve if curve > 0 else 1.0, 1.0, block.cross(self._to_rays(d).double())
         for _ in range(LINE_TRIES):
-            after = self.loss_at(E + length * d) + self.prior(E + length * d)
+            length = share * whole
+            block.install(start)
+            block.install(block.state(-block.solve(share * block.gradient + length * crossed)))
+            after = self.loss_at(E + length * d) + self.prior(E + length * d) + block.penalty()
             if after < before:
                 break
-            length *= LINE_SHRINK
+            share *= LINE_SHRINK
         else:
-            length, after = 0.0, before
+            length, share, after = 0.0, 0.0, before
+            block.install(start)
         if length:
             self._set(E + length * d)
-        self.last = dict(length=length, decrease=before - after, promised=-(length * slope + 0.5 * length ** 2 * curve), **info)
+            for tf in self.fits:
+                tf.fit._data_memo = None
+        self.last = dict(length=length, decrease=before - after, promised=own * share * (2 - share) - (length * slope + 0.5 * length ** 2 * curve), **info)
         return length * math.sqrt(float(d.pow(2).sum()) / self.count), before - after
 
     def refit_amplitude(self):
