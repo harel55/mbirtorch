@@ -17,7 +17,8 @@ SD = 1e-3
 def strain_of_size(sd):
     make = torch.Generator().manual_seed(0)
     E = sd * torch.randn(12, 12, 12, 1, 6, generator=make, dtype=torch.float64) + 5 * sd            # a common strain does not count
-    return types.SimpleNamespace(tf=types.SimpleNamespace(E=E), held=torch.ones(6, 12, 12, 12, dtype=torch.bool))
+    parts = lambda E: E[..., 0, :].double().movedim(-1, 0)                                           # as BalancedStrain._parts without a cube around the body
+    return types.SimpleNamespace(tf=types.SimpleNamespace(E=E), _parts=parts, held=torch.ones(6, 12, 12, 12, dtype=torch.bool))
 
 
 class Places:
@@ -100,3 +101,21 @@ def test_the_mask_leaves_out_where_the_model_is_wrong():
     assert outline.find() == (1, 0) and outline.widths == (1, 0)
     assert torch.equal(tf.fit.ray_weight[::tf.fit.group] > 0, (before > 0) & ~wrong)
     assert outline.misfit[1] > 10 * EXCESS and outline.misfit[2] < EXCESS
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+def test_the_mask_can_judge_each_scan_by_itself():
+    """Data with a wrong edge in one scan only: that scan loses its pixels next to the edge, and the others keep theirs."""
+    volume, _ = scene(textured=True)
+    tf = volume.tf
+    compiled_fit.install(tf)
+    tf.fast.own_spread = lambda: 0.0
+    outline = OutlineMask(volume.strain, each_scan=True)
+    views = [len(angles) for _, angles in tf.proj.series]
+    noise = torch.randn(tf.fit.T.shape, generator=torch.Generator().manual_seed(1)).to(DEV) * (tf.fit.T / 1e5).sqrt()
+    wrong = outline.ring == 1
+    wrong[views[0]:] = False
+    wrong = torch.as_tensor(wrong.reshape(-1), device=DEV)
+    tf.fit.T = tf.fit.T * torch.where(wrong, 0.98, 1.0)[:, None] + noise
+    assert len(views) > 1 and outline.find() == [(1, 0)] + [(0, 0)] * (len(views) - 1)
+    assert torch.equal(tf.fit.ray_weight[::tf.fit.group] > 0, ~wrong)

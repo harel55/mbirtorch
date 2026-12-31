@@ -70,19 +70,28 @@ def ring_widths(square, ring):
 class OutlineMask:
     """The pixels next to the shadow's edge that the BalancedStrain strain's fit leaves out. The fit needs the compiled passes (compiled_fit.install) and
     square views. Make it before the fit's transmissions are changed in any way. The attribute widths is None until find() sets it to the numbers of pixels
-    left out behind the sample and beside it."""
+    left out behind the sample and beside it. strain may also be the JointStrain of several metals. The fits of all metals then leave out the same pixels.
+    each_scan chooses the numbers for every scan by itself, and widths is then a list with one pair for each scan. Use it when a flat face of the sample stays along
+    the beam in one scan only."""
 
-    def __init__(self, strain):
-        self.tf, fit = strain.tf, strain.tf.fit
-        if compiled_fit.passes(self.tf) is None:
+    def __init__(self, strain, each_scan=False):
+        self.fits = strain.fits if hasattr(strain, 'fits') else [strain.tf]                 # one fit for each metal
+        self.tf, fit = self.fits[0], self.fits[0].fit
+        if any(compiled_fit.passes(tf) is None for tf in self.fits):
             raise ValueError('OutlineMask needs a fit with the compiled passes (compiled_fit.install)')
         self.ring = rings(behind_sample(fit.T, round((self.tf.proj.rays_per_view // fit.group) ** 0.5)))
-        self.widths, self.misfit = None, {}
+        self.widths, self.misfit, self.each_scan = None, {}, each_scan
 
     def _misfit(self):
-        """Returns each pixel's misfit: the larger of the squares of the changes of its path and of its strain that its data ask for, each over its
-        counting error. Pixels outside the likelihood get NaN."""
-        fit, system = self.tf.fit, self.tf.fast.ray_system()
+        """Returns each pixel's misfit: the largest of the squares of the changes of its path and of its strain in each metal that its data ask for, each
+        over its counting error. Pixels outside the likelihood get NaN."""
+        squares = np.stack([self._metal_misfit(tf) for tf in self.fits])
+        return np.where(np.isnan(squares).all(0), np.nan, np.nan_to_num(squares).max(0))
+
+    @staticmethod
+    def _metal_misfit(tf):
+        """Returns each pixel's misfit for one metal's path and strain."""
+        fit, system = tf.fit, tf.fast.ray_system()
         G = system['G'].double().reshape(-1, fit.group, 3).sum(1)[:, :2]
         F = system['F'].double().diagonal(dim1=1, dim2=2).reshape(-1, fit.group, 3).sum(1)[:, :2]
         square = torch.where(F > 0, G ** 2 / F.clamp_min(1e-300), torch.zeros_like(G)).max(1).values
@@ -91,13 +100,18 @@ class OutlineMask:
     @torch.no_grad()
     def find(self):
         """Chooses the pixels and takes them out of the likelihood, for the fit's present state. Returns widths. The attribute misfit then holds each
-        ring's misfit over the usual one."""
-        tf, fit = self.tf, self.tf.fit
-        tf.refresh_spread()
-        tf._sync_if_needed()
-        inside, outside, self.misfit = ring_widths(self._misfit(), self.ring)
-        self.widths = inside, outside
-        keep = torch.as_tensor(((self.ring > inside) | (self.ring < -outside)).reshape(-1), device=fit.device)
-        fit.set_ray_mask(keep if fit.ray_weight is None else fit.ray_weight[::fit.group] * keep)
-        fit._data_memo = None
+        ring's misfit over the usual one, or a list with these numbers for each scan."""
+        for tf in self.fits:
+            tf.refresh_spread()
+            tf._sync_if_needed()
+        square, views = self._misfit().reshape(self.ring.shape), len(self.ring)
+        last = np.cumsum([len(angles) for _, angles in self.tf.proj.series]) if self.each_scan else [views]
+        found = [ring_widths(square[a:b], self.ring[a:b]) for a, b in zip([0, *last[:-1]], last)]
+        self.widths, self.misfit = ([f[:2] for f in found], [f[2] for f in found]) if self.each_scan else (found[0][:2], found[0][2])
+        inside, outside = (np.concatenate([np.full(b - a, f[k]) for a, b, f in zip([0, *last[:-1]], last, found)])[:, None, None] for k in (0, 1))
+        for tf in self.fits:
+            fit = tf.fit
+            keep = torch.as_tensor(((self.ring > inside) | (self.ring < -outside)).reshape(-1), device=fit.device)
+            fit.set_ray_mask(keep if fit.ray_weight is None else fit.ray_weight[::fit.group] * keep)
+            fit._data_memo = None
         return self.widths
