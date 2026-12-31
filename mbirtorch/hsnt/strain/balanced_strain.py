@@ -27,6 +27,7 @@ LOCATION_FILL = 1e-3       # ... nor does an edge whose four voxels are filled l
 SOLID_FILL = 0.5           # drop_specks: a voxel above this fill counts as solid
 BLOCK_SIDE = 3             # ... a piece of solid voxels needs a block of this many voxels a side to hold strain
 REACH = 2                  # ... and a voxel that is not solid holds strain at most this many voxels away from such a piece
+SOLVE = torch.float32      # the type of the vectors of the step's conjugate gradients. The fit keeps its strain in single precision too
 PROJECT_TOL = 1e-8         # the forces that a projection leaves, as a share of those that it found
 PROJECT_ITERS = 2000       # ... and its iterations, at most
 INNER_TOL = 1e-4           # the same two numbers for the projections inside the step's conjugate gradients
@@ -100,6 +101,11 @@ def parabola_minimum(points):
     return 0.5 * (x0 + x1) - d1 / curve if curve > 0 else None
 
 
+def dot(a, b):
+    """Returns the sum of the products of the arrays a and b. The sum is in double precision."""
+    return float((a * b).sum(dtype=torch.float64))
+
+
 class BalancedStrain:
     """The strain step in equilibrium for the TomoFit tf. start() makes the fit use this class's ray model and strain spread.
 
@@ -149,12 +155,13 @@ class BalancedStrain:
         fill = fill[self.box]
         parts = torch.stack([fill] + [edge_mean(fill, c) for c in SHEAR_AXES])
         parts = parts * (parts > LOCATION_FILL)
-        self.balance = FastBalance(parts, self.nu)
+        if self.whole_body is None:                                            # the whole sample has one balance (several_metals.JointStrain)
+            self.balance = FastBalance(parts, self.nu)
         places = parts[[0, 0, 0, 1, 2, 3]]
         self.held = places > 0                                                 # (6, m, m, m): the box's locations that hold strain
         self.count = max(int(self.held.sum()), 1)
         twice = torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=fill.device)[:, None, None, None]   # each shear stands for two entries
-        self.weight = torch.where(self.held, places, torch.ones_like(places)) * twice
+        self.weight = (torch.where(self.held, places, torch.ones_like(places)) * twice).to(SOLVE)
         for d in range(1, 4):                                                  # along each axis: the differences whose locations all hold strain
             size = self.held.shape[d] - PRIOR_ORDER
             on = self.held.narrow(d, 0, size)
@@ -263,7 +270,7 @@ class BalancedStrain:
 
     def _prior_gradient(self, x):
         """The prior's gradient at x. It also sets the curvature of _prior_curvature, a quadratic bound of the prior that touches it at x."""
-        self._bounds = [2 * self._cell * b_tilde_by_definition(self._differences(x, k), self._scale, tomo.QGGMRF_P, tomo.QGGMRF_Q, tomo.QGGMRF_T)
+        self._bounds = [(2 * self._cell * b_tilde_by_definition(self._differences(x, k), self._scale, tomo.QGGMRF_P, tomo.QGGMRF_Q, tomo.QGGMRF_T)).to(SOLVE)
                         for k in range(3)]
         return self._prior_curvature(x)
 
@@ -326,14 +333,14 @@ class BalancedStrain:
         """The data's Gauss-Newton curvature times d, plus the prior's."""
         _, U, trace = self._offset().fwd(self.tf.V, self._whole(d))
         z = torch.cat([torch.zeros_like(U), U] + ([trace] if self.tf.anisotropic else []), 1).to(F.dtype)
-        return self._to_strain(torch.einsum('pab,pb->pa', F, z)) + self._prior_curvature(d)
+        return self._to_strain(torch.einsum('pab,pb->pa', F, z)).to(d.dtype) + self._prior_curvature(d)
 
     # ---- the step
     def _solve(self, F, g, iters):
         """The minimizer over the strains in equilibrium of the quadratic model with the gradient g and the curvature of F and the prior, by at most
         iters conjugate-gradient iterations. The preconditioner is the projection onto the equilibrium. It also divides each spatial frequency
-        by the prior's curvature there. Returns the direction and what the solve took."""
-        info = dict(projections=0)
+        by the prior's curvature there. The vectors have the type SOLVE. Returns the direction in double precision and what the solve took."""
+        info, g = dict(projections=0), g.to(SOLVE)
 
         def balanced(r):
             z, said = self.balance.project(self._unweigh(r), INNER_TOL, INNER_ITERS)
@@ -342,9 +349,9 @@ class BalancedStrain:
 
         r = -g * self.held
         z = balanced(r)
-        data = float((z * (self._curvature(F, z) - self._prior_curvature(z))).sum())
-        ratio = self._cell / self._scale ** 2 * float((z * z).sum()) / data if data > 0 else 0.0            # the prior's curvature over the data's
-        damp = 1 + ratio * self._prior_symbol()
+        data = dot(z, self._curvature(F, z) - self._prior_curvature(z))
+        ratio = self._cell / self._scale ** 2 * dot(z, z) / data if data > 0 else 0.0            # the prior's curvature over the data's
+        damp = (1 + ratio * self._prior_symbol()).to(SOLVE)
 
         def precondition(r):
             u = torch.fft.rfftn(self._power(balanced(r), 0.5), dim=(1, 2, 3))
@@ -352,28 +359,28 @@ class BalancedStrain:
             return self.balance.project(u, INNER_TOL, INNER_ITERS)[0]
 
         z = precondition(r)
-        p, d, rz = z.clone(), torch.zeros_like(g), float((r * z).sum())
+        p, d, rz = z.clone(), torch.zeros_like(g), dot(r, z)
         first, it = rz, 0
         while it < iters and rz > SOLVED * first:
             q = self._curvature(F, p)
-            pq = float((p * q).sum())
+            pq = dot(p, q)
             if not pq > 0:
                 break
             d, r = d + rz / pq * p, r - rz / pq * q * self.held
             new = precondition(r)
-            beta = max(float((r * (new - z)).sum()) / rz, 0.0)                 # the form that a preconditioner with rounded projections needs
-            z, rz, p, it = new, float((r * new).sum()), new + beta * p, it + 1
+            beta = max(dot(r, new - z) / rz, 0.0)                 # the form that a preconditioner with rounded projections needs
+            z, rz, p, it = new, dot(r, new), new + beta * p, it + 1
         info.update(iters=it, left=math.sqrt(max(rz, 0.0) / first) if first > 0 else 0.0)
-        return self.balance.project(d, PROJECT_TOL, PROJECT_ITERS)[0], info
+        return self.balance.project(d.double(), PROJECT_TOL, PROJECT_ITERS)[0], info
 
     def step(self, iters=100):
         """Moves the strain once. iters is the most conjugate-gradient iterations of the solve. Returns the move (RMS) and the decrease of the data
         loss plus the prior. The attribute last holds more about the step."""
         tf, E = self.tf, self._parts(self.tf.E)
         F, G = self._ray_system()
-        g = self._to_strain(G) + self._prior_gradient(E)
+        g = (self._to_strain(G) + self._prior_gradient(E)).to(SOLVE)
         d, info = self._solve(F, g, iters)
-        slope, curve = float((g * d).sum()), float((d * self._curvature(F, d)).sum())
+        slope, curve = dot(g, d), dot(d, self._curvature(F, d))
         before = float(tf.data_loss()) + self.prior(E)
         length = -slope / curve if curve > 0 else 1.0
         for _ in range(LINE_TRIES):

@@ -22,8 +22,8 @@ import warnings
 import torch
 
 from . import compiled_fit
-from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVED,
-                              BalancedStrain, drop_specks, parabola_minimum)
+from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVE, SOLVED,
+                              BalancedStrain, dot, drop_specks, parabola_minimum)
 from .geometry import directions_from_weights
 from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2, _warn_once
 from .nvrtc_balance import FastBalance
@@ -163,16 +163,15 @@ class JointStrain:
         for part in self.parts:
             part.whole_body = whole
             part._make_body()
-            w = part.weight / torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=torch.float64, device=part.weight.device)[:, None, None, None]
+            w = part.weight / torch.tensor([1.0, 1, 1, 2, 2, 2], dtype=part.weight.dtype, device=part.weight.device)[:, None, None, None]
             fills.append(torch.where(part.held, w, torch.zeros_like(w)))
         self.stiffness = [s * w for s, w in zip(self.shares, fills)]           # (6, n, n, n) for each metal: the fill times the modulus
-        self.shear = [w * _shear(nu) / _shear(self.nu) for w, nu in zip(self.stiffness, self.ratios)]
-        self.volume = [w[0] * _volume(nu) / _volume(self.nu) for w, nu in zip(self.stiffness, self.ratios)]
+        self.shear, self.volume = ([of(nu) / of(self.nu) for nu in self.ratios] for of in (_shear, _volume))       # the factors for its two elastic constants
         self.held = torch.stack([part.held for part in self.parts])
         self.count = max(int(self.held.sum()), 1)
-        self.total = sum(self.shear)
+        self.total = sum(w.double() * c for w, c in zip(self.stiffness, self.shear))
         self.on = self.total > LOCATION_FILL * min(self.shares)
-        self.bulk = sum(self.volume) * self.on[0]
+        self.bulk = sum(w[0].double() * c for w, c in zip(self.stiffness, self.volume)) * self.on[0]
         self.balance = FastBalance(torch.cat([(self.total * self.on)[[0, 3, 4, 5]], self.bulk[None]]), self.nu)
 
     def refresh_body(self):
@@ -191,17 +190,18 @@ class JointStrain:
         displacement."""
         mean = self.common(y)
         put, said = self.balance.project(mean, tol, iters)
-        return (y - (mean - put)[None]) * self.held, said
+        return (y - (mean - put).to(y.dtype)[None]) * self.held, said
 
     def common(self, y):
         """Returns the one strain (6, n, n, n) that puts the same stress on the whole sample's stiffness as the metals' strains y put on theirs."""
-        mu, lam = _shear(self.nu), _volume(self.nu)
-        stress = sum(2 * mu * w * x for w, x in zip(self.shear, y))
-        stress[:3] += sum(lam * w * x[:3].sum(0) for w, x in zip(self.volume, y))
+        mu, lam, stress = _shear(self.nu), _volume(self.nu), torch.zeros(y.shape[1:], dtype=torch.float64, device=y.device)
+        for w, shear, volume, x in zip(self.stiffness, self.shear, self.volume, y):
+            stress += 2 * mu * shear * (w.double() * x)
+            stress[:3] += lam * volume * (w[0].double() * x[:3].sum(0))
         least = torch.finfo(torch.float64).tiny
         trace = stress[:3].sum(0) / (2 * mu * self.total[0] + 3 * lam * self.bulk).clamp_min(least)
         stress[:3] -= lam * self.bulk * trace
-        return stress / (2 * mu * self.total).clamp_min(least) * self.on
+        return stress.div_((2 * mu * self.total).clamp_min(least)).mul_(self.on)
 
     def _put_in_balance(self):
         y = self._state() * self.held
@@ -238,7 +238,7 @@ class JointStrain:
         a metal without a spread."""
         out, dt = [], self.fits[0].V.dtype
         for part, of, one in zip(self.parts, y.split(WITH_SPREAD, 1), slopes):
-            out.append(part._to_strain(of[:, :SUMS].to(dt)) + (0 if one is None else one.back(of[:, SUMS:])))
+            out.append((part._to_strain(of[:, :SUMS].to(dt)) + (0 if one is None else one.back(of[:, SUMS:]))).to(SOLVE))
         return torch.stack(out)
 
     def _to_rays(self, d, slopes):
@@ -247,7 +247,7 @@ class JointStrain:
         for part, one, by in zip(self.parts, d, slopes):
             _, U, trace = part._offset().fwd(part.tf.V, part._whole(one))
             z += [torch.zeros_like(U), U, trace, torch.zeros_like(U).expand(-1, WITH_SPREAD - SUMS) if by is None else by.fwd(one)]
-        return torch.cat([x.double() for x in z], 1)
+        return torch.cat([x.to(SOLVE) for x in z], 1)
 
     def _typical(self):
         """Returns the size of the change of every number of the rays (rays, 5 metals) for a change of the strain by one everywhere. The paths do not change."""
@@ -289,29 +289,29 @@ class JointStrain:
             return z
         r = -g * self.held
         z = balanced(r)
-        data = float((z * (curvature(z) - self._each('_prior_curvature', z))).sum())
+        data = dot(z, curvature(z) - self._each('_prior_curvature', z))
         first = self.parts[0]
-        ratio = first._cell / first._scale ** 2 * float((z * z).sum()) / data if data > 0 else 0.0
-        damp = 1 + ratio * first._prior_symbol()
+        ratio = first._cell / first._scale ** 2 * dot(z, z) / data if data > 0 else 0.0
+        damp = (1 + ratio * first._prior_symbol()).to(SOLVE)
 
         def precondition(r):
             u = torch.fft.rfftn(self._power(balanced(r), 0.5), dim=(2, 3, 4))
             u = self._power(torch.fft.irfftn(u / damp, s=r.shape[2:], dim=(2, 3, 4)), -0.5)
             return self.project(u, INNER_TOL, INNER_ITERS)[0]
         z = precondition(r)
-        p, d, rz = z.clone(), torch.zeros_like(g), float((r * z).sum())
+        p, d, rz = z.clone(), torch.zeros_like(g), dot(r, z)
         start, it = rz, 0
         while it < iters and rz > SOLVED * start:
             q = curvature(p)
-            pq = float((p * q).sum())
+            pq = dot(p, q)
             if not pq > 0:
                 break
             d, r = d + rz / pq * p, r - rz / pq * q * self.held
             new = precondition(r)
-            beta = max(float((r * (new - z)).sum()) / rz, 0.0)
-            z, rz, p, it = new, float((r * new).sum()), new + beta * p, it + 1
+            beta = max(dot(r, new - z) / rz, 0.0)
+            z, rz, p, it = new, dot(r, new), new + beta * p, it + 1
         info.update(iters=it, left=math.sqrt(max(rz, 0.0) / start) if start > 0 else 0.0)
-        return self.project(d, PROJECT_TOL, PROJECT_ITERS)[0], info
+        return self.project(d.double(), PROJECT_TOL, PROJECT_ITERS)[0], info
 
     def step(self, iters=100):
         """Moves the strains of all metals once. The metals' global parameters follow, because a metal's lattice constant and its mean strain move its Bragg edges
@@ -324,13 +324,13 @@ class JointStrain:
             tf._sync_if_needed()
         block = SpectraFollowers(self.fits, self._typical(), spread=True)
         G, data = block.system
-        G = G.double() - block.cross_t(block.solve(block.gradient))
+        G = G - block.cross_t(block.solve(block.gradient))
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
         slopes = [SpreadSlopes(part) if getattr(part.tf, 'edge_spread', False) else None for part in self.parts]
         curvature = lambda x: self._curvature(x, block, slopes)
-        g = self._to_strain(G, slopes) + self._each('_prior_gradient', E)
+        g = (self._to_strain(G, slopes) + self._each('_prior_gradient', E)).to(SOLVE)
         d, info = self._solve(curvature, g, iters)
-        slope, curve = float((g * d).sum()), float((d * curvature(d)).sum())
+        slope, curve = dot(g, d), dot(d, curvature(d))
         before, start = float(data) + self.prior(E) + block.penalty(), block.state()
         whole, share, crossed = -slope / curve if curve > 0 else 1.0, 1.0, block.cross(self._to_rays(d, slopes))
 
@@ -423,7 +423,7 @@ class SpectraFollowers:
 
     def _outside(self, a, shape):
         """Returns the adjoint of _inside applied to a (pixels, rank), as an array (rays, numbers) of the shape shape."""
-        return torch.bmm(self.factor, a[..., None])[..., 0].view(shape).double()
+        return torch.bmm(self.factor, a[..., None])[..., 0].view(shape)
 
     def cross(self, z):
         """Returns the change of the followers' gradient for the rays' change z (rays, numbers)."""
@@ -437,7 +437,7 @@ class SpectraFollowers:
         """Returns the data's curvature times the rays' change z (rays, numbers) with the followers at their best."""
         a = self._inside(z)
         u = self.solve(compiled_fit._ray_sums(self.shared, a))
-        return self._outside(a - self.shared @ u.to(self.shared.dtype), z.shape)
+        return self._outside(a - self.shared @ u.to(self.shared.dtype), z.shape).to(z.dtype)
 
     def of_rays(self):
         """Returns the curvature of each ray alone (rays, numbers, numbers). It is at least as large as the pixels' own curvature."""
@@ -591,12 +591,12 @@ class JointVolume(VolumeStep):
         size = max(math.sqrt(float((tf.E.double() ** 2).sum() / tf.V.double().sum())) for tf in fits)           # the strain's, in a voxel of metal
         block = SpectraFollowers(fits, torch.tensor([1.0, size, size] * R, device=v.device).expand(fits[0].fit.P, -1))
         G, data = block.system
-        G = G.double() - block.cross_t(block.solve(block.gradient))
+        G = G - block.cross_t(block.solve(block.gradient))
         of_volumes = lambda: sum(tf._dens_prior_value(tf.V) for tf in fits)
         before = data + of_volumes() + block.penalty()
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
 
-        moved = PlacementFollowers(place, block.curvature, G) if place is not None and place.slopes is not None else None
+        moved = PlacementFollowers(place, block.curvature, G.double()) if place is not None and place.slopes is not None else None
         if moved is not None:
             G, reduced, scans_own = moved.gradient, moved.reduce, moved.own
         else:
@@ -604,7 +604,7 @@ class JointVolume(VolumeStep):
         start_rays = [step.strain._offset() for step in steps]
         inside = (v >= 0) & (v < full) & near
         slopes = [VolumeSlopes(rays, V, tf.E, (i / f).to(dt)) for rays, V, tf, i, f in zip(start_rays, volumes, fits, inside, full)]
-        fwd = lambda x: torch.cat([part for s, one in zip(slopes, x) for part in s.fwd(one.contiguous().to(dt))[:SUMS]], 1).double()
+        fwd = lambda x: torch.cat([part for s, one in zip(slopes, x) for part in s.fwd(one.contiguous().to(dt))[:SUMS]], 1)
         back = lambda y: torch.stack([s.back(*y[:, SUMS * r:SUMS * (r + 1)].to(dt).split(1, 1)) for r, s in enumerate(slopes)])
         weights = [tf._dens_wts(V) for tf, V in zip(fits, volumes)]
         prior = lambda x: torch.stack([tf.dens_lap(one[..., None], w)[..., 0] for tf, one, w in zip(fits, x, weights)])
@@ -628,7 +628,7 @@ class JointVolume(VolumeStep):
             if moved is not None:
                 place.install(places)                       # the model is that of the start
             z = fwd(new - v)
-            said = own * length * (2 - length) + scans_own - float((g * (new - v)).sum() + 0.5 * ((new - v) * prior(new - v)).sum()) - 0.5 * float((z * reduced(z)).sum())
+            said = own * length * (2 - length) + scans_own - float((g * (new - v)).sum() + 0.5 * ((new - v) * prior(new - v)).sum()) - 0.5 * dot(z, reduced(z))
             to = None
             if moved is not None:
                 m = place.capped(length * whole)
