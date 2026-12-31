@@ -1,0 +1,160 @@
+"""Tests of strain fits of samples of several metals: the compiled passes over the spectra with a second metal in the rays, against the package's own passes in double precision.
+They need a CUDA device."""
+import numpy as np
+import pytest
+import torch
+
+from mbirtorch.hsnt.strain.model import FitB, Hybrid2
+from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
+from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
+from mbirtorch.hsnt.strain.several_metals import JointStrain, link
+from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
+
+METALS = [('bcc', 2.8665), ('fcc', 3.595)]
+PULSE = [0.0, 0.0006, 0.0, 0.00005, 3.2, 0.0041]
+GROUP, PIXELS, BINS = 4, 96, 260
+
+
+def scene():
+    """Returns one FitB of both metals in double precision, and one FitB in single precision for each metal, all with the same data and rays."""
+    lam = np.linspace(1.9, 4.5, BINS)
+    dose = np.full(BINS, 900.0)
+    draw = torch.Generator().manual_seed(3)
+    rand = lambda *s: torch.rand(*s, generator=draw, dtype=torch.float64)
+    P = PIXELS * GROUP
+    W = (30 * rand(PIXELS, 2)).repeat_interleave(GROUP, 0) + 3 * rand(P, 2)
+    W[:GROUP * 4, 1] = 0                                                                  # some pixels see the first metal alone
+    eps, trace = 2e-3 * (rand(P, 2) - 0.5), 1e-3 * (rand(P, 2) - 0.5)
+    sd = 1e-3 * (0.5 + rand(P, 2))
+    decs = []
+
+    def model(which, dtype):
+        M = Hybrid2(lam, dose, [(METALS[r][0], (METALS[r][1] * 0.99, METALS[r][1] * 1.01)) for r in which], n_contam=0, device='cuda', dtype=dtype)
+        g = torch.zeros(M.n_global, dtype=torch.float64)
+        for slot, r in enumerate(which):
+            ns, sl = M.mats[slot]['ns'].cpu().numpy(), M.slices[slot]
+            wave = np.random.default_rng(r)
+            M.set_dec(slot, 0.9 + 0.2 * wave.random(len(ns)), 0.05 * wave.random(len(ns)))
+            g[sl['a']] = METALS[r][1] * (1 + 1e-4)
+            g[sl['h'][0]:sl['h'][1]] = torch.as_tensor(0.02 + 0.02 * wave.random(len(ns)))
+            g[sl['c'][0]], g[sl['c'][0] + 1] = 0.006, 0.012
+        g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor(PULSE, dtype=torch.float64)
+        return M, g.cuda()
+
+    def fit(which, dtype, T):
+        M, g = model(which, dtype)
+        cut = lambda x: x[:, which].to('cuda', dtype)
+        out = FitB(M, T.to('cuda', dtype), g, cut(W), torch.zeros(M.J, M.K, device='cuda', dtype=dtype), eps=torch.cat([cut(eps), cut(trace)], 1), chunk=4096)
+        out.eps_sd = cut(sd)
+        out.set_group(GROUP)
+        return out
+    both = fit([0, 1], torch.float64, torch.ones(PIXELS, BINS, dtype=torch.float64))
+    with torch.no_grad():
+        clean = both.group_mean(both.mean(slice(0, P), cache=both._state(both.g))[0])
+    T = (clean * (1 + 0.03 * torch.randn(clean.shape, generator=torch.Generator('cuda').manual_seed(1), device='cuda', dtype=torch.float64))).clamp_min(1e-4)
+    both.T = T
+    ones = [fit([r], torch.float32, T) for r in (0, 1)]
+    fast = [FastSpectra(f) for f in ones]
+    fast[0].others, fast[1].others = [fast[1]], [fast[0]]
+    return both, fast
+
+
+def test_both_metals_passes_give_the_loss_and_the_rays_equations_of_the_whole_sample():
+    both, fast = scene()
+    whole = float(both.data_loss())
+    G, F = both.ray_system(slice(0, both.P), both._state(both.g))
+    for r, one in enumerate(fast):
+        s = one.ray_system()
+        assert abs(one.data_loss() / whole - 1) < 1e-5 and abs(s['loss'] / whole - 1) < 1e-5
+        take = [r, 2 + r, 4 + r]
+        assert float((s['G'] - G[:, take]).abs().max() / G[:, take].abs().max()) < 1e-3
+        assert float((s['F'] - F[:, take][:, :, take]).abs().max() / F[:, take][:, :, take].abs().max()) < 1e-3
+
+
+def test_the_system_of_all_metals_has_their_shared_information():
+    both, fast = scene()
+    G, F = both.ray_system(slice(0, both.P), both._state(both.g))
+    s = fast[0].metals_system()
+    order = [0, 2, 4, 1, 3, 5]
+    assert abs(s['loss'] / float(both.data_loss()) - 1) < 1e-5
+    assert float((s['G'] - G[:, order]).abs().max() / G.abs().max()) < 1e-3
+    assert float((s['F'] - F[:, order][:, :, order]).abs().max() / F.abs().max()) < 1e-3
+
+
+N, STRAIN = 16, 1e-3
+ANGLES = np.linspace(0, np.pi, 12, endpoint=False)
+MOUNTS = [((0, 1, 2), (1, 1, 1), (0.3, -0.2, 0.25), (1.0, -0.7, 0.5)), ((1, 2, 0), (1, 1, 1), (0.0, 0.4, -0.3), (1.5, -1.0, 0.5)),
+          ((2, 0, 1), (1, 1, 1), (0.2, 0.1, 0.0), (-1.0, 0.5, 0.8))]
+MODULI = [210e9, 140e9]
+
+
+def cored_ball(outer, inner):
+    """Returns the volume fractions of a shell and of the core that fills it (N, N, N, 2)."""
+    p = (torch.arange(8 * N, dtype=torch.float32, device='cuda') + 0.5) / 8 - N / 2
+    r2 = p[:, None, None] ** 2 + p[None, :, None] ** 2 + p[None, None, :] ** 2
+    mean = lambda x: x.float().reshape(N, 8, N, 8, N, 8).mean((1, 3, 5))
+    return torch.stack([mean((r2 < outer ** 2) & (r2 >= inner ** 2)), mean(r2 < inner ** 2)], -1)
+
+
+def joint_fit(smooth_sd=3e-4):
+    """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
+    zero."""
+    V = cored_ball(0.36 * N, 0.2 * N)
+    lam = np.linspace(1.9, 4.5, 160)
+    fits = []
+    for r, (lattice, a) in enumerate(METALS):
+        M = Hybrid2(lam, np.full_like(lam, 1e6), [(lattice, (a * 0.99, a * 1.01))], n_contam=0, device='cuda')
+        M.set_dec(0, np.ones(len(M.mats[0]['ns'])), np.zeros(len(M.mats[0]['ns'])))
+        g, sl = torch.zeros(M.n_global, dtype=torch.float64, device='cuda'), M.slices[0]
+        g[sl['a']] = a; g[sl['h'][0]:sl['h'][1]] = 0.2; g[sl['c'][0]] = 0.1
+        g[M.res_sl[0]:M.res_sl[0] + 6] = torch.tensor(PULSE, dtype=torch.float64)
+        base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False)
+        P = sum(base.counts)
+        fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 1, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 1, device='cuda'), chunk=4096)
+        tf = TomoFit(fit, base, V[..., r:r + 1].clone(), torch.zeros(N, N, N, 1, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=[(MODULI[r], 0.29)])
+        tf.set_transmission_average(2)
+        tf.proj = FastTraced(tf.proj, cut=V[..., r])
+        tf.edge_spread = tf.edge_skew = True
+        tf.sync()
+        fits.append(tf)
+    link(fits)
+    strain = JointStrain(fits, smooth_sd, MODULI)
+    strain.start()
+    misfit = torch.zeros(2, 6, N, N, N, dtype=torch.float64, device='cuda')
+    misfit[1, :3] = -2 * STRAIN                                                              # the core was too large for its hole
+    x = (torch.arange(N, dtype=torch.float64, device='cuda') - (N - 1) / 2) / N
+    misfit[:, 0] += STRAIN * x[None, None, :, None]
+    true, _ = strain.project(misfit * strain.held, 1e-10, 2000)
+    strain._set(true)
+    strain.refresh_spread()
+    pixels = torch.arange(len(fits[0].fit._T), device='cuda', dtype=torch.int32)
+    T = fits[0].fast.model(pixels)
+    for tf in fits:
+        tf.fit.T = T
+    strain._set(torch.zeros_like(true))
+    strain.refresh_spread()
+    return strain, true
+
+
+def test_the_strain_of_a_pressed_in_core_has_the_closed_form_stress():
+    strain, true = joint_fit()
+    again, _ = strain.project(true, 1e-10, 2000)
+    assert float((again - true).norm() / true.norm()) < 1e-6
+    forces = sum(w * x for w, x in zip(strain.stiffness, true)) / strain.total.clamp_min(1e-12)
+    assert float((strain.balance.project(forces, 1e-10, 2000)[0] - forces).norm() / forces.norm()) < 1e-6
+    core = strain.stiffness[1][0] > 0.99 * strain.shares[1]
+    inside = [float(true[1, k][core].mean()) for k in range(3)]                               # the core's pressure is even: all its normal strains agree
+    assert max(inside) < 0 and abs(max(inside) / min(inside) - 1) < 0.15
+
+
+def test_the_joint_steps_find_both_metals_strains():
+    strain, true = joint_fit()
+    first, errors = strain.data_loss(), [1.0]
+    for _ in range(4):
+        strain.step(40)
+        assert strain.last['decrease'] > 0
+        errors.append(float((strain._state() - true).norm() / true.norm()))
+    assert strain.data_loss() < 0.02 * first
+    assert all(b < a for a, b in zip(errors, errors[1:])) and errors[-1] < 0.3

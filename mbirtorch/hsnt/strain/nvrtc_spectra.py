@@ -1,7 +1,7 @@
 """Compiled passes over the spectra of a tomographic strain fit: the data loss, its gradients and its Fisher information.
 
 FastSpectra gives what FitB (model.py) gives with data_loss, ray_system, global_system and its Jacobians, to single precision, in a
-small part of their time. It covers one material with a harmonic texture of the degrees 4, 6 and 8 (shape model 'cubic468'), elastic anisotropy, the
+small part of their time. One FastSpectra covers one material with a harmonic texture of the degrees 4, 6 and 8 (shape model 'cubic468'), elastic anisotropy, the
 edges' spread and skew, averaged rays, a detector gain and ray weights. unsupported() says what a fit has that it does not cover.
 
 The metal's own spread of strain (its microstrain) may have a second part besides the normal one, whose law has heavy tails: the broadening by the
@@ -12,6 +12,10 @@ The detector may see more light than the sample transmits, for example that of t
 holds such light (see FastSpectra), and None stands for no light. The package's passes do not know it.
 
 An edge may also show a strain on a ray that differs from the ray's mean strain, for example because the texture weights the grains along the ray. put_moves() gives these differences to the passes. The package's passes do not know them.
+
+A sample of several metals has one FastSpectra for each metal. The transmission of a ray is the product of the metals' transmissions. The attribute others
+lists the FastSpectra of the other metals, and every pass multiplies each ray's light by what they transmit. The pulse kernel, the data and the detector gain
+must be the same for all.
 
 The grains may take out less than the sum of their planes. set_extinction() gives the law to the passes. The law depends on how far a
 wavelength lies below the edge, so its profile moves with the edge when the metal is strained. The passes take this in full next to an edge, and to first order
@@ -55,8 +59,9 @@ struct Tables { const Edge* edges; const float4 *below, *height, *below_a, *heig
 // normal part of the metal's own spread. With LAWS > 1 the metal has a second part, and its law for each edge is a sum of LAWS normal laws.
 // laws[e LAWS + j] holds the share of the metal and the variance of law j for edge e, which adds to the spread's square before alpha scales both. After them come their derivatives with respect to the UNKNOWNS
 // numbers that describe the metal's own spread, in the same order. The first of these is the square of the normal part.
+// veil[ray FINE + i] is what the sample's other metals transmit of ray number ray of the chunk in fine bin i. It is null for one metal.
 // moves[ray EDGES + e] is a strain that edge e shows besides alpha times the ray's strain and beta times its trace, for the ray counted over all pixels.
-struct Rays { const float *path, *strain, *trace, *spread, *cumulant; const float4* texture; const float2* laws; const float* moves; };
+struct Rays { const float *path, *strain, *trace, *spread, *cumulant; const float4* texture; const float2* laws; const float* moves; const float* veil; };
 
 __device__ __forceinline__ float density(float z) { return 0.3989422804014327f * expf(-0.5f * z * z); }
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
@@ -223,7 +228,7 @@ __device__ __forceinline__ void light(const int* pixels, const Tables& t, const 
         float sum = 0.0f;
         for (int r = 0; r < RAYS; ++r) {
             const Bin b = attenuation<WHAT>(p, t, r, i, n, common, own);
-            const float y = expf(-p.way[r] * b.mu);
+            const float y = expf(-p.way[r] * b.mu) * (in.veil ? in.veil[(pixel * RAYS + r) * (long long)FINE + i] : 1.0f);
             sum += y;
             if (WHAT) {
                 float* out = slopes + ((pixel * RAYS + r) * 3) * (long long)FINE + i;
@@ -235,9 +240,22 @@ __device__ __forceinline__ void light(const int* pixels, const Tables& t, const 
         mean[pixel * FINE + i] = sum * (1.0f / RAYS);
     }
 }
+// Multiplies veil[pixel RAYS + r][i] by what this metal transmits of ray r of the chunk's pixel in fine bin i.
+__device__ __forceinline__ void dim(const int* pixels, const Tables& t, const Rays& in, float* veil)
+{
+    __shared__ Pixel p;
+    const long long pixel = blockIdx.x;
+    p.load(t, in, (long long)pixels[pixel] * RAYS);
+    for (int i = threadIdx.x; i < FINE; i += THREADS) {
+        const int n = p.covered(i);
+        const float4 common = t.below[n * FINE + i];
+        for (int r = 0; r < RAYS; ++r) veil[(pixel * RAYS + r) * (long long)FINE + i] *= expf(-p.way[r] * attenuation<0>(p, t, r, i, n, common).mu);
+    }
+}
 #define TABLES const Edge* edges, const float4* below, const float4* height, const float4* below_a, const float4* height_a, const float* kept, const float4* below_strain, const float4* below_trace
-#define RAY_MAPS const float* path, const float* strain, const float* trace, const float* spread, const float* cumulant, const float4* texture, const float2* laws, const float* moves
-#define MAKE_INPUTS const Tables t = {edges, below, height, below_a, height_a, kept, below_strain, below_trace}; const Rays in = {path, strain, trace, spread, cumulant, texture, laws, moves};
+#define RAY_MAPS const float* path, const float* strain, const float* trace, const float* spread, const float* cumulant, const float4* texture, const float2* laws, const float* moves, const float* veil
+#define MAKE_INPUTS const Tables t = {edges, below, height, below_a, height_a, kept, below_strain, below_trace}; const Rays in = {path, strain, trace, spread, cumulant, texture, laws, moves, veil};
+extern "C" __global__ void transmit(const int* pixels, TABLES, RAY_MAPS, float* out) { MAKE_INPUTS dim(pixels, t, in, out); }
 extern "C" __global__ void light_only(const int* pixels, TABLES, RAY_MAPS, float* mean) { MAKE_INPUTS light<0>(pixels, t, in, mean, nullptr); }
 extern "C" __global__ void light_by_strain(const int* pixels, TABLES, RAY_MAPS, float* mean, float* slopes)
 { MAKE_INPUTS light<BY_STRAIN>(pixels, t, in, mean, slopes); }
@@ -263,7 +281,7 @@ __device__ __forceinline__ void globals(const int* pixels, const Tables& t, cons
         for (int r = 0; r < RAYS; ++r) {
             const float4 x = p.term[r];
             const Bin b = attenuation<0>(p, t, r, i, n, common);
-            const float y = expf(-p.way[r] * b.mu), v = y * p.way[r];
+            const float y = expf(-p.way[r] * b.mu) * (in.veil ? in.veil[(pixel * RAYS + r) * (long long)FINE + i] : 1.0f), v = y * p.way[r];
             float by_a = p.limited[r] ? 0.0f : dot4(x, t.below_a[n * FINE + i]);
             sum += y;
             for (int e = 0; e < EDGES; ++e) {
@@ -352,7 +370,7 @@ extern "C" __global__ void normal(const int* pixels, const float* model, const f
     }
 }
 '''
-NAMES = ('light_only', 'light_by_strain', 'light_by_texture', 'light_by_own', 'light_by_globals', 'light_by_globals_and_micro', 'compare', 'normal')
+NAMES = ('transmit', 'light_only', 'light_by_strain', 'light_by_texture', 'light_by_own', 'light_by_globals', 'light_by_globals_and_micro', 'compare', 'normal')
 
 
 def band_slopes(fit):
@@ -410,6 +428,7 @@ class FastSpectra:
         self.own_spread = lambda: 0.0                   # gives the normal part of the metal's own spread of strain that fit.eps_sd holds
         self.moves = None                               # what put_moves was given, in the order of the kernels' edges
         self.extinction, self.per_plane = None, None
+        self.others = []                                # the FastSpectra of the sample's other metals
 
     def set_second_spread(self, laws):
         """Adds a second part to the metal's own spread of strain, as a sum of normal laws. laws is a function of the planes' spacings (angstrom) and of the
@@ -610,21 +629,42 @@ class FastSpectra:
         f32 = lambda x: None if x is None else x.to(torch.float32).contiguous()
         rays = (f32(W[:, 0]), f32(eps[:, 0]), f32(eps[:, 1]) if eps.shape[1] > 1 else None,
                 None if fit.eps_sd is None else f32(fit.eps_sd[:, 0]), None if fit.eps_k3 is None else f32(fit.eps_k3[:, 0]),
-                self.texture_terms(g), self._laws(g), self.moves)
+                self.texture_terms(g), self._laws(g), self.moves, None)                                     # the last one is the veil (_model)
         weight, live = self._pixel_weight()
         if every:
             live = torch.arange(fit._T.shape[0], device=fit.device, dtype=torch.int32)
         gain = None if fit.detector_gain is None else fit.detector_gain['gain'].double().contiguous()
+        if self.others:
+            columns = columns + fit.group                                                                   # the veil of a chunk
         free = strain_model.device_free_bytes(torch.device(fit.device))
         chunk = max(1, int(min(CHUNK_BYTES, FREE_SHARE * free) // (4 * (M.Kf + M.K) * columns)))
         return (self._kernels(), self.tables(g)['kernel'] + rays, self.groups(fit._state(g)[1]), (M.d.double().contiguous(), weight, gain),
                 [live[i:i + chunk].contiguous() for i in range(0, len(live), chunk)])
+
+    def _own_inputs(self):
+        """Returns the kernels and their inputs of every pixel at the fit's state, without a veil."""
+        fit = self.fit
+        f32 = lambda x: None if x is None else x.to(torch.float32).contiguous()
+        eps = fit.eps
+        rays = (f32(fit.W[:, 0]), f32(eps[:, 0]), f32(eps[:, 1]) if eps.shape[1] > 1 else None, None if fit.eps_sd is None else f32(fit.eps_sd[:, 0]),
+                None if fit.eps_k3 is None else f32(fit.eps_k3[:, 0]), self.texture_terms(fit.g), self._laws(fit.g), self.moves, None)
+        return self._kernels(), self.tables(fit.g)['kernel'] + rays
+
+    def veil(self, pixels):
+        """Returns what the other metals transmit of every ray of the pixels in every fine bin (rays, fine bins)."""
+        out = torch.ones(len(pixels) * self.fit.group, self.fit.M.Kf, device=pixels.device, dtype=torch.float32)
+        for other in self.others:
+            K, inputs = other._own_inputs()
+            K.launch('transmit', (len(pixels), 1, 1), (THREADS, 1, 1), pixels, *inputs, out)
+        return out
 
     def _model(self, K, pixels, inputs, groups, rows=0, kernel='light_only', extra=()):
         """Returns the pixels' mean light (pixels, fine bins) and their model (pixels, bins). With rows, it also returns the rows arrays of spectra per
         pixel that the kernel makes."""
         n, M, dev = len(pixels), self.fit.M, pixels.device
         light = torch.empty(n, M.Kf, device=dev, dtype=torch.float32)
+        if self.others:
+            inputs = inputs[:-1] + (self.veil(pixels),)
         slopes = torch.empty(rows * n, M.Kf, device=dev, dtype=torch.float32) if rows else None
         K.launch(kernel, (n, 1, 1), (THREADS, 1, 1), pixels, *inputs, *extra, light, *((slopes,) if rows else ()))
         return light, self._blur(light, groups), slopes
@@ -709,6 +749,37 @@ class FastSpectra:
             K.launch('normal', (len(pixels) * fit.group, 1, 1), (SUM_THREADS, 1, 1), pixels, model, T, *against, slopes, gradient, fisher, shared)
         out = dict(F=fisher, G=gradient, loss=float(sums[:, 0].sum()), by_log_gain=sums[:, 1])
         return out if shared is None else dict(out, K=shared)
+
+    @torch.no_grad()
+    def metals_system(self):
+        """Returns ray_system's F and G and the loss with respect to the paths, strain sums and trace sums of all metals: 'F' (rays, 3 metals, 3 metals) and 'G' (rays,
+        3 metals). The first three belong to this metal, and those of the metals in others follow in their order."""
+        fit, every = self.fit, [self] + list(self.others)
+        k, G = 3 * len(every), fit.group
+        K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, 2 + 4 * k * G)
+        gradient = torch.zeros(fit.P, k, device=fit.device, dtype=torch.float32)
+        fisher = torch.zeros(fit.P, k, k, device=fit.device, dtype=torch.float32)
+        counts, weight, gain = against
+        sums = self._sums()
+        for pixels in chunks:
+            slopes = []
+            for one in every:
+                Kr, own = (K, inputs) if one is self else one._own_inputs()
+                _, model, s = one._model(Kr, pixels, own, groups, 3 * G, 'light_by_strain')
+                slopes.append(self._blur(s, groups).view(len(pixels), G, 3, -1))
+            slopes = torch.cat(slopes, 2)
+            self._seen(pixels, model, slopes)
+            residual = torch.empty_like(model)
+            K.launch('compare', (len(pixels), 1, 1), (SUM_THREADS, 1, 1), pixels, model, self._data(pixels), *against, sums, residual)
+            scale = torch.ones(len(pixels), dtype=torch.float64, device=model.device) if weight is None else weight[pixels]
+            scale = scale if gain is None else scale * gain[pixels]
+            information = scale[:, None].to(torch.float32) * counts.to(torch.float32) / model.clamp_min(LEAST_MODEL) / G
+            rays = (pixels.long()[:, None] * G + torch.arange(G, device=model.device)).view(-1)
+            flat = lambda x: x.reshape(len(rays), *x.shape[2:])
+            gradient[rays] = flat(-torch.einsum('pgkb,pb->pgk', slopes, residual) / G)
+            rows = flat(slopes * information.sqrt()[:, None, None])
+            fisher[rays] = torch.bmm(rows, rows.transpose(1, 2))
+        return dict(F=fisher, G=gradient, loss=float(sums[:, 0].sum()))
 
     @torch.no_grad()
     def gain_sums(self):

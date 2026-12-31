@@ -76,7 +76,7 @@ def install(tf):
         if f is not None:
             return whole[0](g, W, f, eps, keep)
         now = g is None and W is None and eps is None
-        value = fit.recall_data_loss() if now else None
+        value = fit.recall_data_loss() if now and not fast.others else None    # the memory does not know when another metal has moved
         if value is None:
             value = fast.data_loss(g, W, eps)
             if now:
