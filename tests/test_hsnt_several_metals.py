@@ -16,6 +16,7 @@ from mbirtorch.hsnt.strain.compiled_fit import free_globals
 from mbirtorch.hsnt.strain.several_metals import TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link
 from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
+from mbirtorch.hsnt.strain.spread_slopes import SpreadSlopes
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays, TomoFit
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -281,6 +282,35 @@ def test_the_spectra_and_the_rays_share_what_differences_give():
     z = torch.randn(len(s['G']), 6, device='cuda', dtype=torch.float64) * s['F'].diagonal(dim1=1, dim2=2).double().clamp_min(1e-3).rsqrt()
     cross = torch.einsum('pan,pa->n', s['Cg'].double(), z)                                     # no larger than what both sides' information allow
     assert float((cross ** 2 / s['Hg'].diagonal()).max()) < float(torch.einsum('pab,pa,pb->', s['F'].double(), z, z))
+
+
+def test_the_strains_gradient_and_curvature_hold_the_spread_along_the_rays():
+    """The gradient with respect to the strains agrees with differences of the loss when the rays' spread and skew follow the strain. The derivatives of the spread
+    agree with differences too, and have their adjoint."""
+    strain, true = joint_fit()
+    here = 0.7 * true + 0.2 * STRAIN * torch.randn(true.shape, generator=torch.Generator('cuda').manual_seed(0), device='cuda', dtype=torch.float64) * strain.held
+
+    def put(x):
+        strain._set(x)
+        strain.refresh_spread()
+        for tf in strain.fits:
+            tf.fit._data_memo = None
+        return strain.data_loss(), [torch.cat([tf.fit.eps_sd.double() ** 2, tf.fit.eps_k3.double()], 1) for tf in strain.fits]
+    put(here)
+    system, slopes = strain.fits[0].fast.metals_system(spread=True), [SpreadSlopes(part) for part in strain.parts]
+    gradient, held = strain._to_strain(system['G'].double(), slopes), strain._to_strain(system['G'].double(), [None, None])
+    for seed, step in ((1, 0.02), (2, 0.02)):
+        way = STRAIN * torch.randn(true.shape, generator=torch.Generator('cuda').manual_seed(seed), device='cuda', dtype=torch.float64) * strain.held
+        (up, above), (down, below) = put(here + step * way), put(here - step * way)
+        by_differences = (up - down) / (2 * step)
+        assert float((gradient * way).sum()) == pytest.approx(by_differences, rel=0.01)
+        assert abs(float((held * way).sum()) / by_differences - 1) > 0.05                                  # the spread matters here
+        for r, one in enumerate(slopes):
+            change = one.fwd(way[r])
+            for k in range(2):
+                assert float((change[:, k] - (above[r] - below[r])[:, k] / (2 * step)).norm() / change[:, k].norm()) < 0.03
+            y = torch.randn(change.shape, generator=torch.Generator('cuda').manual_seed(3), device='cuda', dtype=torch.float64) / change.abs().mean(0)
+            assert float((one.back(y) * way[r]).sum()) == pytest.approx(float((y * change).sum()), rel=1e-3, abs=1e-3 * float((y * change).abs().sum()))
 
 
 def test_the_joint_volume_step_finds_which_metal_a_voxel_holds():

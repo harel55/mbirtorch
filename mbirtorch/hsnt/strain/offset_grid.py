@@ -53,6 +53,15 @@ def to_centres(E, held):
     return out
 
 
+def to_centres_T(Y, held):
+    """Returns the adjoint of to_centres at Y (n, n, n, 1, 6), values at the voxel centres. The result lies on this grid."""
+    out = Y.clone()
+    for c in SHEAR_AXES:
+        on = held[..., c].to(Y.dtype)
+        out[..., 0, c] = edge_mean(_ratio(Y[..., 0, c], edge_mean_T(on, c)), c) * on
+    return out
+
+
 class OffsetRays:
     """The ray sums of a strain on this grid. proj is a RayTraced or FastTraced projector, and weights (rays, 6) holds each ray's factors on the
     strain's components (TomoFit.w_ray).

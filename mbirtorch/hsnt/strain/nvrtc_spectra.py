@@ -172,13 +172,31 @@ struct Pixel {
         }
         return s;
     }
+
+    // Returns the derivative of share for edge e of ray r at u with respect to the square of the ray's spread, and sets third to the one with respect to its third cumulant.
+    __device__ __forceinline__ float by_spread(int r, int e, float u, const Edge& edge, float& third) const
+    {
+        const float stretch = edge.length * edge.alpha / rel[r][e];
+        float s = 0.0f, one = 0.0f, grow = 0.0f;
+        third = 0.0f;
+        for (int j = 0; j < LAWS; ++j) {
+            const float w = width[r][e][j];
+            if (!(w > SPREAD_MIN) || !(u > -REACH * w) || !(u < 1.0f + REACH * w)) continue;
+            share_below<true>(u, w, skew[r][e], edge.length, rel[r][e], one, grow);
+            const float inv = 1.0f / w, a = u * inv, b = (u - 1.0f) * inv;
+            s += part[e][j] * grow * stretch * stretch * 0.5f * inv;
+            third += part[e][j] * (b * density(b) - a * density(a)) * inv * inv * (1.0f / 6.0f) * stretch * stretch * stretch;
+        }
+        return s;
+    }
 };
 
 // What one ray does in one fine bin: its attenuation per path mu, and the derivatives of mu that WHAT asks for.
 #define BY_STRAIN 1
 #define BY_TEXTURE 2
 #define BY_OWN 4
-struct Bin { float mu, by_strain, by_trace; float3 by_term; };
+#define BY_SPREAD 8
+struct Bin { float mu, by_strain, by_trace, by_variance, by_third; float3 by_term; };
 
 // own[e] holds how much edge e moves with each of three strains of its own (BY_OWN), whose derivatives come out as by_term.
 template <int WHAT>
@@ -186,7 +204,7 @@ __device__ __forceinline__ Bin attenuation(const Pixel& p, const Tables& t, int 
 {
     Bin b;
     const float4 x = p.term[r], c = p.limited[r] ? t.below[i] : common;
-    b.mu = dot4(x, c); b.by_strain = b.by_trace = 0.0f;
+    b.mu = dot4(x, c); b.by_strain = b.by_trace = b.by_variance = b.by_third = 0.0f;
     if (WHAT & BY_TEXTURE) b.by_term = make_float3(c.y, c.z, c.w);
     if (WHAT & BY_OWN) b.by_term = make_float3(0.0f, 0.0f, 0.0f);
     if (t.kept) {                                                           // the extinction's profile of the edges that cover the bin fully
@@ -207,6 +225,7 @@ __device__ __forceinline__ Bin attenuation(const Pixel& p, const Tables& t, int 
         const float s = p.share<(WHAT & (BY_STRAIN | BY_OWN)) != 0, 0>(r, e, u, t.edges[e], nullptr, slope, nullptr);
         b.mu += amount * s;
         if (WHAT & BY_STRAIN) { const float by = amount * slope + s * moving; b.by_strain += by * t.edges[e].alpha; b.by_trace += by * t.edges[e].beta; }
+        if (WHAT & BY_SPREAD) { float third; b.by_variance += amount * p.by_spread(r, e, u, t.edges[e], third); b.by_third += amount * third; }
         if (WHAT & BY_OWN) { const float by = amount * slope + s * moving; b.by_term.x += by * own[e].x; b.by_term.y += by * own[e].y; b.by_term.z += by * own[e].z; }
         if ((WHAT & BY_TEXTURE) && free > least) { b.by_term.x += s * h.y; b.by_term.y += s * h.z; b.by_term.z += s * h.w; }
     }
@@ -215,7 +234,8 @@ __device__ __forceinline__ Bin attenuation(const Pixel& p, const Tables& t, int 
 
 // One block makes the light of one pixel. mean[pixel][i] is the mean transmission of its rays in fine bin i. slopes[3 ray + c][i] is the transmission
 // times the derivative of the ray's attenuation: with BY_STRAIN with respect to its path, its strain sum and its trace sum, and with BY_TEXTURE with
-// respect to its three texture terms. With BY_OWN they are with respect to the ray's path times each of the three strains that own describes.
+// respect to its three texture terms. With BY_OWN they are with respect to the ray's path times each of the three strains that own describes. BY_SPREAD adds two to
+// those of BY_STRAIN, so a ray has five: with respect to the square of its spread and to its third cumulant.
 template <int WHAT>
 __device__ __forceinline__ void light(const int* pixels, const Tables& t, const Rays& in, float* mean, float* slopes, const float4* own = nullptr)
 {
@@ -231,10 +251,11 @@ __device__ __forceinline__ void light(const int* pixels, const Tables& t, const 
             const float y = expf(-p.way[r] * b.mu) * (in.veil ? in.veil[(pixel * RAYS + r) * (long long)FINE + i] : 1.0f);
             sum += y;
             if (WHAT) {
-                float* out = slopes + ((pixel * RAYS + r) * 3) * (long long)FINE + i;
-                const float3 d = WHAT == BY_STRAIN ? make_float3(b.mu - p.eps[r] * b.by_strain - p.tau[r] * b.by_trace, b.by_strain, b.by_trace)
+                float* out = slopes + ((pixel * RAYS + r) * (WHAT & BY_SPREAD ? 5 : 3)) * (long long)FINE + i;
+                const float3 d = WHAT & BY_STRAIN ? make_float3(b.mu - p.eps[r] * b.by_strain - p.tau[r] * b.by_trace, b.by_strain, b.by_trace)
                                 : WHAT == BY_OWN ? b.by_term : make_float3(p.way[r] * b.by_term.x, p.way[r] * b.by_term.y, p.way[r] * b.by_term.z);
                 out[0] = y * d.x; out[FINE] = y * d.y; out[2 * (long long)FINE] = y * d.z;
+                if (WHAT & BY_SPREAD) { out[3 * (long long)FINE] = y * p.way[r] * b.by_variance; out[4 * (long long)FINE] = y * p.way[r] * b.by_third; }
             }
         }
         mean[pixel * FINE + i] = sum * (1.0f / RAYS);
@@ -259,6 +280,8 @@ extern "C" __global__ void transmit(const int* pixels, TABLES, RAY_MAPS, float* 
 extern "C" __global__ void light_only(const int* pixels, TABLES, RAY_MAPS, float* mean) { MAKE_INPUTS light<0>(pixels, t, in, mean, nullptr); }
 extern "C" __global__ void light_by_strain(const int* pixels, TABLES, RAY_MAPS, float* mean, float* slopes)
 { MAKE_INPUTS light<BY_STRAIN>(pixels, t, in, mean, slopes); }
+extern "C" __global__ void light_by_strain_and_spread(const int* pixels, TABLES, RAY_MAPS, float* mean, float* slopes)
+{ MAKE_INPUTS light<BY_STRAIN | BY_SPREAD>(pixels, t, in, mean, slopes); }
 extern "C" __global__ void light_by_texture(const int* pixels, TABLES, RAY_MAPS, float* mean, float* slopes)
 { MAKE_INPUTS light<BY_TEXTURE>(pixels, t, in, mean, slopes); }
 extern "C" __global__ void light_by_own(const int* pixels, TABLES, RAY_MAPS, const float4* own, float* mean, float* slopes)
@@ -370,7 +393,7 @@ extern "C" __global__ void normal(const int* pixels, const float* model, const f
     }
 }
 '''
-NAMES = ('transmit', 'light_only', 'light_by_strain', 'light_by_texture', 'light_by_own', 'light_by_globals', 'light_by_globals_and_micro', 'compare', 'normal')
+NAMES = ('transmit', 'light_only', 'light_by_strain', 'light_by_strain_and_spread', 'light_by_texture', 'light_by_own', 'light_by_globals', 'light_by_globals_and_micro', 'compare', 'normal')
 
 
 def band_slopes(fit):
@@ -751,13 +774,14 @@ class FastSpectra:
         return out if shared is None else dict(out, K=shared)
 
     @torch.no_grad()
-    def metals_system(self, free=None):
+    def metals_system(self, free=None, spread=False):
         """Returns ray_system's F and G and the loss with respect to the paths, strain sums and trace sums of all metals: 'F' (rays, 3 metals, 3 metals) and 'G' (rays,
         3 metals). The first three belong to this metal, and those of the metals in others follow in their order. free holds the indices of each metal's global
         parameters that a step may move. With it, the result also has these parameters' information 'Hg' and gradient 'gg', without penalties, and what they share with
-        the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other. The unknowns of the added light follow them."""
-        fit, every = self.fit, [self] + list(self.others)
-        k, G, dev = 3 * len(every), fit.group, fit.device
+        the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other. The unknowns of the added light follow them.
+        With spread, every metal has five numbers per ray in place of three. The last two are the square of the ray's spread of strain and its third cumulant."""
+        fit, every, own = self.fit, [self] + list(self.others), 5 if spread else 3
+        k, G, dev, kernel = own * len(every), fit.group, fit.device, 'light_by_strain_and_spread' if spread else 'light_by_strain'
         more = 0 if free is None or self.added is None else self.added.unknowns
         n = 0 if free is None else sum(len(idx) for idx in free) + more
         shared = [] if free is None else [one._shared_columns() for one in every]
@@ -772,9 +796,9 @@ class FastSpectra:
         for pixels in chunks:
             slopes = []
             for one in every:
-                Kr, own = (K, inputs) if one is self else one._own_inputs()
-                _, model, s = one._model(Kr, pixels, own, groups, 3 * G, 'light_by_strain')
-                slopes.append(self._blur(s, groups).view(len(pixels), G, 3, -1))
+                Kr, given = (K, inputs) if one is self else one._own_inputs()
+                _, model, s = one._model(Kr, pixels, given, groups, own * G, kernel)
+                slopes.append(self._blur(s, groups).view(len(pixels), G, own, -1))
             slopes = torch.cat(slopes, 2)
             self._seen(pixels, model, slopes)
             residual = torch.empty_like(model)

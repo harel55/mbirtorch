@@ -32,10 +32,12 @@ from .offset_grid import VolumeSlopes
 from .placement import Placement, PlacementFollowers
 from .pulse import (DAMPING, LEAST_DAMPING, MORE_DAMPING, NEW_SIZE, NEW_STEPS, NEW_TAILS, PULSE, SETTLED, SPREAD_UNIT, TRIES, UNIT,
                     PulseStep, bounded_step)
+from .spread_slopes import SpreadSlopes
 from .tomo import TomoFit
 from .volume import DIAGONAL_FLOOR, ENOUGH, GOOD, LEAST_MOVE, ROUNDING, TURN_GROW, TURN_SHRINK, VolumeStep
 
 SUMS = 3                   # a ray's sums for each metal: its path, its strain sum and its trace sum
+WITH_SPREAD = 5            # the same with the variance of the strain along the ray and its third central moment
 TEXTURE_MODEL = 'cubic468'    # the texture's degrees that the compiled passes take
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
 RIDGE = 1e-6               # the ridge of the spectra's curvature, as a share of its diagonal. It exceeds the rounding of sums in single precision
@@ -221,23 +223,27 @@ class JointStrain:
         return torch.stack([s ** p * part._power(one, p) for part, one, s in zip(self.parts, x, self.shares)])
 
     # ---- the data
-    def _to_strain(self, y):
-        """The gradient with respect to the strains from that with respect to the rays' sums (rays, 3 metals)."""
-        return torch.stack([part._to_strain(y[:, SUMS * r:SUMS * (r + 1)]) for r, part in enumerate(self.parts)])
+    def _to_strain(self, y, slopes):
+        """The gradient with respect to the strains from that with respect to the rays' numbers (rays, 5 metals). slopes holds each metal's SpreadSlopes, or None for
+        a metal without a spread."""
+        out, dt = [], self.fits[0].V.dtype
+        for part, of, one in zip(self.parts, y.split(WITH_SPREAD, 1), slopes):
+            out.append(part._to_strain(of[:, :SUMS].to(dt)) + (0 if one is None else one.back(of[:, SUMS:])))
+        return torch.stack(out)
 
-    def _to_rays(self, d):
-        """Returns the change of the rays' sums (rays, 3 metals) for the change d of the strains."""
+    def _to_rays(self, d, slopes):
+        """Returns the change of the rays' numbers (rays, 5 metals) for the change d of the strains."""
         z = []
-        for part, one in zip(self.parts, d):
+        for part, one, by in zip(self.parts, d, slopes):
             _, U, trace = part._offset().fwd(part.tf.V, part._whole(one))
-            z += [torch.zeros_like(U), U, trace]
-        return torch.cat(z, 1)
+            z += [torch.zeros_like(U), U, trace, torch.zeros_like(U).expand(-1, WITH_SPREAD - SUMS) if by is None else by.fwd(one)]
+        return torch.cat([x.double() for x in z], 1)
 
-    def _curvature(self, F, d, block):
+    def _curvature(self, F, d, block, slopes):
         """The data's curvature times d with the followers of block at their best, plus the prior's."""
-        z = self._to_rays(d).to(F.dtype)
-        y = torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z))).to(F.dtype)
-        return self._to_strain(y.to(self.fits[0].V.dtype)) + self._each('_prior_curvature', d)
+        z = self._to_rays(d, slopes)
+        y = torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z)))
+        return self._to_strain(y, slopes) + self._each('_prior_curvature', d)
 
     def _ray_system(self):
         """The curvature (rays, 3 metals, 3 metals) and the gradient (rays, 3 metals) of the data loss for the rays' sums of every metal."""
@@ -250,17 +256,6 @@ class JointStrain:
     def data_loss(self):
         """Returns the data loss, which all fits have in common."""
         return float(self.fits[0].data_loss())
-
-    def loss_at(self, x):
-        """Returns the data loss at the strains x with the present spread along the rays. The fits' strains stay as they were."""
-        kept = [(tf.E, tf.fit.W, tf.fit.eps) for tf in self.fits]
-        for part, one in zip(self.parts, x):
-            tf = part.tf
-            tf.fit.W, tf.fit.eps = part.rays(tf.V, part._whole(one))
-        value = self.fits[0].fast.data_loss()
-        for tf, (E, W, eps) in zip(self.fits, kept):
-            tf.E, tf.fit.W, tf.fit.eps = E, W, eps
-        return value
 
     def prior(self, x):
         return sum(part.prior(one) for part, one in zip(self.parts, x))
@@ -302,37 +297,43 @@ class JointStrain:
 
     def step(self, iters=100):
         """Moves the strains of all metals once. The metals' global parameters follow, because a metal's lattice constant and its mean strain move its Bragg edges
-        alike, and steps of one after the other part them very slowly. iters is the most conjugate-gradient iterations of the solve. Returns the move (RMS) and the
-        decrease of the data loss plus the priors and penalties. The attribute last holds more about the step."""
-        E, dt = self._state(), self.fits[0].V.dtype
+        alike, and steps of one after the other part them very slowly. The spread and the skew of the strain along the rays follow as well. iters is the most
+        conjugate-gradient iterations of the solve. Returns the move (RMS) and the decrease of the data loss plus the priors and penalties. The attribute last
+        holds more about the step."""
+        E = self._state()
         self.refresh_spread()
         for tf in self.fits:
             tf._sync_if_needed()
-        block = SpectraFollowers(self.fits)
+        block = SpectraFollowers(self.fits, spread=True)
         F, G, data = block.system
         F, G = F.double(), G.double() - block.cross_t(block.solve(block.gradient))
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
-        curvature = lambda x: self._curvature(F, x, block)
-        g = self._to_strain(G.to(dt)) + self._each('_prior_gradient', E)
+        slopes = [SpreadSlopes(part) if getattr(part.tf, 'edge_spread', False) else None for part in self.parts]
+        curvature = lambda x: self._curvature(F, x, block, slopes)
+        g = self._to_strain(G, slopes) + self._each('_prior_gradient', E)
         d, info = self._solve(curvature, g, iters)
         slope, curve = float((g * d).sum()), float((d * curvature(d)).sum())
         before, start = float(data) + self.prior(E) + block.penalty(), block.state()
-        whole, share, crossed = -slope / curve if curve > 0 else 1.0, 1.0, block.cross(self._to_rays(d).double())
+        whole, share, crossed = -slope / curve if curve > 0 else 1.0, 1.0, block.cross(self._to_rays(d, slopes))
+
+        def put(share, state):
+            """Puts the share of the step into the fits, with the rays' spread made again, and returns the data loss."""
+            block.install(state)
+            self._set(E + share * whole * d)
+            self.refresh_spread()
+            for tf in self.fits:
+                tf.fit._data_memo = None
+            return self.data_loss()
         for _ in range(LINE_TRIES):
             length = share * whole
             block.install(start)
-            block.install(block.state(-block.solve(share * block.gradient + length * crossed)))
-            after = self.loss_at(E + length * d) + self.prior(E + length * d) + block.penalty()
+            after = put(share, block.state(-block.solve(share * block.gradient + length * crossed))) + self.prior(E + length * d) + block.penalty()
             if after < before:
                 break
             share *= LINE_SHRINK
         else:
             length, share, after = 0.0, 0.0, before
-            block.install(start)
-        if length:
-            self._set(E + length * d)
-            for tf in self.fits:
-                tf.fit._data_memo = None
+            put(0.0, start)
         self.last = dict(length=length, decrease=before - after, promised=own * share * (2 - share) - (length * slope + 0.5 * length ** 2 * curve), **info)
         return length * math.sqrt(float(d.pow(2).sum()) / self.count), before - after
 
@@ -366,14 +367,15 @@ class JointStrain:
 
 class SpectraFollowers:
     """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
-    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the rays' curvature (rays, 3 metals, 3 metals) and gradient (rays, 3 metals), and the data loss."""
+    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the rays' curvature (rays, 3 metals, 3 metals) and gradient (rays, 3 metals), and the data loss.
+    With spread, every metal has five numbers per ray in place of three (FastSpectra.metals_system)."""
 
-    def __init__(self, fits):
+    def __init__(self, fits, spread=False):
         self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
         for tf, idx in zip(fits, free):
             if not tf.fast.covers(idx):
                 raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
-        s = fits[0].fast.metals_system(free)
+        s = fits[0].fast.metals_system(free, spread)
         self.system, self.shared, H, self.gradient = (s['F'], s['G'], s['loss']), s['Cg'], s['Hg'], s['gg']
         known = sum(len(idx) for idx in free)
         self.added = fits[0].fast.added if len(self.gradient) > known else None
