@@ -137,7 +137,7 @@ def cored_ball(outer, inner, axes=(1.0, 1.0, 1.0)):
 UNEVEN = 1.0, 0.8, 0.65                    # the axes of an ellipsoid. A ball looks the same from all sides, so a scan of it could turn unseen
 
 
-def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, microstrain=0.0):
+def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, microstrain=0.0, misfit_strain=STRAIN):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
     zero. With texture, each metal has a texture in every voxel, which starts as a random powder. scans is a list of (mount, angles), by default the three of MOUNTS."""
     V = cored_ball(0.36 * N, 0.2 * N, axes)
@@ -167,9 +167,9 @@ def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, m
     strain = JointStrain(fits, smooth_sd, MODULI, microstrain=microstrain)
     strain.start()
     misfit = torch.zeros(2, 6, N, N, N, dtype=torch.float64, device='cuda')
-    misfit[1, :3] = -2 * STRAIN                                                              # the core was too large for its hole
+    misfit[1, :3] = -2 * misfit_strain                                                           # the core was too large for its hole
     x = (torch.arange(N, dtype=torch.float64, device='cuda') - (N - 1) / 2) / N
-    misfit[:, 0] += STRAIN * x[None, None, :, None]
+    misfit[:, 0] += misfit_strain * x[None, None, :, None]
     true, _ = strain.project(misfit * strain.held, 1e-10, 2000)
     strain._set(true)
     strain.refresh_spread()

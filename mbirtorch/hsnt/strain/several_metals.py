@@ -242,7 +242,7 @@ class JointStrain:
     def _curvature(self, F, d, block, slopes):
         """The data's curvature times d with the followers of block at their best, plus the prior's."""
         z = self._to_rays(d, slopes)
-        y = torch.einsum('pab,pb->pa', F, z) - block.cross_t(block.solve(block.cross(z)))
+        y = torch.bmm(F, z.view(len(F), -1, 1).to(F.dtype)).view(z.shape).double() - block.cross_t(block.solve(block.cross(z)))
         return self._to_strain(y, slopes) + self._each('_prior_curvature', d)
 
     def _ray_system(self):
@@ -306,7 +306,7 @@ class JointStrain:
             tf._sync_if_needed()
         block = SpectraFollowers(self.fits, spread=True)
         F, G, data = block.system
-        F, G = F.double(), G.double() - block.cross_t(block.solve(block.gradient))
+        G = G.double() - block.cross_t(block.solve(block.gradient))
         own = 0.5 * float(block.gradient @ block.solve(block.gradient))
         slopes = [SpreadSlopes(part) if getattr(part.tf, 'edge_spread', False) else None for part in self.parts]
         curvature = lambda x: self._curvature(F, x, block, slopes)
@@ -368,14 +368,14 @@ class JointStrain:
 class SpectraFollowers:
     """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
     is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the rays' curvature (rays, 3 metals, 3 metals) and gradient (rays, 3 metals), and the data loss.
-    With spread, every metal has five numbers per ray in place of three (FastSpectra.metals_system)."""
+    With spread, every metal has five numbers per ray in place of three, and the curvature is that of whole pixels (FastSpectra.metals_system)."""
 
     def __init__(self, fits, spread=False):
         self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
         for tf, idx in zip(fits, free):
             if not tf.fast.covers(idx):
                 raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
-        s = fits[0].fast.metals_system(free, spread)
+        s = fits[0].fast.metals_system(free, spread, pixels=spread)
         self.system, self.shared, H, self.gradient = (s['F'], s['G'], s['loss']), s['Cg'], s['Hg'], s['gg']
         known = sum(len(idx) for idx in free)
         self.added = fits[0].fast.added if len(self.gradient) > known else None

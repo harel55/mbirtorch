@@ -774,12 +774,14 @@ class FastSpectra:
         return out if shared is None else dict(out, K=shared)
 
     @torch.no_grad()
-    def metals_system(self, free=None, spread=False):
+    def metals_system(self, free=None, spread=False, pixels=False):
         """Returns ray_system's F and G and the loss with respect to the paths, strain sums and trace sums of all metals: 'F' (rays, 3 metals, 3 metals) and 'G' (rays,
         3 metals). The first three belong to this metal, and those of the metals in others follow in their order. free holds the indices of each metal's global
         parameters that a step may move. With it, the result also has these parameters' information 'Hg' and gradient 'gg', without penalties, and what they share with
         the rays, 'Cg' (rays, 3 metals, parameters), one metal after the other. The unknowns of the added light follow them.
-        With spread, every metal has five numbers per ray in place of three. The last two are the square of the ray's spread of strain and its third cumulant."""
+        With spread, every metal has five numbers per ray in place of three. The last two are the square of the ray's spread of strain and its third cumulant.
+        F holds the curvature of each ray alone, which is more than the true curvature, because the detector sees only the mean of a pixel's rays. With pixels, F is
+        the exact curvature of whole pixels (pixels, rays of a pixel times numbers, the same). It takes as many times the memory as a pixel has rays."""
         fit, every, own = self.fit, [self] + list(self.others), 5 if spread else 3
         k, G, dev, kernel = own * len(every), fit.group, fit.device, 'light_by_strain_and_spread' if spread else 'light_by_strain'
         more = 0 if free is None or self.added is None else self.added.unknowns
@@ -787,33 +789,36 @@ class FastSpectra:
         shared = [] if free is None else [one._shared_columns() for one in every]
         K, inputs, groups, against, chunks = self._start(fit.g, fit.W, fit.eps, 2 + 4 * k * G + sum(2 * (2 + one.edges + c['count']) for one, c in zip(every, shared)))
         made = lambda *shape: torch.zeros(*shape, device=dev, dtype=torch.float32)
-        out = dict(F=made(fit.P, k, k), G=made(fit.P, k))
+        out = dict(F=made(fit.P // G, k * G, k * G) if pixels else made(fit.P, k, k), G=made(fit.P, k))
         if free is not None:
             out.update(Hg=torch.zeros(n, n, device=dev, dtype=torch.float64), gg=torch.zeros(n, device=dev, dtype=torch.float64), Cg=made(fit.P, k, n))
             take = [torch.tensor([c['of'][i] for i in idx], device=dev) for c, idx in zip(shared, free)]
         counts, weight, gain = against
         sums = self._sums()
-        for pixels in chunks:
+        for pixel_rows in chunks:
             slopes = []
             for one in every:
                 Kr, given = (K, inputs) if one is self else one._own_inputs()
-                _, model, s = one._model(Kr, pixels, given, groups, own * G, kernel)
-                slopes.append(self._blur(s, groups).view(len(pixels), G, own, -1))
+                _, model, s = one._model(Kr, pixel_rows, given, groups, own * G, kernel)
+                slopes.append(self._blur(s, groups).view(len(pixel_rows), G, own, -1))
             slopes = torch.cat(slopes, 2)
-            self._seen(pixels, model, slopes)
+            self._seen(pixel_rows, model, slopes)
             residual = torch.empty_like(model)
-            K.launch('compare', (len(pixels), 1, 1), (SUM_THREADS, 1, 1), pixels, model, self._data(pixels), *against, sums, residual)
-            scale = torch.ones(len(pixels), dtype=torch.float64, device=dev) if weight is None else weight[pixels]
-            scale = scale if gain is None else scale * gain[pixels]
+            K.launch('compare', (len(pixel_rows), 1, 1), (SUM_THREADS, 1, 1), pixel_rows, model, self._data(pixel_rows), *against, sums, residual)
+            scale = torch.ones(len(pixel_rows), dtype=torch.float64, device=dev) if weight is None else weight[pixel_rows]
+            scale = scale if gain is None else scale * gain[pixel_rows]
             information = scale[:, None].to(torch.float32) * counts.to(torch.float32) / model.clamp_min(LEAST_MODEL)
-            rays = (pixels.long()[:, None] * G + torch.arange(G, device=dev)).view(-1)
+            rays = (pixel_rows.long()[:, None] * G + torch.arange(G, device=dev)).view(-1)
             flat = lambda x: x.reshape(len(rays), *x.shape[2:])
             out['G'][rays] = flat(-torch.einsum('pgkb,pb->pgk', slopes, residual) / G)
-            rows = flat(slopes * (information / G).sqrt()[:, None, None])
-            out['F'][rays] = torch.bmm(rows, rows.transpose(1, 2))
+            if pixels:
+                rows = slopes.reshape(len(pixel_rows), G * k, -1) * (information.sqrt() / G)[:, None]
+            else:
+                rows = flat(slopes * (information / G).sqrt()[:, None, None])
+            out['F'][pixel_rows.long() if pixels else rays] = torch.bmm(rows, rows.transpose(1, 2))
             if free is not None:
-                columns = torch.cat([one._columns(*((K, pixels, inputs) if one is self else (lambda of: (of[0], pixels, of[1]))(one._own_inputs())), groups, c)[1].index_select(1, at)
-                                     for one, c, at in zip(every, shared, take)] + ([self.added.slopes(pixels, model)] if more else []), 1)
+                columns = torch.cat([one._columns(*((K, pixel_rows, inputs) if one is self else (lambda of: (of[0], pixel_rows, of[1]))(one._own_inputs())), groups, c)[1].index_select(1, at)
+                                     for one, c, at in zip(every, shared, take)] + ([self.added.slopes(pixel_rows, model)] if more else []), 1)
                 out['gg'] += torch.bmm(columns, residual[..., None])[..., 0].sum(0, dtype=torch.float64)
                 weighed = columns * information[:, None]
                 out['Hg'] += torch.einsum('pib,pjb->ij', weighed, columns).double()
