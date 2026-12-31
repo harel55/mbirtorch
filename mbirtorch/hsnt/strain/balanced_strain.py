@@ -25,7 +25,8 @@ from mbirtorch.qggmrf import b_tilde_by_definition
 MIN_FILL = 0.05            # a voxel filled less than this holds no strain
 LOCATION_FILL = 1e-3       # ... nor does an edge whose four voxels are filled less than this on average
 SOLID_FILL = 0.5           # drop_specks: a voxel above this fill counts as solid
-BLOCK_SIDE = 3             # ... and a piece needs a solid block of this many voxels a side to hold strain
+BLOCK_SIDE = 3             # ... a piece of solid voxels needs a block of this many voxels a side to hold strain
+REACH = 2                  # ... and a voxel that is not solid holds strain at most this many voxels away from such a piece
 PROJECT_TOL = 1e-8         # the forces that a projection leaves, as a share of those that it found
 PROJECT_ITERS = 2000       # ... and its iterations, at most
 INNER_TOL = 1e-4           # the same two numbers for the projections inside the step's conjugate gradients
@@ -44,18 +45,21 @@ SETTLED = 0.05             # ... and short refits start once the loss's curvatur
 
 
 def drop_specks(fill):
-    """Returns fill (n, n, n) with zero in every connected piece that holds no solid block of BLOCK_SIDE voxels a side. Fitted volume fractions leave
-    such specks in the air, and a speck that touches nothing makes the force balance nearly singular. When no piece has a solid block, fill is
-    returned unchanged."""
+    """Returns fill (n, n, n) with zero in the voxels that do not belong to a body. A body is a connected piece of solid voxels that holds a block of
+    BLOCK_SIDE voxels a side, together with the voxels up to REACH voxels away from it. Fitted volume fractions leave specks in the air, and a speck
+    that touches nothing makes the force balance nearly singular. When no piece has such a block, fill is returned unchanged."""
     import numpy as np
     from scipy import ndimage
-    f = fill.detach().cpu().numpy()
-    pieces, count = ndimage.label(f > 0, structure=np.ones((3, 3, 3)))
-    solid = ndimage.binary_erosion(f > SOLID_FILL, structure=np.ones((BLOCK_SIDE,) * 3))
+    around = np.ones((3, 3, 3))
+    solid = fill.detach().cpu().numpy() > SOLID_FILL
+    pieces, count = ndimage.label(solid, structure=around)
     keep = np.zeros(count + 1, dtype=bool)
-    keep[np.unique(pieces[solid])] = True
+    keep[np.unique(pieces[ndimage.binary_erosion(solid, structure=np.ones((BLOCK_SIDE,) * 3))])] = True
     keep[0] = False
-    return fill * torch.as_tensor(keep[pieces], device=fill.device) if keep.any() else fill
+    if not keep.any():
+        return fill
+    body = ndimage.maximum_filter(keep[pieces].astype(np.uint8), 2 * REACH + 1)
+    return fill * torch.as_tensor(body, device=fill.device).bool()
 
 
 def strain_box(held):

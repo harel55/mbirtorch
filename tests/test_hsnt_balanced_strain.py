@@ -179,6 +179,13 @@ def test_specks_and_parabolas():
     out = drop_specks(fill)
     assert out[9, 9, 9] == 0 and float(out.sum()) == 125
     assert torch.equal(drop_specks(fill * (fill < 1)), fill * (fill < 1))        # nothing solid: unchanged
+    fill = torch.zeros(24, 24, 24)
+    fill[8:16, 8:16, 8:16] = 1.0
+    noisy = torch.where(fill > 0, fill, torch.full_like(fill, 0.1))              # faint voxels that link the body to the grid's edge
+    out = drop_specks(noisy)
+    near = balanced_strain.REACH
+    assert torch.equal(out[8 - near:16 + near, 8 - near:16 + near, 8 - near:16 + near], noisy[8 - near:16 + near, 8 - near:16 + near, 8 - near:16 + near])
+    assert int((out > 0).sum()) == (8 + 2 * near) ** 3
     assert parabola_minimum([(x, 2 * (x - 0.3) ** 2 + 1) for x in (-1.0, 0.0, 1.0)]) == pytest.approx(0.3)
     assert parabola_minimum([(x, -x * x) for x in (-1.0, 0.0, 1.0)]) is None
     assert balanced_strain.PROBE < balanced_strain.MOST_CHANGE
