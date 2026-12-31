@@ -99,7 +99,8 @@ LARGER = 24                                 # a grid on which both metals of the
 ANGLES = np.linspace(0, np.pi, 12, endpoint=False)
 MOUNTS = [((0, 1, 2), (1, 1, 1), (0.3, -0.2, 0.25), (1.0, -0.7, 0.5)), ((1, 2, 0), (1, 1, 1), (0.0, 0.4, -0.3), (1.5, -1.0, 0.5)),
           ((2, 0, 1), (1, 1, 1), (0.2, 0.1, 0.0), (-1.0, 0.5, 0.8))]
-MODULI, RATIOS = [210e9, 140e9], [0.29, 0.34]
+MODULI, RATIOS = [210e9, 140e9, 70e9], [0.29, 0.34, 0.34]
+THIRD = 'fcc', 4.05                          # the third metal's lattice, aluminum's
 
 
 def test_the_metals_rays_join_the_same_point_rays():
@@ -139,13 +140,18 @@ def cored_ball(outer, inner, axes=(1.0, 1.0, 1.0)):
 UNEVEN = 1.0, 0.8, 0.65                    # the axes of an ellipsoid. A ball looks the same from all sides, so a scan of it could turn unseen
 
 
-def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, microstrain=0.0, misfit_strain=STRAIN):
+def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, microstrain=0.0, misfit_strain=STRAIN, metals=2, rays=4, chips=None, textures=0.0):
     """Returns a JointStrain of a shell with a core of another metal, whose fits hold noise-free data of a strain in balance that jumps between the metals, and that strain. The fits' own strain is
-    zero. With texture, each metal has a texture in every voxel, which starts as a random powder. scans is a list of (mount, angles), by default the three of MOUNTS."""
+    zero. With texture, each metal has a texture in every voxel, which starts as a random powder. textures is the size of the coefficients of the texture that the data hold, the same in every voxel
+    of a metal. scans is a list of (mount, angles), by default the three of MOUNTS. metals is 2 or 3. The third is half of the shell. rays is the number of rays for each pixel, 4 or 1. chips
+    (2, 2, 2) holds the displacements of the detector's chips in every scan. The fits then have them too."""
     V = cored_ball(0.36 * N, 0.2 * N, axes)
+    if metals == 3:
+        half = (torch.arange(N, device='cuda') < N // 2)[:, None, None]
+        V = torch.stack([V[..., 0] * half, V[..., 1], V[..., 0] * ~half], -1)
     lam = np.linspace(1.9, 4.5, 160)
     fits = []
-    for r, (lattice, a) in enumerate(METALS):
+    for r, (lattice, a) in enumerate([*METALS, THIRD][:metals]):
         M = Hybrid2(lam, np.full_like(lam, 1e6), [(lattice, (a * 0.99, a * 1.01))], n_contam=0, device='cuda',
                     **(dict(shape_model=TEXTURE_MODEL, texture_basis=TEXTURE_COEFFS[TEXTURE_MODEL]) if texture else {}))
         M.set_dec(0, np.ones(len(M.mats[0]['ns'])), np.zeros(len(M.mats[0]['ns'])))
@@ -160,25 +166,35 @@ def joint_fit(smooth_sd=3e-4, texture=False, axes=(1.0, 1.0, 1.0), scans=None, m
             weights = base.strain_weights()
             M.view_dirs, fit.ray_view = directions_from_weights(weights), torch.arange(len(weights), device='cuda').repeat_interleave(base.rays_per_view)
             tf.set_texture_voxels()
-        tf.set_transmission_average(2)
+        if rays > 1:
+            tf.set_transmission_average(2)
         tf.proj = FastTraced(tf.proj, cut=V[..., r])
+        if chips is not None:
+            tf.proj.set_chip_moves(np.broadcast_to(chips, (len(MOUNTS),) + chips.shape).copy())
         tf.edge_spread = tf.edge_skew = True
         tf.sync()
         fits.append(tf)
     link(fits)
-    strain = JointStrain(fits, smooth_sd, MODULI, microstrain=microstrain)
+    strain = JointStrain(fits, smooth_sd, MODULI[:metals], microstrain=microstrain)
     strain.start()
-    misfit = torch.zeros(2, 6, N, N, N, dtype=torch.float64, device='cuda')
+    misfit = torch.zeros(metals, 6, N, N, N, dtype=torch.float64, device='cuda')
     misfit[1, :3] = -2 * misfit_strain                                                           # the core was too large for its hole
     x = (torch.arange(N, dtype=torch.float64, device='cuda') - (N - 1) / 2) / N
     misfit[:, 0] += misfit_strain * x[None, None, :, None]
     true, _ = strain.project(misfit * strain.held, 1e-10, 2000)
     strain._set(true)
     strain.refresh_spread()
+    for r, tf in enumerate(fits if textures else []):
+        draw = torch.randn(1, 1, 1, *tf.Tx.shape[3:], generator=torch.Generator('cuda').manual_seed(r), device='cuda')
+        tf.Tx = (textures * draw).expand(tf.Tx.shape).clone()
+        tf.sync()
     pixels = torch.arange(len(fits[0].fit._T), device='cuda', dtype=torch.int32)
     T = fits[0].fast.model(pixels)
     for tf in fits:
         tf.fit.T = T
+        if textures:
+            tf.Tx = torch.zeros_like(tf.Tx)
+            tf.sync()
     strain._set(torch.zeros_like(true))
     strain.refresh_spread()
     return strain, true
@@ -415,6 +431,45 @@ def test_the_joint_placement_brings_the_scans_back():
     assert np.array_equal(*mounts)                                                            # both metals have moved with the scans
 
 
+CHIPS = np.array([[[0.2, -0.1], [-0.15, 0.05]], [[0.1, 0.2], [-0.15, -0.15]]])               # the chips' displacements in pixels. Their mean is zero
+
+
+def test_the_joint_placement_brings_the_chips_back():
+    strain, true = joint_fit(axes=UNEVEN, chips=CHIPS)
+    strain._set(true)
+    strain.refresh_spread()
+    place = JointPlacement(strain, chips='shared')
+    truth = place.state()
+    place.install(place.after(truth, 0.15 * (2 * torch.rand(place.n, generator=torch.Generator().manual_seed(0), dtype=torch.float64) - 1).cuda()))
+    for tf in strain.fits:
+        tf.sync()
+    first = strain.data_loss()
+    for _ in range(9):
+        assert place.step()['decrease'] >= 0
+    assert strain.data_loss() < 1e-6 * first
+    assert np.abs(np.array(place.state()[0]) - np.array(truth[0])).max() < 0.01
+    for tf in strain.fits:
+        assert np.abs(tf.proj._mp.chip_moves - CHIPS).max() < 1e-3
+
+
+@pytest.mark.parametrize('scene, options, most', [(dict(rays=1), {}, 0.5), (dict(metals=3), {}, 0.5), (dict(texture=True, textures=0.1), {}, 0.7),
+                                                  (dict(scans=[(MOUNTS[0], ANGLES)]), dict(places=False), 1.0), (dict(chips=CHIPS), dict(chips='shared'), 0.7)])
+def test_the_whole_fit_with_one_more_feature_nears_the_true_strain(scene, options, most):
+    """The features are one ray for each pixel, a third metal, a texture, a single scan and shifted chips of the detector. A single scan does not determine the
+    whole strain. The chips start near their places, as after the first registration."""
+    strain, true = joint_fit(axes=UNEVEN, **scene)
+    if 'chips' in scene:
+        for tf in strain.fits:
+            tf.proj.set_chip_moves(np.broadcast_to(0.85 * CHIPS, (len(MOUNTS),) + CHIPS.shape).copy())
+    fit = SeveralMetalsFit(strain.fits, MODULI[:len(strain.fits)], crystallites=None, microstrain=1e-6, **options)
+    with pytest.warns(UserWarning, match='has not settled'):
+        fit.run(5)
+    fill = torch.stack([w / share for w, share in zip(fit.strain.stiffness, fit.strain.shares)])
+    size = lambda x: float((x ** 2 * fill).sum() ** 0.5)
+    assert fit.rows[-1]['data_loss'] < 0.2 * fit.rows[0]['data_loss']
+    assert size(fit.strain._state() - true) / size(true) < most
+
+
 def test_single_images_find_their_places():
     """Every image is a scan of its own, with an orientation and a place of its own. A shift along the beam cannot be seen. An ellipsoid can look the same
     from two directions, so an image or two may turn to the wrong one."""
@@ -461,7 +516,7 @@ def test_the_whole_fit_settles_at_the_true_strain(larger):
     strain, true = joint_fit(axes=UNEVEN)
     fits = strain.fits
     displaced(strain, 0.03)
-    fit = SeveralMetalsFit(fits, MODULI, crystallites=1e5, microstrain=1e-6)
+    fit = SeveralMetalsFit(fits, MODULI[:2], crystallites=1e5, microstrain=1e-6)
     assert fit.run()
     part = fit.strain
     fill = torch.stack([w / share for w, share in zip(part.stiffness, part.shares)])
@@ -473,7 +528,7 @@ def test_the_whole_fit_settles_at_the_true_strain(larger):
 def test_a_metal_with_few_full_voxels_does_not_make_the_loss_rise():
     """Most voxels of the core lie at its surface, so the median of its fractions moves with every step."""
     strain, true = joint_fit(axes=UNEVEN)
-    fit = SeveralMetalsFit(strain.fits, MODULI, places=False, crystallites=None, microstrain=1e-6)
+    fit = SeveralMetalsFit(strain.fits, MODULI[:2], places=False, crystallites=None, microstrain=1e-6)
     with pytest.warns(UserWarning, match='has not settled'):
         fit.run(12)
     loss = [row['data_loss'] for row in fit.rows]
@@ -498,7 +553,7 @@ def test_a_fit_without_the_strains_spread_is_refused():
     strain, _ = joint_fit()
     strain.fits[1].edge_spread = False
     with pytest.raises(ValueError, match='edge_spread'):
-        SeveralMetalsFit(strain.fits, MODULI)
+        SeveralMetalsFit(strain.fits, MODULI[:2])
 
 
 def test_a_held_pulse_stays():
@@ -585,7 +640,7 @@ def test_split_gives_each_metal_its_part_of_the_penalties():
 def test_a_fit_that_has_not_settled_says_so():
     strain, _ = joint_fit()
     with pytest.warns(UserWarning, match='has not settled'):
-        assert not SeveralMetalsFit(strain.fits, MODULI, places=False).run(3)
+        assert not SeveralMetalsFit(strain.fits, MODULI[:2], places=False).run(3)
 
 
 def test_the_volume_step_finds_the_distance_from_both_metals_light(larger):
