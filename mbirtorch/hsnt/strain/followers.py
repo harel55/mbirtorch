@@ -27,6 +27,8 @@ class GlobalFollowers:
     kept is the kept of an earlier GlobalFollowers, or None. With it, the curvatures are the earlier ones, which saves most of the time. The gradients are
     always those of the fit's state. A kept that belongs to other parameters or rays is not used. fresh says whether the curvatures are new."""
 
+    ridge = RIDGE
+
     def __init__(self, fit, kept=None):
         self.fit = fit
         M, dt = fit.M, torch.float64
@@ -162,13 +164,13 @@ class GlobalFollowers:
         live = torch.cat([part > INFORMATION * part.max() if len(part) else part.bool() for part in (d[:n], d[n:])])
         live[:n] &= free
         keep = live.to(D.dtype)
-        D = D * keep[:, None] * keep + torch.diag(torch.where(live, RIDGE * d, torch.ones_like(d)))
+        D = D * keep[:, None] * keep + torch.diag(torch.where(live, self.ridge * d, torch.ones_like(d)))
         if self.pattern_curvature is not None:           # the pattern is eliminated first
             P = self.pattern_curvature
             self.live_pattern = P > INFORMATION * P.max()
-            self.pattern_curvature = torch.where(self.live_pattern, P * (1 + RIDGE), torch.ones_like(P))
+            self.pattern_curvature = torch.where(self.live_pattern, P * (1 + self.ridge), torch.ones_like(P))
             self.pattern_cross = self.pattern_cross * keep * self.live_pattern[:, None]
-            D = D - self.pattern_cross.T @ (self.pattern_cross / self.pattern_curvature[:, None]) + torch.diag(RIDGE * d * keep)
+            D = D - self.pattern_cross.T @ (self.pattern_cross / self.pattern_curvature[:, None]) + torch.diag(self.ridge * d * keep)
         self.live, self.root = live, torch.linalg.cholesky(D)
 
     def cross(self, z):
@@ -204,14 +206,19 @@ class GlobalFollowers:
         g = fit.g.clone()
         g[self.index] = g[self.index] + step.to(g.dtype)
         g = torch.maximum(torch.minimum(g, fit.M.ub), fit.M.lb)
+        return g, self._gain_after(dc, da, db, ds)
+
+    def _gain_after(self, dc, da, db, ds):
+        """Returns the gain's parameters and the gain after a step of them, or None without a gain."""
+        dg = self.dg
         if dg is None:
-            return g, None
+            return None
         a, s = dg['a'] + da, dg['s'] + ds
         before, after = float(dg['a'].norm()), float(a.norm())
         if before > 0 and after > 0:
             a, s = a * before / after, s * after / before
         new = dict(a=a, s=s, c=dg['c'] + dc.reshape(dg['c'].shape), b=None if dg['b'] is None else dg['b'] + db.reshape(dg['b'].shape))
-        return g, dict(new, gain=torch.exp(log_detector_gain(dg, **new)))
+        return dict(new, gain=torch.exp(log_detector_gain(dg, **new)))
 
     def install(self, state):
         """Puts values of state into the fit."""

@@ -812,7 +812,9 @@ class FastSpectra:
         With spread, every metal has five numbers per ray in place of three. The last two are the square of the ray's spread of strain and its third cumulant.
         F holds the curvature of each ray alone, which is more than the true curvature, because the detector sees only the mean of a pixel's rays. With rank, the
         result has the curvature of whole pixels in factors in place of F and Cg: 'L' (pixels, rays of a pixel times numbers, rank) and 'R' (pixels, rank, parameters).
-        Both are memory.HalfArray. The pixels' curvature is L L^T, and what the parameters share with the pixels' numbers is L R. typical (rays, numbers) is the typical size of a change of every
+        Both are memory.HalfArray. The pixels' curvature is L L^T, and what the parameters share with the pixels' numbers is L R. With rank and free, the result also has
+        what the logarithm of each pixel's gain shares with the pixel's numbers, L 'K' (pixels, rank), and with the parameters, 'th' (pixels, parameters), its own
+        information 'fi' (pixels,) and the loss's derivative 'by_log_gain' (pixels,). typical (rays, numbers) is the typical size of a change of every
         number. The factors hold the rank directions that matter most for changes of that size, and 'left' is the share of the curvature that they leave out."""
         fit, every, own = self.fit, [self] + list(self.others), 5 if spread else 3
         k, G, dev, kernel = own * len(every), fit.group, fit.device, 'light_by_strain_and_spread' if spread else 'light_by_strain'
@@ -830,6 +832,8 @@ class FastSpectra:
         if free is not None:
             out.update(Hg=torch.zeros(n, n, device=dev, dtype=torch.float64), gg=torch.zeros(n, device=dev, dtype=torch.float64))
             out['R' if low else 'Cg'] = HalfArray((fit.P // G, rank, n), 2, dev) if low else made(fit.P, k, n)
+            if low:
+                out.update(K=made(fit.P // G, rank), th=made(fit.P // G, n), fi=torch.zeros(fit.P // G, device=dev, dtype=torch.float64))
             take = [torch.tensor([c['of'][i] for i in idx], device=dev) for c, idx in zip(shared, free)]
         counts, weight, gain = against
         sums = self._sums()
@@ -865,11 +869,14 @@ class FastSpectra:
                 out['Hg'] += torch.einsum('pib,pjb->ij', weighed, columns).double()
                 if low:
                     out['R'].put(pixel_rows.long(), -torch.bmm(Q, (columns * information.sqrt()[:, None]).transpose(1, 2)))
+                    out['K'][pixel_rows.long()] = -torch.bmm(Q, (model * information.sqrt())[..., None])[..., 0]          # the model is its own derivative by the log gain
+                    out['th'][pixel_rows.long()] = torch.bmm(weighed, model[..., None])[..., 0]
+                    out['fi'][pixel_rows.long()] = (information * model ** 2).sum(1, dtype=torch.float64)
                 else:
                     out['Cg'][rays] = flat(-torch.einsum('pgkb,pnb->pgkn', slopes, weighed) / G)
         if low:
             out['left'] = 1 - float(kept / whole) if float(whole) > 0 else 0.0
-        return dict(out, loss=float(sums[:, 0].sum()))
+        return dict(out, loss=float(sums[:, 0].sum()), by_log_gain=sums[:, 1])
 
     @torch.no_grad()
     def metals_pulse_system(self, free, by_unknown):

@@ -24,6 +24,7 @@ import torch
 from . import compiled_fit
 from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVE, SOLVED,
                               BalancedStrain, dot, drop_specks, parabola_minimum)
+from .followers import GlobalFollowers
 from .geometry import directions_from_weights
 from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2, _warn_once
 from .nvrtc_balance import FastBalance
@@ -44,7 +45,6 @@ WITH_SPREAD = 5            # the same with the variance of the strain along the 
 TEXTURE_MODEL = 'cubic468'    # the texture's degrees that the compiled passes take
 MOST_ALIKE = 0.99          # the preconditioner takes the metals' curvatures in a voxel as no more alike than this
 RIDGE = 1e-6               # the ridge of the spectra's curvature, as a share of its diagonal. It exceeds the rounding of sums in single precision
-INFORMATION = 1e-12        # a parameter whose curvature is below this share of the largest one stays
 
 
 def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, texture=None, **options):
@@ -384,25 +384,31 @@ class JointStrain:
         return total
 
 
-class SpectraFollowers:
+class SpectraFollowers(GlobalFollowers):
     """The global parameters of all metals, which follow a step of the volume fractions, at the fits' state. It works as followers.GlobalFollowers does. A step of them
-    is one vector with one metal after the other, and the unknowns of the light that the passes add (FastSpectra.added) at the end. system holds the
+    is one vector with one metal after the other, then the unknowns of the light that the passes add (FastSpectra.added), and then the parameters of the detector gain
+    that the metals share, once it has started. system holds the
     data's gradient (rays, 3 metals) and the data loss. The curvature is that of whole pixels. It is kept in factors of PIXEL_RANK directions per pixel
     (FastSpectra.metals_system), and typical is that method's. With spread, every metal has five numbers per ray in place of three."""
 
+    ridge = RIDGE
+
     def __init__(self, fits, typical, spread=False):
-        self.fits, free = fits, [compiled_fit.free_globals(tf.fit) for tf in fits]
+        self.fits, self.fit, free = fits, fits[0].fit, [compiled_fit.free_globals(tf.fit) for tf in fits]
         for tf, idx in zip(fits, free):
             if not tf.fast.covers(idx):
                 raise ValueError('The compiled passes have no derivative for some of the global parameters that these fits move')
         s = fits[0].fast.metals_system(free, spread, typical, PIXEL_RANK)
         self.system, self.factor, self.shared, H, self.gradient, self.left = (s['G'], s['loss']), s['L'], s['R'], s['Hg'], s['gg'], s['left']
+        dg = getattr(self.fit, 'detector_gain', None)
+        self.dg = dg if dg is not None and dg['started'] else None
         if self.left > MOST_LEFT:
             _warn_once(fits[0], 'pixel_rank', f"The {PIXEL_RANK} directions per detector pixel (PIXEL_RANK) leave out {self.left:.1e} of the data's curvature. The "
                        'steps of the strain and the volume may be poorer, so the fit may need more iterations. A larger PIXEL_RANK mends this and takes more memory.')
         known = sum(len(idx) for idx in free)
         self.added = fits[0].fast.added if len(self.gradient) > known else None
-        self.sizes, self.index = [len(idx) for idx in free] + [len(self.gradient) - known], [torch.as_tensor(idx, device=H.device) for idx in free]
+        self.n = len(self.gradient)
+        self.of_metals, self.index = [len(idx) for idx in free] + [self.n - known], [torch.as_tensor(idx, device=H.device) for idx in free]
         live, a = [], 0
         for tf, idx, at in zip(fits, free, self.index):
             pull, stiff = tf.fit.penalty_system(idx)
@@ -413,10 +419,16 @@ class SpectraFollowers:
             live.append(~(((g <= M.lb[at]) & (slope > 0)) | ((g >= M.ub[at]) & (slope < 0))))
             a = b
         live.append(torch.ones_like(self.gradient[known:], dtype=torch.bool))
-        d = H.diagonal().clone()
-        self.live = torch.cat(live) & (d > INFORMATION * d.max())
-        keep = self.live.to(H.dtype)
-        self.root = torch.linalg.cholesky(H * keep[:, None] * keep + torch.diag(torch.where(self.live, RIDGE * d, torch.ones_like(d))))
+        self.sizes = [self.n, 0, 0, 0, 0]
+        self.pattern_curvature = self.pattern_cross = None
+        if self.dg is not None:
+            self.gain_shared, self.kept = s['K'], dict(gain_info=s['fi'], gain_global=s['th'].double())
+            self._set_rows(1)
+            self.gradient = torch.cat([self.gradient, self._gain_sums(s['by_log_gain'])])
+            self.gradient[-self.sizes[4]:] += self._pattern_prior() * self.dg['s']
+            H = self._add_gain(H)
+            self.kept = None
+        self._factor(H, torch.cat(live))
 
     def _inside(self, z):
         """Returns the pixels' factors (pixels, rank) of the rays' change z (rays, numbers)."""
@@ -429,11 +441,14 @@ class SpectraFollowers:
 
     def _sums(self, a):
         """Returns the followers' numbers that the pixels' factors a (pixels, rank) give."""
-        return sum(compiled_fit._ray_sums(self.shared[at], a[at]) for at in self.shared.blocks())
+        out = sum(compiled_fit._ray_sums(self.shared[at], a[at]) for at in self.shared.blocks())
+        return out if self.dg is None else torch.cat([out, self._gain_sums((self.gain_shared * a).sum(1).double())])
 
     def _sums_t(self, u):
         """Returns the adjoint of _sums applied to the followers' numbers u."""
-        return torch.cat([self.shared[at] @ u.to(torch.float32) for at in self.shared.blocks()])
+        step, *gain = u.split(self.sizes)
+        out = torch.cat([self.shared[at] @ step.to(torch.float32) for at in self.shared.blocks()])
+        return out if self.dg is None else out + self.gain_shared * self._log_gain_change(*gain).to(torch.float32)[:, None]
 
     def cross(self, z):
         """Returns the change of the followers' gradient for the rays' change z (rays, numbers)."""
@@ -457,33 +472,33 @@ class SpectraFollowers:
             out.append(group * torch.bmm(rows, rows.transpose(1, 2)))
         return torch.cat(out)
 
-    def solve(self, b):
-        """Returns the inverse of the followers' curvature times b."""
-        return torch.cholesky_solve((b * self.live)[:, None], self.root)[:, 0]
-
     def state(self, u=None):
-        """Returns the metals' global parameters after the step u, or the fits' own without u, for install. The added light's unknowns are the last entry (None
-        without them)."""
+        """Returns the metals' global parameters after the step u, or the fits' own without u, for install. The last two entries are the detector gain's parameters and the
+        added light's unknowns (None without them)."""
         light = None if self.added is None else self.added.at
         if u is None:
-            return [tf.fit.g for tf in self.fits] + [light]
-        out, steps = [], u.split(self.sizes)
+            return [tf.fit.g for tf in self.fits] + [None if self.dg is None else {k: self.dg[k] for k in ('c', 'a', 'b', 's', 'gain')}, light]
+        own, *gain = u.split(self.sizes)
+        out, steps = [], own.split(self.of_metals)
         for tf, at, d in zip(self.fits, self.index, steps):
             g, M = tf.fit.g.clone(), tf.fit.M
             g[at] = torch.maximum(torch.minimum(g[at] + d.to(g.dtype), M.ub[at]), M.lb[at])
             out.append(g)
-        return out + [None if light is None else self.added.after(steps[-1])]
+        return out + [self._gain_after(*gain), None if light is None else self.added.after(steps[-1])]
 
     def install(self, state):
         """Puts values of state into the fits."""
         for tf, g in zip(self.fits, state):
             tf.fit.g = g
+        if self.dg is not None:
+            self.dg.update(state[-2])
         if state[-1] is not None:
             self.added.move(state[-1])
 
     def penalty(self):
-        """Returns the penalties on the metals' global parameters."""
-        return sum(float(tf.fit.penalties()) for tf in self.fits)
+        """Returns the penalties on the metals' global parameters, and that on the gain's pattern."""
+        own = sum(float(tf.fit.penalties()) for tf in self.fits)
+        return own if self.dg is None else own + self.fit._gain_pattern_prior(self.dg['s'], self.dg['width'])
 
 
 class JointPlacement(Placement):

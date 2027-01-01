@@ -681,6 +681,56 @@ def test_the_search_finds_a_lost_tail():
     assert strain.data_loss() - best < 0.05 * (lost - best) and not pulse.tail_died()
 
 
+def with_gain(strain):
+    """Starts a detector gain that the strain's fits share."""
+    fits, views = strain.fits, sum(len(ANGLES) for _ in MOUNTS)
+    rows = torch.arange(views * N * N, device='cuda')
+    fits[0].fit.set_detector_gain(rows // (N * N), rows % (N * N), views, N * N, series=torch.arange(len(MOUNTS), device='cuda').repeat_interleave(len(ANGLES)))
+    link(fits)
+
+
+def test_the_gain_follows_the_joint_volume_step():
+    """A start with a little metal in the air gives the detector a wrong gain, and the gain then asks for that metal. The steps clear the air only when the gain follows them."""
+    strain, true = joint_fit()
+    strain._set(true)
+    with_gain(strain)
+    tf, air = strain.fits[0], sum(tf.V for tf in strain.fits) <= 0
+    tf.V = torch.where(air, 0.03 * tf.V.max() * torch.rand(tf.V.shape, generator=torch.Generator().manual_seed(4)).to(tf.V), tf.V)
+    tf.sync()
+    volume = JointVolume(strain)
+    for _ in range(3):
+        gain_step(strain.fits)
+    start, loss = float(tf.V[air].sum()), strain.data_loss()
+    for _ in range(3):
+        volume.step()
+        gain_step(strain.fits)
+    assert float(tf.V[air].sum()) < 0.2 * start
+    assert strain.data_loss() < 0.1 * loss
+
+
+def test_the_gains_share_of_the_system_is_what_differences_give():
+    """The change of the gain's gradient with a pixel's path agrees with what SpectraFollowers.cross says."""
+    strain, true = joint_fit()
+    strain._set(true)
+    with_gain(strain)
+    gain_step(strain.fits)
+    fits = strain.fits
+    block = several_metals.SpectraFollowers(fits, torch.tensor([1.0, STRAIN, STRAIN] * 2, device='cuda').expand(fits[0].fit.P, -1))
+    z = torch.zeros(fits[0].fit.P, 6, device='cuda', dtype=torch.float64)
+    z[:, 0] = 1e-2 * (fits[0].fit.W[:, 0] > 1)
+    said, n = block.cross(z), block.n
+    sums = lambda: fits[0].fast.metals_system([free_globals(tf.fit) for tf in fits], typical=torch.ones(1, 6, device='cuda').expand(fits[0].fit.P, -1), rank=1)['by_log_gain']
+    before, W = sums(), fits[0].fit.W
+    fits[0].fit.W = (W + z[:, :1]).to(W.dtype)
+    after = sums()
+    fits[0].fit.W = W
+    found = block._gain_sums(after - before)
+    c = block.sizes[1]
+    assert float((said[n:n + c] - found[:c]).norm() / found[:c].norm()) < 0.05
+    u = torch.randn(len(said), device='cuda', dtype=torch.float64, generator=torch.Generator('cuda').manual_seed(0)) * block.gradient.abs().clamp_min(1e-6)
+    assert float(said @ u) == pytest.approx(float((block.cross_t(u).double() * z).sum()), rel=1e-3)
+
+
 def test_the_metals_share_one_detector_gain():
     """The sensitivity of every pixel drifts by a pattern of its own, times a level that each view has. The levels' mean is zero in each series."""
     strain, true = joint_fit()
