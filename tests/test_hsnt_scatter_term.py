@@ -177,6 +177,18 @@ def test_texture_and_distance_count_in_how_far_the_fit_has_moved():
     assert t.moved(None) == float('inf')
 
 
+def test_a_light_that_has_faded_no_longer_moves_the_fit():
+    """A distance that grows without end takes the light away, and its change then counts for nothing."""
+    t = term(torch.ones(SIDE * SIDE, BINS))
+    t.tf.E = torch.zeros(4, 4, 4, 1, 6)
+    t.added.at = t.added.at + 1.0
+    since = t.state_now()
+    t.added.at = t.added.at + 0.1
+    assert t.moved(since) == pytest.approx(0.1 * scatter_term.DISTANCE_UE * np.exp(-2.0), rel=1e-3)
+    t.added.at = t.added.at - 1.1                        # back to where the fit started
+    assert t.moved(since) == pytest.approx(scatter_term.DISTANCE_UE, rel=1e-3)
+
+
 def test_heights_are_those_of_a_sample_with_the_mean_texture_everywhere():
     lam = np.linspace(1.2, 4.4, 300)
     model = lambda nb: Hybrid2(lam, np.full_like(lam, 50.0), [('bcc', (2.83, 2.90))], smooth_degree=3, n_contam=1, device='cpu', dtype=torch.float64, shape_model='cubic468', texture_basis=nb)
