@@ -14,7 +14,8 @@ settles with the fit.
             light.refresh(it)
         ...                              # the steps of the fit
 
-The light also depends on the distance from the sample to the detector. The fit finds that distance: it is one more unknown of the volume step."""
+The light also depends on the distance from the sample to the detector. The fit finds that distance: it is one more unknown of the volume step. The
+unknown is the strength of the light, which is one over the distance squared, because the light is nearly proportional to it."""
 import math
 import time
 import warnings
@@ -69,7 +70,10 @@ class AddedLight:
 
     at holds the logarithm of the distance from the sample to the detector, one for each series, or a single one that all series share. put() gives
     the light at one state of it and the light's slope. Between two calls the light follows at along that slope. With free False the distance is not
-    an unknown of the fit."""
+    an unknown of the fit.
+
+    The unknown of the fit is the light's strength, one over the distance squared. The light is nearly proportional to the strength, so the fit still
+    feels the strength where the light is weak. slopes() and after() use the strength."""
 
     def __init__(self, air, views, side, rows, distances, free, device):
         """air (views x side x side) is True for the detector's pixels that see only air. views holds the number of views of each series."""
@@ -96,13 +100,25 @@ class AddedLight:
         """The distance of each series in cm, as a list. It has one entry when all series share it."""
         return self.at.exp().tolist()
 
+    @staticmethod
+    def strength(at):
+        """The strength of the light in cm^-2 at the logarithms of the distances at."""
+        return (-2 * at).exp()
+
     def put(self, light, slope):
         """Sets the light (views x rows x rows, bins) at the present distances, and its derivative with respect to the logarithm of the distance
         (None without unknowns)."""
-        self.made_at, self.made, self.slope = self.at.clone(), light, slope
+        self.made_at, self.made, self.slope = self.at.clone(), light, None
+        if slope is not None:                                               # the derivative with respect to the strength
+            per = (-0.5 / self.strength(self.at)).to(slope.dtype)
+            self.slope = slope * self._each_view(per).repeat_interleave(self.rows ** 2)[:, None]
         self.air = self._over_air(light)
-        self.air_slope = None if slope is None else self._over_air(slope)
+        self.air_slope = None if slope is None else self._over_air(self.slope)
         self.move(self.at)
+
+    def _each_view(self, x):
+        """The value of every view, from one value for each series or a single one."""
+        return x[self.series] if len(x) > 1 else x.expand(len(self.series))
 
     def _over_air(self, light):
         """The mean of the light over each view's air (views, bins)."""
@@ -113,15 +129,16 @@ class AddedLight:
         self.at = at
         self.now, air = self.made, self.air
         if self.slope is not None and not torch.equal(at, self.made_at):
-            by = (at - self.made_at).float()
-            by = by[self.series] if len(by) > 1 else by.expand(len(self.series))
+            by = self._each_view((self.strength(at) - self.strength(self.made_at)).float())
             self.now = self.made + self.slope * by.repeat_interleave(self.rows ** 2)[:, None]
             air = self.air + self.air_slope * by[:, None]
         self.level = 1 / (1 + air)
 
     def after(self, step):
-        """The logarithms of the distances after a step of them, which is cut to DISTANCE_REACH and ends at the smallest distances."""
-        return torch.maximum(self.at + step.to(self.at.dtype).clamp(-math.log(DISTANCE_REACH), math.log(DISTANCE_REACH)), self.least)
+        """The logarithms of the distances after a step of the strengths. The step is cut to DISTANCE_REACH and ends at the smallest distances."""
+        now, most = self.strength(self.at), DISTANCE_REACH ** 2
+        new = torch.minimum(torch.maximum(now + step.to(now.dtype), now / most), now * most)
+        return torch.maximum(-0.5 * new.log(), self.least)
 
     def _over_pixels(self, table, pixels):
         """The values of a table (views x rows x rows, bins) at the pixels (n, bins)."""
@@ -142,7 +159,7 @@ class AddedLight:
         return self.level[pixels.long() // self.side ** 2]
 
     def slopes(self, pixels, seen):
-        """The derivatives of the model seen (n, bins) with respect to the unknowns (n, unknowns, bins)."""
+        """The derivatives of the model seen (n, bins) with respect to the strengths of the light (n, unknowns, bins)."""
         pixels = pixels.long()
         view = pixels // self.side ** 2
         by = self.share(pixels) * (self._over_pixels(self.slope, pixels) - seen * self.air_slope[view])

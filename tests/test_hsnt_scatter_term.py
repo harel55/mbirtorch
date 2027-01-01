@@ -112,7 +112,7 @@ def test_the_air_sets_the_level():
 
 @pytest.mark.parametrize('distances', [(4.0, 5.0), (4.0,)])
 def test_slopes_are_the_models_derivatives(distances):
-    """The model of the pixels changes with each distance as slopes() says."""
+    """The model of the pixels changes with the strength of the light of each distance as slopes() says."""
     light, air = added(distances=distances)
     pixels, start = torch.arange(len(air)), light.at.clone()
     sent = 0.5 + 0.3 * torch.rand(len(air), BINS, generator=torch.Generator().manual_seed(5))
@@ -123,20 +123,34 @@ def test_slopes_are_the_models_derivatives(distances):
         ends = []
         for sign in (1, -1):
             at = start.clone()
-            at[k] += sign * 0.05
+            at[k] = -0.5 * (light.strength(start[k]) * (1 + sign * 0.1)).log()
             light.move(at)
             ends.append(model().double())
-        assert torch.allclose(made[:, k].double(), (ends[0] - ends[1]) / 0.1, atol=2e-5)
+        size = float(light.strength(start[k]))
+        assert torch.allclose(size * made[:, k].double(), (ends[0] - ends[1]) / 0.2, atol=2e-5)
 
 
 def test_a_step_of_the_distance_is_bounded():
     light, _ = added(distances=(4.0,))
-    assert light.after(torch.tensor([10.0], dtype=torch.float64)).exp().item() == pytest.approx(4.0 * scatter_term.DISTANCE_REACH)
-    assert light.after(torch.tensor([0.1], dtype=torch.float64)).item() == pytest.approx(np.log(4.0) + 0.1)
+    step = lambda x: light.after(torch.tensor([x], dtype=torch.float64)).exp().item()
+    assert step(-10.0) == pytest.approx(4.0 * scatter_term.DISTANCE_REACH) and step(10.0) == pytest.approx(4.0 / scatter_term.DISTANCE_REACH)
+    assert step(0.01) == pytest.approx((4.0 ** -2 + 0.01) ** -0.5)
     light.least = torch.tensor([4.0], dtype=torch.float64).log()
-    assert light.after(torch.tensor([-0.1], dtype=torch.float64)).exp().item() == pytest.approx(4.0)
+    assert step(0.01) == pytest.approx(4.0)
     held, _ = added(free=False)
     assert held.unknowns == 0 and light.unknowns == 1 and added()[0].unknowns == 2
+
+
+def test_the_strength_is_felt_where_the_light_is_weak():
+    """The slopes do not fade with the light when the detector is far away, so a fit can come back from there."""
+    sizes = []
+    for distance in (4.0, 400.0):
+        light, air = added(distances=(distance,))
+        weak = light.made * (4.0 / distance) ** 2
+        light.put(weak, -2 * weak)                                          # light that falls with the square of the distance
+        pixels = torch.arange(len(air))
+        sizes.append(float(light.slopes(pixels, 0.5 + light.light(pixels)).norm()))
+    assert 0.5 < sizes[1] / sizes[0] < 2
 
 
 def test_mean_texture_is_weighted_by_the_metal():
