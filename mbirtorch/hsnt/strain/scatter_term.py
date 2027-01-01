@@ -199,6 +199,7 @@ class ScatterTerm:
             for name in WITHOUT_LIGHT:
                 setattr(one.fit, name, refused(name))
         self.added = AddedLight(sees_air(data, sum(self.views)), self.views, self.side, self.rows, distances, free, tf.fit.device)
+        self.first = self.added.at.clone()                                     # the logarithms of the distances that the fit starts from
         # the light in use, its iteration, and the state it was made from (state_now)
         self.light, self.at, self.state = None, None, None
 
@@ -244,14 +245,20 @@ class ScatterTerm:
 
     def moved(self, since):
         """How far the fit has moved from the state since, in microstrain: the strain's change (RMS inside the metal), the texture's change at
-        TEXTURE_UE, and the distance's at DISTANCE_UE. It is infinite when since is None."""
+        TEXTURE_UE, and the distance's at DISTANCE_UE. A light that is weaker than at the distance that the fit started from changes the strain less, so the change of
+        its distance counts for less. The result is infinite when since is None."""
         if since is None:
             return float('inf')
         inside = self._inside()
         strain, textures, at = self.state_now()
-        far = float(1e6 * (strain - since[0].to(strain.device))[inside].pow(2).mean().sqrt()) + DISTANCE_UE * float((at - since[2]).abs().max())
+        far = float(1e6 * (strain - since[0].to(strain.device))[inside].pow(2).mean().sqrt()) + DISTANCE_UE * float(self._distance_change(at, since[2]).max())
         turned = [float((now - old).pow(2).sum().sqrt()) for now, old in zip(textures, since[1]) if now is not None]
         return far + TEXTURE_UE * max(turned, default=0.0)
+
+    def _distance_change(self, at, old):
+        """The change from the logarithms of the distances old to at, times the light's strength over its strength at the first distances, if that is below 1."""
+        weaker = (self.added.strength(torch.minimum(at, old)) / self.added.strength(self.first)).clamp(max=1)
+        return (at - old).abs() * weaker
 
     def strain_size(self):
         """Returns the strain's root mean square inside the metal, in microstrain."""
