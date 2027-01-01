@@ -22,7 +22,7 @@ import warnings
 import torch
 
 from . import compiled_fit
-from .balanced_strain import (INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVE, SOLVED,
+from .balanced_strain import (CENTRE_WIDTH, INNER_ITERS, INNER_TOL, LINE_SHRINK, LINE_TRIES, LOCATION_FILL, MOST_CHANGE, PROBE, PROJECT_ITERS, PROJECT_TOL, ROUNDS, SOLVE, SOLVED,
                               BalancedStrain, dot, drop_specks, parabola_minimum)
 from .geometry import directions_from_weights
 from .model import LEGENDRE_DEGREE, TEXTURE_COEFFS, FitB, Hybrid2, _warn_once
@@ -276,10 +276,10 @@ class JointStrain:
         """Returns the data loss, which all fits have in common."""
         return float(self.fits[0].data_loss())
 
-    def recentre(self):
-        """Makes the smoothness prior of every metal charge only the change of its strain from the present one (BalancedStrain.recentre)."""
+    def recentre(self, width=CENTRE_WIDTH):
+        """Centres the smoothness prior of every metal on the smoothed second differences of its present strain (BalancedStrain.recentre)."""
         for part in self.parts:
-            part.recentre()
+            part.recentre(width)
 
     def prior(self, x):
         return sum(part.prior(one) for part, one in zip(self.parts, x))

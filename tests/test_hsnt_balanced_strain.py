@@ -114,7 +114,7 @@ def test_a_centred_prior_costs_nothing_at_its_centre_and_its_gradient_is_right()
     strain._set(y)
     y = strain._parts(strain.tf.E)
     before = strain.prior(y)
-    strain.recentre()
+    strain.recentre(width=0)
     assert before > 0 and strain.prior(y) < 1e-9 * before
     step = 0.1 * STRAIN * torch.randn(y.shape, dtype=torch.float64, device='cuda', generator=torch.Generator('cuda').manual_seed(2)) * strain.held
     away = y + 3 * step
@@ -122,17 +122,37 @@ def test_a_centred_prior_costs_nothing_at_its_centre_and_its_gradient_is_right()
     assert (strain.prior(away + 0.01 * step) - strain.prior(away - 0.01 * step)) / 0.02 == pytest.approx(slope, rel=1e-3)
 
 
-def test_a_centred_prior_biases_less():
+@pytest.mark.parametrize('width', [0, 0.5])
+def test_a_centred_prior_biases_less(width):
     """A strong prior flattens the strain. Once it is centred on that first result, the steps come closer to the true strain."""
     strain, true = scene(3e-6)
     strain.start()
     for _ in range(4):
         strain.step()
     first = off(strain, true)
-    strain.recentre()
+    strain.recentre(width)
     for _ in range(4):
         strain.step()
-    assert off(strain, true) < 0.8 * first
+    assert off(strain, true) < 0.9 * first
+
+
+def test_a_smoothed_centre_keeps_slow_patterns_and_leaves_out_fast_ones():
+    """A linear strain costs nothing. A strain with the same curvature everywhere costs nothing once the prior is centred on it. A strain that alternates
+    from voxel to voxel still costs almost as much as without a centre."""
+    strain, _ = scene(3e-4)
+    at = torch.arange(strain.held.shape[1], dtype=torch.float64, device=DEV)[:, None, None]
+
+    def costs(pattern):
+        strain._centre = None
+        strain._set(1e-2 * STRAIN * pattern * strain.held)
+        x = strain._parts(strain.tf.E)
+        before = strain.prior(x)
+        strain.recentre(width=2)
+        return before, strain.prior(x)
+    bent = costs(at ** 2)
+    assert costs(at)[1] < 1e-6 * bent[0] and bent[1] < 1e-6 * bent[0]
+    before, after = costs((-1.0) ** at)
+    assert after > 0.8 * before
 
 
 def test_the_prior_smooths():

@@ -36,6 +36,8 @@ SOLVED = 1e-14             # the step's conjugate gradients end when the precond
 LINE_SHRINK = 0.5          # the line search: the factor between the tried step lengths
 LINE_TRIES = 8             # ... and their number
 PRIOR_ORDER = 2            # the smoothness prior acts on second differences
+CENTRE_WIDTH = 5.0         # recentre: the standard deviation of the smoothing of the second differences, in voxels of a grid whose voxel_scale is 1
+BLUR_REACH = 4             # blur: the Gaussian ends this many standard deviations from its centre
 BOX_MARGIN = 4             # strain_box: the voxels without strain on every side of the body
 BOX_STEP = 8               # ... and its side is a multiple of this many voxels
 ROUNDS = 2                 # refit_amplitude: its rounds, at most
@@ -106,6 +108,18 @@ def dot(a, b):
     return float((a * b).sum(dtype=torch.float64))
 
 
+def blur(x, width):
+    """Smooths x (c, n, n, n) along its last three axes with a Gaussian whose standard deviation is width voxels. x counts as zero outside its box."""
+    reach = math.ceil(BLUR_REACH * width)
+    at = torch.arange(-reach, reach + 1, dtype=x.dtype, device=x.device)
+    kernel = torch.exp(-0.5 * (at / width) ** 2)
+    kernel = (kernel / kernel.sum())[None, None]
+    for axis in (1, 2, 3):
+        lines = x.movedim(axis, -1)
+        x = torch.nn.functional.conv1d(lines.reshape(-1, 1, lines.shape[-1]), kernel, padding=reach).reshape(lines.shape).movedim(-1, axis)
+    return x
+
+
 class BalancedStrain:
     """The strain step in equilibrium for the TomoFit tf. start() makes the fit use this class's ray model and strain spread.
 
@@ -131,7 +145,7 @@ class BalancedStrain:
         self._symbol, self._curve, self._kept = None, None, None
         self.families = None                                                   # family_strain.FamilyStrain sets itself here
         self.last, self.last_amplitude = {}, {}
-        self._centre, self._centre_held = None, None                           # recentre
+        self._centre = None                                                    # recentre
         self._make_body()
 
     # ---- the body
@@ -262,27 +276,30 @@ class BalancedStrain:
             fit.eps_sd = (fit.eps_sd ** 2 + self.microstrain ** 2).sqrt() * (fit.W > 0)
 
     # ---- the prior
-    def recentre(self):
-        """Makes the smoothness prior charge only the change of the strain from its present value.
+    def recentre(self, width=CENTRE_WIDTH):
+        """Makes the smoothness prior charge only what the strain's second differences depart from a smoothed copy of their present values.
 
         The prior pulls the strain towards a smooth one, and this is a bias. Call this when the fit has come to rest, and then run the fit on until it rests
-        again. The prior then pulls towards the first result, so most of the bias goes. The noise grows at the scales that the prior holds down."""
-        self._centre, self._centre_held = self.tf.E.clone(), self._whole(self.held.double()) > 0
+        again. The prior then no longer pulls on the patterns that are longer than the smoothing, so most of their bias goes. width is the standard deviation
+        of the smoothing in voxels of a grid whose voxel_scale is 1. With width 0 the prior is centred on the strain itself, and then the noise grows."""
+        x, self._centre = self._parts(self.tf.E), []
+        width = width / float(getattr(self.tf, 'voxel_scale', 1.0))
+        for k in range(3):
+            apart, on = self._differences(x, k), self._smooth[k].double()
+            if width:
+                apart = on * blur(apart, width) / blur(on, width).clamp_min(torch.finfo(torch.float32).tiny)
+            whole = torch.zeros_like(x)
+            whole.narrow(k + 1, 0, apart.shape[k + 1]).copy_(apart)
+            self._centre.append(self._whole(whole))                            # on the whole grid, because the box can change
 
     def _differences(self, x, k):
         return x.diff(dim=k + 1, n=PRIOR_ORDER) * self._smooth[k]
 
     def _departures(self, x, k):
-        """Returns the differences that the prior charges: those of the strain x, less those of the strain at the last recentre. Differences with a location that
+        """Returns the differences that the prior charges: those of the strain x, less those that the last recentre kept. Differences with a location that
         held no strain at that time count in full."""
         out = self._differences(x, k)
-        if self._centre is None:
-            return out
-        held, size = self._parts(self._centre_held) > 0, out.shape[k + 1]
-        on = held.narrow(k + 1, 0, size)
-        for j in range(1, PRIOR_ORDER + 1):
-            on = on & held.narrow(k + 1, j, size)
-        return out - self._differences(self._parts(self._centre), k) * on
+        return out if self._centre is None else out - self._parts(self._centre[k]).narrow(k + 1, 0, out.shape[k + 1]) * self._smooth[k]
 
     def prior(self, x):
         """Returns the smoothness prior at the strain x (6, m, m, m)."""
