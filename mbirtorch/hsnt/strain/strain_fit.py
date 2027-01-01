@@ -16,15 +16,14 @@ import warnings
 import torch
 
 from . import compiled_fit
-from .balanced_strain import SOLID_FILL, BalancedStrain
+from .balanced_strain import SOLID_FILL
 from .crystallites import Crystallites
 from .family_strain import FamilyStrain
 from .outline import OutlineMask
-from .placement import Placement
 from .pulse import PulseStep
 from .scatter_term import ScatterTerm
 from .settled import Settled
-from .volume import VolumeStep
+from .several_metals import JointPlacement, JointStrain, JointVolume
 
 ITERATIONS = 200            # the most iterations of a fit. A fit that needs more has not settled, and run() says so
 SMOOTH_SD = 3e-4            # the scale of the strain's smoothness prior (BalancedStrain)
@@ -47,15 +46,17 @@ class StrainFit:
     light holds the arguments of scatter_term.ScatterTerm after the strain: the start for the distance from the sample to the detector, the voxels' width,
     the flight path and the metal's absorption. None leaves the scattered neutrons out of the model. chips says how the detector's chips move, as in
     placement.Placement, and None holds them. smooth_sd, microstrain and crystallites are as in BalancedStrain. The attributes strain, volume, placement,
-    pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration."""
+    pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration. strain holds the metal's strain, and the
+    attribute joint makes its steps (several_metals.JointStrain with one metal)."""
 
     def __init__(self, tf, light=None, chips='shared', smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES):
         if compiled_fit.install(tf) is None:
             raise ValueError('StrainFit needs a fit that the compiled passes cover. The warning above says what they do not cover')
         self.tf, self.rows, self._damping, self._settled_for = tf, [], GLOBAL_DAMPING, 0
-        self.strain = BalancedStrain(tf, smooth_sd, microstrain=microstrain, crystallites=None if crystallites is None else Crystallites(crystallites))
-        self.placement = Placement(self.strain, chips=chips)
-        self.volume = VolumeStep(self.strain, placement=self.placement)
+        self.joint = JointStrain([tf], smooth_sd, [1.0], microstrain=microstrain, crystallites=None if crystallites is None else Crystallites(crystallites))
+        self.strain = self.joint.parts[0]
+        self.placement = JointPlacement(self.joint, chips=chips)
+        self.volume = JointVolume(self.joint, placement=self.placement)
         self.outline = OutlineMask(self.strain)
         self.light = None if light is None else ScatterTerm(self.strain, **light)
         self.families = FamilyStrain(self.strain)
@@ -81,7 +82,7 @@ class StrainFit:
     def _find_outline(self):
         """Leaves out the pixels next to the shadow's edge. They were what told the chips' places along the rows, so the chips stay from here on."""
         if any(self.outline.find()) and self.placement.chips is not None:
-            self.placement = Placement(self.strain, chips=None)
+            self.placement = JointPlacement(self.joint, chips=None)
             self.volume.placement = self.settled.placement = self.placement
             self.settled.places.clear()
 
@@ -109,11 +110,11 @@ class StrainFit:
         moving = it >= STRAIN_FROM
         if moving:
             if it == STRAIN_FROM:
-                self.strain.start()
+                self.joint.start()
             self.volume.step()
-            self.strain.refresh_body()
+            self.joint.refresh_body()
             took('volume')
-            self.strain.step(STRAIN_ITERS)
+            self.joint.step(STRAIN_ITERS)
             self.strain.refit_amplitude()
             took('strain')
         if due(TEXTURE_EVERY):

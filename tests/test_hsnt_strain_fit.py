@@ -31,7 +31,7 @@ def test_all_steps_run_and_the_loss_falls():
     old = tf.E.clone()
     row = fit.iterate()
     assert row['move'] == pytest.approx(float((tf.E - old)[..., 0, :][tf.V[..., 0] > 0.5 * tf.V.max()].double().pow(2).mean().sqrt()))
-    assert 0 < fit.strain.last['iters'] <= STRAIN_ITERS
+    assert 0 < fit.joint.last['iters'] <= STRAIN_ITERS
     assert fit.outline.widths is not None and fit._families_on and len(fit.rows) == 9
 
 
