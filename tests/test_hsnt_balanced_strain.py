@@ -97,14 +97,36 @@ def test_a_step_does_what_its_model_promises():
     assert strain.last['length'] == pytest.approx(1.0, abs=0.05)
 
 
-def test_the_prior_costs_nothing_for_a_linear_strain_and_its_gradient_is_right():
-    strain, true = scene(smooth_sd=3e-4)
+@pytest.mark.parametrize('find_edges', [False, True])
+def test_the_prior_costs_nothing_for_a_linear_strain_and_its_gradient_is_right(find_edges):
+    strain, true = scene(smooth_sd=3e-4, find_edges=find_edges)
     x = torch.arange(N, dtype=torch.float64, device=DEV)
     assert strain.prior(STRAIN * (x[:, None, None] + 2 * x[None, :, None] - x[None, None, :]).expand(6, N, N, N)) < 1e-6
     step = 1e-6 * torch.randn(6, N, N, N, dtype=torch.float64, device=DEV, generator=torch.Generator(DEV).manual_seed(0))
     y = true + 1e2 * step                                # differences of every size around the prior's scale
     slope = float((strain._prior_gradient(y) * step).sum())
     assert (strain.prior(y + 0.5 * step) - strain.prior(y - 0.5 * step)) == pytest.approx(slope, rel=1e-3)
+
+
+def test_the_edge_prior_frees_an_edge_and_not_noise():
+    """A step of all components at one plane gets a small curvature at the plane and the ordinary one away from it. Small differences cost what they cost in
+    the ordinary prior."""
+    ordinary, true = scene(smooth_sd=3e-4)
+    strain, _ = scene(smooth_sd=3e-4, find_edges=True)
+    noise = 1e-6 * torch.randn(6, N, N, N, dtype=torch.float64, device=DEV, generator=torch.Generator(DEV).manual_seed(0))
+    noise[:, N // 2:] += STRAIN
+    strain._prior_gradient(noise)
+    ordinary._prior_gradient(noise)
+    share, on = strain._bounds[0] / ordinary._bounds[0], strain._smooth[0]
+    at_edge = torch.zeros_like(on)
+    at_edge[:, N // 2 - 2:N // 2] = True                 # the second differences that reach across the plane
+    assert float(share[on & at_edge].median()) < 0.3
+    far = torch.ones_like(on)
+    far[:, N // 2 - 4:N // 2 + 2] = False
+    assert float(share[on & far].median()) > 0.7
+    assert strain.prior(noise) < 0.2 * ordinary.prior(noise)
+    smooth = 1e-3 * (noise - STRAIN * (torch.arange(N, device=DEV) >= N // 2)[None, :, None, None])
+    assert strain.prior(smooth) == pytest.approx(ordinary.prior(smooth), rel=0.05)
 
 
 def test_the_prior_smooths():

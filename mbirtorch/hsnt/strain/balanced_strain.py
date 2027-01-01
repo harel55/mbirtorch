@@ -18,6 +18,7 @@ import math
 import torch
 
 from mbirtorch.hsnt.strain import compiled_fit, tomo
+from mbirtorch.hsnt.strain.edge_prior import EdgePrior
 from mbirtorch.hsnt.strain.nvrtc_balance import FastBalance
 from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES, OffsetRays, edge_mean, from_centres, to_centres
 from mbirtorch.qggmrf import b_tilde_by_definition
@@ -36,6 +37,7 @@ SOLVED = 1e-14             # the step's conjugate gradients end when the precond
 LINE_SHRINK = 0.5          # the line search: the factor between the tried step lengths
 LINE_TRIES = 8             # ... and their number
 PRIOR_ORDER = 2            # the smoothness prior acts on second differences
+ORDINARY_SHARE = 0.1       # find_edges: the share of the ordinary prior that stays. Without it, noisy voxels at the surface count as edges and run off
 BOX_MARGIN = 4             # strain_box: the voxels without strain on every side of the body
 BOX_STEP = 8               # ... and its side is a multiple of this many voxels
 ROUNDS = 2                 # refit_amplitude: its rounds, at most
@@ -114,17 +116,19 @@ class BalancedStrain:
 
     The solve works on a cube of m voxels a side around the body (strain_box), because the rest of the grid holds no strain."""
 
-    def __init__(self, tf, smooth_sd, min_fill=MIN_FILL, microstrain=0.0, crystallites=None, full_every=5):
+    def __init__(self, tf, smooth_sd, min_fill=MIN_FILL, microstrain=0.0, crystallites=None, full_every=5, find_edges=False):
         """smooth_sd is the scale of the smoothness prior: second differences of the strain well below it are charged by their square, and larger
         ones much less (the package's q-GGMRF potential). microstrain is the spread of strain (RMS) that the metal's grains hold at every point
         around the fitted strain. crystallites (crystallites.Crystallites) adds the broadening by the crystallites' finite size. It needs the compiled passes
-        (compiled_fit). refit_amplitude takes all its losses at every full_every-th call."""
+        (compiled_fit). refit_amplitude takes all its losses at every full_every-th call. find_edges makes the prior find sharp edges in the strain and smooth
+        less there (edge_prior.EdgePrior)."""
         if tf.R != 1 or tf.C != 6:
             raise ValueError('BalancedStrain needs a fit of one material with six strain components')
         if not hasattr(tf.proj, 'moments'):
             raise TypeError('BalancedStrain needs a fit whose projector is a FastTraced (nvrtc_trace)')
         self.tf, self.smooth_sd, self.min_fill, self.full_every = tf, float(smooth_sd), min_fill, full_every
         self.microstrain, self.crystallites = float(microstrain), crystallites
+        self.edges = EdgePrior() if find_edges else None
         self.nu = float(tf.elastic[0][1])
         self.lam, self.mu = self.nu / ((1 + self.nu) * (1 - 2 * self.nu)), 1 / (2 * (1 + self.nu))
         self._rays_of, self._offset_rays = None, None
@@ -266,12 +270,17 @@ class BalancedStrain:
 
     def prior(self, x):
         """Returns the smoothness prior at the strain x (6, m, m, m)."""
-        return self._cell * sum(float((tomo.TomoFit._qggmrf_rho(self._differences(x, k), self._scale) * self._smooth[k]).sum()) for k in range(3))
+        ordinary = self._cell * sum(float((tomo.TomoFit._qggmrf_rho(self._differences(x, k), self._scale) * self._smooth[k]).sum()) for k in range(3))
+        return ordinary if self.edges is None or self.edges.level is None else ORDINARY_SHARE * ordinary + (1 - ORDINARY_SHARE) * self.edges.prior(self, x)
 
     def _prior_gradient(self, x):
         """The prior's gradient at x. It also sets the curvature of _prior_curvature, a quadratic bound of the prior that touches it at x."""
         self._bounds = [(2 * self._cell * b_tilde_by_definition(self._differences(x, k), self._scale, tomo.QGGMRF_P, tomo.QGGMRF_Q, tomo.QGGMRF_T)).to(SOLVE)
                         for k in range(3)]
+        if self.edges is not None:
+            self.edges.update(self, x)
+        if self.edges is not None and self.edges.level is not None:
+            self._bounds = [(ORDINARY_SHARE * own + (1 - ORDINARY_SHARE) * more).to(SOLVE) for own, more in zip(self._bounds, self.edges.bounds(self, x))]
         return self._prior_curvature(x)
 
     def _prior_curvature(self, x):

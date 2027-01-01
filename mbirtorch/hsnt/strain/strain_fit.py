@@ -46,14 +46,15 @@ class StrainFit:
 
     light holds the arguments of scatter_term.ScatterTerm after the strain: the start for the distance from the sample to the detector, the voxels' width,
     the flight path and the metal's absorption. None leaves the scattered neutrons out of the model. chips says how the detector's chips move, as in
-    placement.Placement, and None holds them. smooth_sd, microstrain and crystallites are as in BalancedStrain. The attributes strain, volume, placement,
+    placement.Placement, and None holds them. smooth_sd, microstrain, crystallites and find_edges are as in BalancedStrain. The attributes strain, volume, placement,
     pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration."""
 
-    def __init__(self, tf, light=None, chips='shared', smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES):
+    def __init__(self, tf, light=None, chips='shared', smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES, find_edges=False):
         if compiled_fit.install(tf) is None:
             raise ValueError('StrainFit needs a fit that the compiled passes cover. The warning above says what they do not cover')
         self.tf, self.rows, self._damping, self._settled_for = tf, [], GLOBAL_DAMPING, 0
-        self.strain = BalancedStrain(tf, smooth_sd, microstrain=microstrain, crystallites=None if crystallites is None else Crystallites(crystallites))
+        self.strain = BalancedStrain(tf, smooth_sd, microstrain=microstrain, crystallites=None if crystallites is None else Crystallites(crystallites),
+                                     find_edges=find_edges)
         self.placement = Placement(self.strain, chips=chips)
         self.volume = VolumeStep(self.strain, placement=self.placement)
         self.outline = OutlineMask(self.strain)

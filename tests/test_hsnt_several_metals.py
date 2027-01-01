@@ -13,6 +13,7 @@ from mbirtorch.hsnt.strain.model import TEXTURE_COEFFS, FitB, Hybrid2
 from mbirtorch.hsnt.strain.nvrtc_spectra import FastSpectra
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.compiled_fit import free_globals
+from mbirtorch.hsnt.strain.edge_prior import EdgePrior
 from mbirtorch.hsnt.strain import several_metals
 from mbirtorch.hsnt.strain.several_metals import PIXEL_RANK, TEXTURE_MODEL, JointPlacement, JointPulse, JointStrain, JointVolume, gain_step, link, split
 from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
@@ -679,6 +680,19 @@ def test_the_search_finds_a_lost_tail():
     lost = strain.data_loss()
     assert pulse.tail_died() and pulse.search() > 0
     assert strain.data_loss() - best < 0.05 * (lost - best) and not pulse.tail_died()
+
+
+def test_each_metals_prior_finds_edges():
+    """The step of two metals does what its model promises when the metals' priors find edges, and each metal has its own level."""
+    strain, true = joint_fit()
+    for part in strain.parts:
+        part.edges = EdgePrior()
+    strain._set(0.8 * true)
+    strain.refresh_spread()
+    strain.step(iters=30)
+    assert strain.last['decrease'] == pytest.approx(strain.last['promised'], rel=0.2)
+    levels = [part.edges.level for part in strain.parts]
+    assert all(level > 0 for level in levels) and levels[0] != levels[1]
 
 
 def with_gain(strain):

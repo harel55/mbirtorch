@@ -31,15 +31,18 @@ class SeveralMetalsFit:
     A fit whose TomoFits have a texture moves it. places says whether the scans' places move, and chips how the detector's chips do (placement.Placement). families gives
     each metal the strain that its Bragg edges do not share (family_strain.FamilyStrain). It is off by default, because it takes a part of the strain of a sample
     that has no such strain. light holds the arguments of scatter_term.ScatterTerm after the strain, with the metals' absorptions as a list, and None leaves the
-    scattered neutrons out of the model. each_scan is an option of outline.OutlineMask. smooth_sd, microstrain and crystallites are as in BalancedStrain.
+    scattered neutrons out of the model. each_scan is an option of outline.OutlineMask. smooth_sd, microstrain, crystallites and
+    find_edges are as in BalancedStrain.
 
     The attributes strain, volume, placement, pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration."""
 
-    def __init__(self, fits, moduli, places=True, chips=None, families=False, light=None, each_scan=True, smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES):
+    def __init__(self, fits, moduli, places=True, chips=None, families=False, light=None, each_scan=True, smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES,
+                 find_edges=False):
         if not all(tf.edge_spread for tf in fits):
             raise ValueError('SeveralMetalsFit needs fits with the spread of the strain along the rays. Set edge_spread of each TomoFit to True first')
         self.fits, self.rows, self._damping, self._settled_for = fits, [], [GLOBAL_DAMPING] * len(fits), 0
-        self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[None if crystallites is None else Crystallites(crystallites) for _ in fits])
+        self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[None if crystallites is None else Crystallites(crystallites) for _ in fits],
+                                  find_edges=find_edges)
         self.placement = JointPlacement(self.strain, chips=chips) if places else None
         self.volume, self.pulse = JointVolume(self.strain, placement=self.placement), JointPulse(self.strain)
         self.outline = OutlineMask(self.strain, each_scan=each_scan)
