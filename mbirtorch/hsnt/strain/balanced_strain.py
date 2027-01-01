@@ -37,7 +37,6 @@ LINE_SHRINK = 0.5          # the line search: the factor between the tried step 
 LINE_TRIES = 8             # ... and their number
 PRIOR_ORDER = 2            # the smoothness prior acts on second differences
 CENTRE_WIDTH = 5.0         # recentre: the standard deviation of the smoothing of the second differences, in voxels of a grid whose voxel_scale is 1
-BLUR_REACH = 4             # blur: the Gaussian ends this many standard deviations from its centre
 BOX_MARGIN = 4             # strain_box: the voxels without strain on every side of the body
 BOX_STEP = 8               # ... and its side is a multiple of this many voxels
 ROUNDS = 2                 # refit_amplitude: its rounds, at most
@@ -110,13 +109,10 @@ def dot(a, b):
 
 def blur(x, width):
     """Smooths x (c, n, n, n) along its last three axes with a Gaussian whose standard deviation is width voxels. x counts as zero outside its box."""
-    reach = math.ceil(BLUR_REACH * width)
-    at = torch.arange(-reach, reach + 1, dtype=x.dtype, device=x.device)
-    kernel = torch.exp(-0.5 * (at / width) ** 2)
-    kernel = (kernel / kernel.sum())[None, None]
     for axis in (1, 2, 3):
-        lines = x.movedim(axis, -1)
-        x = torch.nn.functional.conv1d(lines.reshape(-1, 1, lines.shape[-1]), kernel, padding=reach).reshape(lines.shape).movedim(-1, axis)
+        at = torch.arange(x.shape[axis], dtype=x.dtype, device=x.device)
+        weights = torch.exp(-0.5 * ((at[:, None] - at) / width) ** 2) / (width * math.sqrt(2 * math.pi))
+        x = (x.movedim(axis, -1) @ weights).movedim(-1, axis)
     return x
 
 
