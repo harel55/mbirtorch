@@ -107,6 +107,34 @@ def test_the_prior_costs_nothing_for_a_linear_strain_and_its_gradient_is_right()
     assert (strain.prior(y + 0.5 * step) - strain.prior(y - 0.5 * step)) == pytest.approx(slope, rel=1e-3)
 
 
+def test_a_centred_prior_costs_nothing_at_its_centre_and_its_gradient_is_right():
+    strain, _ = scene(3e-4)
+    strain.start()
+    y = strain._parts(strain.tf.E) + STRAIN * torch.randn(strain.held.shape, dtype=torch.float64, device='cuda', generator=torch.Generator('cuda').manual_seed(1)) * strain.held
+    strain._set(y)
+    y = strain._parts(strain.tf.E)
+    before = strain.prior(y)
+    strain.recentre()
+    assert before > 0 and strain.prior(y) < 1e-9 * before
+    step = 0.1 * STRAIN * torch.randn(y.shape, dtype=torch.float64, device='cuda', generator=torch.Generator('cuda').manual_seed(2)) * strain.held
+    away = y + 3 * step
+    slope = float((strain._prior_gradient(away) * step).sum())
+    assert (strain.prior(away + 0.01 * step) - strain.prior(away - 0.01 * step)) / 0.02 == pytest.approx(slope, rel=1e-3)
+
+
+def test_a_centred_prior_biases_less():
+    """A strong prior flattens the strain. Once it is centred on that first result, the steps come closer to the true strain."""
+    strain, true = scene(3e-6)
+    strain.start()
+    for _ in range(4):
+        strain.step()
+    first = off(strain, true)
+    strain.recentre()
+    for _ in range(4):
+        strain.step()
+    assert off(strain, true) < 0.8 * first
+
+
 def test_the_prior_smooths():
     rough = []
     for sd in (WEAK, 1e-6):

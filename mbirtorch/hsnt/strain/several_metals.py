@@ -276,6 +276,11 @@ class JointStrain:
         """Returns the data loss, which all fits have in common."""
         return float(self.fits[0].data_loss())
 
+    def recentre(self):
+        """Makes the smoothness prior of every metal charge only the change of its strain from the present one (BalancedStrain.recentre)."""
+        for part in self.parts:
+            part.recentre()
+
     def prior(self, x):
         return sum(part.prior(one) for part, one in zip(self.parts, x))
 

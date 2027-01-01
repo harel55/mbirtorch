@@ -148,9 +148,10 @@ class StrainFit:
                               distances=None if self.light is None else self.light.added.distances()))
         return self.rows[-1]
 
-    def run(self, iterations=ITERATIONS, report=None):
+    def run(self, iterations=ITERATIONS, report=None, recentres=0):
         """Runs the fit until the strain has settled, for at most this many iterations. report is a function that takes each iteration's dictionary, for
-        example print. Returns whether the strain has settled."""
+        example print. recentres says how often the strain's smoothness prior is centred on the settled strain, after which the fit runs on until it has settled
+        again (BalancedStrain.recentre). Returns whether the strain has settled."""
         while len(self.rows) < iterations:
             row = self.iterate(last=len(self.rows) == iterations - 1)
             if report is not None:
@@ -158,7 +159,12 @@ class StrainFit:
             if not math.isfinite(row['data_loss']):
                 raise FloatingPointError(f"the data loss of iteration {row['it']} is not a number")
             if self._settled_for >= REST_ITERATIONS:
-                return True
+                if not recentres:
+                    return True
+                recentres -= 1
+                self.strain.recentre()
+                self.settled.restart()
+                self._settled_for = 0
         warnings.warn(f'The strain fit ends after {iterations} iterations although it has not settled. Its strain still moves by {self.rows[-1]["move"]:.1e} in one iteration. '
                       'Allow more iterations.')
         return False

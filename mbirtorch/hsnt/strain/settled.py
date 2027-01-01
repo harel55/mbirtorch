@@ -53,6 +53,10 @@ class Settled:
                     self.net = self._net(self.changes[:keep // 2], self.changes[keep // 2:])
             self.copy = new
 
+    def restart(self):
+        """Forgets the strain's earlier changes. Call it when the objective has changed, for example after BalancedStrain.recentre."""
+        self.moves, self.copy, self.changes, self.net = [], None, [], None
+
     @staticmethod
     def _short(x):
         """Returns x in half precision in units of its largest entry, and that unit."""

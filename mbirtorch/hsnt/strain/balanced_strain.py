@@ -131,6 +131,7 @@ class BalancedStrain:
         self._symbol, self._curve, self._kept = None, None, None
         self.families = None                                                   # family_strain.FamilyStrain sets itself here
         self.last, self.last_amplitude = {}, {}
+        self._centre, self._centre_held = None, None                           # recentre
         self._make_body()
 
     # ---- the body
@@ -261,23 +262,46 @@ class BalancedStrain:
             fit.eps_sd = (fit.eps_sd ** 2 + self.microstrain ** 2).sqrt() * (fit.W > 0)
 
     # ---- the prior
+    def recentre(self):
+        """Makes the smoothness prior charge only the change of the strain from its present value.
+
+        The prior pulls the strain towards a smooth one, and this is a bias. Call this when the fit has come to rest, and then run the fit on until it rests
+        again. The prior then pulls towards the first result, so most of the bias goes. The noise grows at the scales that the prior holds down."""
+        self._centre, self._centre_held = self.tf.E.clone(), self._whole(self.held.double()) > 0
+
     def _differences(self, x, k):
         return x.diff(dim=k + 1, n=PRIOR_ORDER) * self._smooth[k]
 
+    def _departures(self, x, k):
+        """Returns the differences that the prior charges: those of the strain x, less those of the strain at the last recentre. Differences with a location that
+        held no strain at that time count in full."""
+        out = self._differences(x, k)
+        if self._centre is None:
+            return out
+        held, size = self._parts(self._centre_held) > 0, out.shape[k + 1]
+        on = held.narrow(k + 1, 0, size)
+        for j in range(1, PRIOR_ORDER + 1):
+            on = on & held.narrow(k + 1, j, size)
+        return out - self._differences(self._parts(self._centre), k) * on
+
     def prior(self, x):
         """Returns the smoothness prior at the strain x (6, m, m, m)."""
-        return self._cell * sum(float((tomo.TomoFit._qggmrf_rho(self._differences(x, k), self._scale) * self._smooth[k]).sum()) for k in range(3))
+        return self._cell * sum(float((tomo.TomoFit._qggmrf_rho(self._departures(x, k), self._scale) * self._smooth[k]).sum()) for k in range(3))
 
     def _prior_gradient(self, x):
         """The prior's gradient at x. It also sets the curvature of _prior_curvature, a quadratic bound of the prior that touches it at x."""
-        self._bounds = [(2 * self._cell * b_tilde_by_definition(self._differences(x, k), self._scale, tomo.QGGMRF_P, tomo.QGGMRF_Q, tomo.QGGMRF_T)).to(SOLVE)
-                        for k in range(3)]
-        return self._prior_curvature(x)
+        apart = [self._departures(x, k) for k in range(3)]
+        self._bounds = [(2 * self._cell * b_tilde_by_definition(d, self._scale, tomo.QGGMRF_P, tomo.QGGMRF_Q, tomo.QGGMRF_T)).to(SOLVE) for d in apart]
+        return self._spread_back(x, [d * bound for d, bound in zip(apart, self._bounds)])
 
     def _prior_curvature(self, x):
+        return self._spread_back(x, [self._differences(x, k) * self._bounds[k] for k in range(3)])
+
+    @staticmethod
+    def _spread_back(x, differences):
+        """Returns the adjoint of the differences along the three axes, as an array like x."""
         out = torch.zeros_like(x)
-        for k in range(3):
-            d = self._differences(x, k) * self._bounds[k]
+        for k, d in enumerate(differences):
             for j, c in enumerate(tomo.DIFFERENCE_STENCILS[PRIOR_ORDER]):
                 out.narrow(k + 1, j, d.shape[k + 1]).add_(d, alpha=c)
         return out
