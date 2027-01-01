@@ -51,8 +51,9 @@ def split(tf, smooth_degree=LEGENDRE_DEGREE, rebin=None, texture=None, **options
     """Returns one TomoFit for each metal of tf, a TomoFit of several metals. Each keeps its metal's volume fractions and spectrum, and all keep the same data,
     projector and pulse. The strain starts at zero. smooth_degree and rebin are those that tf's model was made with. texture holds the options of
     TomoFit.set_texture_voxels. Every metal then has a texture in every voxel, which starts as a random powder, and TomoFit.texture_step moves it. None leaves the
-    texture out. options go to each TomoFit."""
+    texture out. options go to each TomoFit. The voxel_scale is tf's unless options holds another one."""
     fit, M = tf.fit, tf.fit.M
+    options = dict(dict(voxel_scale=tf.voxel_scale), **options)
     out = []
     for r in range(M.R):
         m, of = M.mats[r], M.slices[r]

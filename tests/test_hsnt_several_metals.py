@@ -625,7 +625,7 @@ def test_split_gives_each_metal_its_part_of_the_penalties():
     base = DetectorSubRays(N, [(m, ANGLES) for m in MOUNTS], 14, [0.0] * 3, False, 2, sub_rays=False)
     P = sum(base.counts)
     fit = FitB(M, torch.ones(P, M.K, device='cuda'), g, torch.ones(P, 2, device='cuda'), torch.zeros(0, M.K, device='cuda'), eps=torch.zeros(P, 4, device='cuda'), chunk=4096)
-    both = TomoFit(fit, base, V, torch.zeros(N, N, N, 2, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=list(zip(MODULI, RATIOS)))
+    both = TomoFit(fit, base, V, torch.zeros(N, N, N, 2, 6, device='cuda'), weights=torch.as_tensor(base.strain_weights(), device='cuda'), elastic=list(zip(MODULI, RATIOS)), voxel_scale=0.5)
     at = M.Kf // 2
     fit.scale_anchor = at, 1.01 * M.spectra(fit.g)[:, at], 1e6
     for r, factor in enumerate((0.5, 2.0)):
@@ -635,6 +635,7 @@ def test_split_gives_each_metal_its_part_of_the_penalties():
     parts = split(both)
     assert float(fit.penalties()) == pytest.approx(sum(float(tf.fit.penalties()) for tf in parts), rel=1e-6)
     assert all(tf.fit.detector_gain is fit.detector_gain for tf in parts)
+    assert all(tf.voxel_scale == both.voxel_scale for tf in parts)
 
 
 def test_a_fit_that_has_not_settled_says_so():
