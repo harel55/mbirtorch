@@ -53,7 +53,7 @@ class StrainFit:
         if compiled_fit.install(tf) is None:
             raise ValueError('StrainFit needs a fit that the compiled passes cover. The warning above says what they do not cover')
         self.tf, self.rows, self._damping, self._settled_for = tf, [], GLOBAL_DAMPING, 0
-        self.joint = JointStrain([tf], smooth_sd, [1.0], microstrain=microstrain, crystallites=None if crystallites is None else Crystallites(crystallites))
+        self.joint = JointStrain([tf], smooth_sd, [1.0], microstrain=microstrain, crystallites=[None if crystallites is None else Crystallites(crystallites)])
         self.strain = self.joint.parts[0]
         self.placement = JointPlacement(self.joint, chips=chips)
         self.volume = JointVolume(self.joint, placement=self.placement)

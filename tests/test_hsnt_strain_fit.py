@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from mbirtorch.hsnt.strain.strain_fit import STRAIN_ITERS, StrainFit
+from mbirtorch.hsnt.strain.strain_fit import CRYSTALLITES, STRAIN_ITERS, StrainFit
 from test_hsnt_volume import DEV, ellipsoid, off, scene, start_from
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -38,7 +38,8 @@ def test_all_steps_run_and_the_loss_falls():
 def test_a_fit_with_the_scattered_light():
     volume, _ = scene(textured=True)
     start_from(volume, ellipsoid(0.1))
-    fit, seen = StrainFit(volume.tf, light=dict(distances=[5.0], voxel=0.2, flight=2500.0, absorption=0.1), chips=None, microstrain=1e-4, crystallites=None), []
+    fit, seen = StrainFit(volume.tf, light=dict(distances=[5.0], voxel=0.2, flight=2500.0, absorption=0.1), chips=None, microstrain=1e-4), []
+    assert fit.strain.crystallites.size == CRYSTALLITES
     fit.run(3, seen.append)
     assert 'light' in seen[0]['seconds'] and 'light' not in seen[1]['seconds']
     assert seen[-1]['distances'] != [5.0] and seen[-1]['data_loss'] < seen[0]['data_loss']
