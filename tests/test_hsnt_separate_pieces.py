@@ -5,9 +5,12 @@ import pytest
 import torch
 
 from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES
-from mbirtorch.hsnt.strain.pieces import cylinder, split_pieces, voxel_strain
+from mbirtorch.hsnt.strain.pieces import cylinder, piece_cuts, split_pieces, trace_pieces, voxel_strain
+from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
+from mbirtorch.hsnt.strain.raytrace import boundary_voxels
 from mbirtorch.hsnt.strain.several_metals import link, split
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
+from mbirtorch.hsnt.strain.tomo import DetectorSubRays
 from tests import test_hsnt_several_metals as metals
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason='the compiled kernels need a GPU')
@@ -43,15 +46,43 @@ def same_metal(monkeypatch):
 
 
 @needs_gpu
+def test_the_paths_of_the_pieces_add_up_to_the_samples():
+    """A tilted rod goes through a turned block, so the joint meets the block's surface. The paths also add up after a scan has moved."""
+    n = 32
+    fine = (torch.arange(4 * n, dtype=torch.float64, device='cuda') + 0.5) / 4 - n / 2
+    x, y, z = torch.meshgrid(fine, fine, fine, indexing='ij')
+    block = ((0.9 * x + 0.4 * y).abs() < 9) & ((0.9 * y - 0.4 * x).abs() < 9) & ((z + 0.1 * x).abs() < 9)
+    whole = torch.nn.functional.avg_pool3d(block.double()[None, None], 4)[0, 0]
+    whole = whole * (1 + 0.01 * torch.randn(whole.shape, generator=torch.Generator('cuda').manual_seed(0), device='cuda', dtype=torch.float64))
+    pieces = cylinder(whole, 4.3, (1.0, 0.9, 1.1), (15.3, 15.8, 15.5))
+    base = DetectorSubRays(n, [(m, metals.ANGLES) for m in metals.MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False)
+    fill = whole.clamp(0, 1)
+    own = lambda v: torch.where(boundary_voxels(v.clamp(0, 1)), v.clamp(0, 1), (v >= 0.5).double())
+    paths = lambda proj, v: proj.with_q(1).fwd(v[..., None].float().contiguous())[:, 0].double()
+    sample = FastTraced(base, cut=own(fill))
+    loose = [FastTraced(base, cut=own(v)) for v in pieces.unbind(-1)]
+    tight = []
+    for cut, planes in piece_cuts(pieces, 1.0):
+        tight.append(FastTraced(base, cut=cut))
+        tight[-1].give_planes(*planes)
+    off = lambda projectors: float((sum(paths(p, v) for p, v in zip(projectors, pieces.unbind(-1))) - paths(sample, whole)).abs().max())
+    assert off(loose) > 0.1 and off(tight) < 1e-3
+    for proj in [sample, *tight]:
+        proj.set_mount(0, shift=(0.3, -0.2, 0.1))
+    assert off(tight) < 1e-3
+    sample = FastTraced(DetectorSubRays(n, [(m, metals.ANGLES) for m in metals.MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False), cut=own(fill))
+    assert off([p._rewrap(sample.base) for p in tight]) < 1e-3
+
+
+@needs_gpu
 def test_pieces_keep_their_volumes_and_find_the_jump(monkeypatch):
     """The fit comes nearer to the true strain than any map with one strain in a voxel can."""
     strain, true, whole = same_metal(monkeypatch)
     given = torch.cat([tf.V for tf in strain.fits], -1)
     fits = split_pieces(whole, given)
-    for tf, old in zip(fits, strain.fits):
-        tf.proj = old.proj
-        tf.edge_spread = tf.edge_skew = True
-        tf.sync()
+    for tf in fits:
+        tf.proj = strain.fits[0].proj.base
+    trace_pieces(fits)
     link(fits)
     fit = SeveralMetalsFit(fits, metals.MODULI, places=False, crystallites=1e5, microstrain=1e-6, hold_volumes=True)
     fit.run(iterations=15)

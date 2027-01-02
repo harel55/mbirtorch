@@ -523,6 +523,7 @@ class RayTraced:
         self._views = views
         self._mats = {}               # series -> (geometry, A, A^T, D, D^T), shared with the copies that with_q makes
         self._planes = {}             # device -> the cut's planes (_cut_planes), shared with the copies
+        self._given_planes = None     # the planes that give_planes has set
         self._token = object()        # names this object's cut, support and move in geometry_key
         self.with_tangent = bool(with_tangent)
         self.on_the_fly = bool(on_the_fly)
@@ -554,6 +555,7 @@ class RayTraced:
         other = RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
                           self.on_the_fly, self.group_paths, self.slope_fill, self.even)
         other._mp.chip_moves = self._mp.chip_moves
+        other._given_planes = self._given_planes
         return other
 
     def with_q(self, Q):
@@ -782,12 +784,22 @@ class RayTraced:
         offsets. They are found once for each device, so every series' matrices use the same planes."""
         key = str(torch.device(device))
         hit = self._planes.get(key)
+        if hit is None and self._given_planes is not None:
+            hit = self._planes[key] = tuple(x.to(device) for x in self._given_planes)
         if hit is None and self._planes:
             hit = self._planes[key] = tuple(x.to(device) for x in next(iter(self._planes.values())))
         if hit is None:
             mask, nrm, off = plane_cuts(self.cut.to(device))
             hit = self._planes[key] = (torch.nonzero(mask.reshape(-1))[:, 0], nrm, off)
         return hit
+
+    def give_planes(self, index, normals, offsets):
+        """Sets the planes of the cut voxels, which the projector otherwise finds from its cut. index holds the flat indices of the voxels, normals (k, 3) the
+        planes' unit normals out of the material, and offsets (k,) their offsets, as plane_cuts gives them. The cut must hold each voxel's volume fraction on
+        that side of its plane. Call it before the first projection. The projector keeps the planes when the scans move."""
+        if self.cut is None or self._planes:
+            raise RuntimeError('RayTraced.give_planes needs a projector with a cut that has not projected yet')
+        self._given_planes = index, normals, offsets
 
     def hold_planes(self, other):
         """Gives the planes of this projector's cut the directions that they have in the traced projector other, whose cut is a

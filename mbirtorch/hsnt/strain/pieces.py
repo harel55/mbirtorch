@@ -5,7 +5,7 @@ the surface is known, each piece can have its own volume fractions and its own s
 
     pieces = cylinder(tf.V[..., 0], radius, axis, point)
     fits = split_pieces(tf, pieces)
-    ...                                      # each fit gets its FastTraced projector with a cut
+    trace_pieces(fits, group_paths=True)     # after each fit's set_transmission_average
     link(fits)
     fit = SeveralMetalsFit(fits, [modulus] * len(fits), hold_volumes=True)
     settled = fit.run(report=print)
@@ -16,9 +16,13 @@ gain. Use pieces only when the surface is known to about half a voxel."""
 import torch
 
 from .balanced_strain import full_fraction
+from .nvrtc_trace import FastTraced
+from .raytrace import BOUNDARY_LEVEL, CUT_MIN, boundary_voxels, plane_cuts
 from .several_metals import split
 
 POINTS = 8                 # cylinder: the points along each side of a voxel that find its share
+REACH = 3                  # the joint goes on past the sample's surface by this many voxels, for the planes of the voxels near it
+HALF = 0.5                 # a voxel belongs to the sample, or whole to a piece, when it is filled more than this
 SUM_TOL = 1e-3             # split_pieces: the largest difference between the pieces' sum and the sample, in volume fractions
 
 
@@ -60,6 +64,55 @@ def split_pieces(tf, pieces, **options):
         part.is_piece = True
         fits.append(part)
     return fits
+
+
+def _continued(share, body):
+    """Returns the shares (n, n, n) with values also for the voxels up to REACH outside body, from their neighbours inside."""
+    mean = lambda x: torch.nn.functional.avg_pool3d(x[None, None], 3, stride=1, padding=1)[0, 0]
+    known, out = body.double(), share * body
+    for _ in range(REACH):
+        weight = mean(known)
+        out = torch.where(known > 0, out, mean(out * known) / weight.clamp_min(CUT_MIN))
+        known = (weight > 0).double()
+    return out
+
+
+def piece_cuts(pieces, full):
+    """Returns, for each of the pieces (n, n, n, pieces), the cut and the planes (indices, normals, offsets) of its projector (RayTraced.give_planes). full is the
+    volume fraction of a full voxel. With these planes the path lengths of the pieces add up to those of the whole sample for every ray. They do not when each
+    projector finds its own planes, because a voxel where the joint meets the sample's surface has two planes."""
+    V = pieces.double()
+    whole = V.sum(-1)
+    fill = (whole / full).clamp(0, 1)
+    surface = torch.where(boundary_voxels(fill), fill, (fill >= BOUNDARY_LEVEL).double())
+    at_surface, normals, offsets = plane_cuts(surface)
+    body = fill > HALF
+    shares = [_continued((v / whole.clamp_min(CUT_MIN)).clamp(0, 1), body) for v in V.unbind(-1)]
+    holds = torch.stack([(s > CUT_MIN) & (s < 1 - CUT_MIN) for s in shares])
+    joint, first = (holds.sum(0) == 2) & body & ~at_surface, holds.double().argmax(0)
+    found = [plane_cuts(s) for s in shares]
+    out = []
+    for r, share in enumerate(shares):
+        cut = torch.where(at_surface, surface, (share > HALF).double() * surface)
+        on, n, o = at_surface.clone(), torch.zeros(*whole.shape, 3, dtype=V.dtype, device=V.device), torch.zeros_like(whole)
+        n[at_surface], o[at_surface] = normals, offsets
+        for p, (mask, theirs, off) in enumerate(found):              # two pieces use one plane from its two sides. It is the plane of the first one
+            use, side = joint & mask & (first == p) & holds[r], 1.0 if p == r else -1.0
+            n[use], o[use] = side * theirs[use[mask]], side * off[use[mask]]
+            cut, on = torch.where(use, share, cut), on | use
+        index = torch.nonzero(on.reshape(-1))[:, 0]
+        out.append((cut, (index, n.reshape(-1, 3)[index], o.reshape(-1)[index])))
+    return out
+
+
+def trace_pieces(fits, **options):
+    """Gives the fits of split_pieces the FastTraced projectors that link() needs, with the cuts and planes of piece_cuts. options are those of FastTraced."""
+    full = float(full_fraction(fits[0]))
+    for tf, (cut, planes) in zip(fits, piece_cuts(torch.cat([tf.V for tf in fits], -1), full)):
+        tf.proj = FastTraced(tf.proj, cut=cut.float(), **options)
+        tf.proj.give_planes(*planes)
+        tf.edge_spread = tf.edge_skew = True
+        tf.sync()
 
 
 def voxel_strain(strain):

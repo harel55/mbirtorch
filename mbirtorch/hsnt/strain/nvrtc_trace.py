@@ -732,6 +732,7 @@ class FastTraced(RayTraced):
             return self
         other = type(self)(base, self.points, self.cut, self.support, self.move, self.with_tangent, False, self.group_paths, self.slope_fill, self.even)
         other._mp.chip_moves = self._mp.chip_moves
+        other._given_planes = self._given_planes
         return other
 
     def with_q(self, Q):
