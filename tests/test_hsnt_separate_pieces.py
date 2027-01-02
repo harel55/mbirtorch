@@ -171,3 +171,22 @@ def test_pieces_with_the_same_strain_match_the_data_as_the_whole_sample_does(mon
     (dark, lit, light), (dark_whole, lit_whole, light_whole) = seen
     assert dark == pytest.approx(dark_whole, rel=1e-6) and lit == pytest.approx(lit_whole, rel=1e-6)
     assert abs(lit - dark) > 1e-3 * dark and float((light - light_whole).abs().max()) < 1e-3 * float(light_whole.max())
+
+
+@needs_gpu
+def test_the_whole_fit_keeps_the_planes_of_the_pieces(monkeypatch):
+    """A tilted rod meets the sample's surface. SeveralMetalsFit makes projectors of its own, and the pieces still match the data as the whole sample does."""
+    strain, _, whole = same_metal(monkeypatch)
+    middle = (0.5 * metals.N,) * 3
+    seen = []
+    for given in (whole.V.contiguous(), cylinder(whole.V[..., 0], 0.15 * metals.N, (1.0, 0.9, 1.1), middle)):
+        fits = split_pieces(whole, given.to(whole.V.dtype), texture={})
+        for tf in fits:
+            tf.proj = strain.fits[0].proj.base
+            tf.set_transmission_average(2)
+        trace_pieces(fits, group_paths=True)
+        link(fits)
+        fit = SeveralMetalsFit(fits, metals.MODULI[:len(fits)], crystallites=1e5, microstrain=1e-6, hold_volumes=True)
+        assert len(fits) == 1 or all(tf.proj.given_planes() is not None for tf in fits)
+        seen.append(fit.strain.data_loss())
+    assert seen[1] == pytest.approx(seen[0], rel=1e-6)

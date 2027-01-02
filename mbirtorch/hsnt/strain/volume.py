@@ -93,14 +93,20 @@ class VolumeStep:
 
     def projector(self, V, surface=None):
         """Returns the projector for the volume fractions V (n, n, n, 1). Only the surface's voxels are cut. Every other voxel counts as full or empty, and
-        its volume fraction acts as a density. surface holds what _surface gives, when it is not V's own."""
+        its volume fraction acts as a density. surface holds what _surface gives, when it is not V's own. A piece of a sample (RayTraced.give_planes) keeps its
+        cut and planes, because its own volume fractions do not show them."""
         full, near = self._surface(V) if surface is None else surface
         v = V.detach()[..., 0]
         fill = (v.double() / full).clamp(0, 1).float()
         cut = torch.where(near, fill, (fill >= BOUNDARY_LEVEL).float())
         seen = torch.nn.functional.max_pool3d((v > 0).float()[None, None], 2 * GROW + 1, stride=1, padding=GROW)[0, 0] > 0
         even = v > full.to(v.dtype) * (1 + CUT_MIN)          # more material than a full voxel's changes evenly until the voxel is just full
-        return FastTraced(self._base, cut=cut, support=seen, with_tangent=True, slope_fill=self.edge_fill, even=even, **self._options)
+        given = self.tf.proj.given_planes()
+        proj = FastTraced(self._base, cut=cut if given is None else self.tf.proj.cut, support=seen, with_tangent=True, slope_fill=self.edge_fill, even=even,
+                          **self._options)
+        if given is not None:
+            proj.give_planes(*given)
+        return proj
 
     def _use(self, proj, planes_of=None):
         """Gives the fit the projector proj. planes_of, the OffsetRays of another projector, lends its planes' directions."""

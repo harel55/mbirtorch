@@ -803,6 +803,10 @@ class RayTraced:
             raise RuntimeError('RayTraced.give_planes needs a projector with a cut that has not projected yet')
         self._given_planes, self._sample_cut = (index, normals, offsets), sample_cut
 
+    def given_planes(self):
+        """Returns the arguments of give_planes, or None when it was not called."""
+        return None if self._given_planes is None else (*self._given_planes, self._sample_cut)
+
     def hold_planes(self, other):
         """Gives the planes of this projector's cut the directions that they have in the traced projector other, whose cut is a
         nearby one. Use it for the trials of a step on the volume fractions, before the first projection. The rays then change
