@@ -42,6 +42,8 @@ class SeveralMetalsFit:
             raise ValueError('SeveralMetalsFit needs fits with the spread of the strain along the rays. Set edge_spread of each TomoFit to True first')
         self.fits, self.rows, self._damping, self._settled_for = fits, [], [GLOBAL_DAMPING] * len(fits), 0
         self.hold_volumes = hold_volumes
+        if not hold_volumes and any(getattr(tf, 'is_piece', False) for tf in fits):
+            raise ValueError('pieces of one metal need hold_volumes=True, because the rays do not tell them apart')
         self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[None if crystallites is None else Crystallites(crystallites) for _ in fits])
         self.placement = JointPlacement(self.strain, chips=chips) if places else None
         self.volume, self.pulse = JointVolume(self.strain, placement=self.placement), JointPulse(self.strain)

@@ -4,6 +4,7 @@ import math
 import pytest
 import torch
 
+from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES
 from mbirtorch.hsnt.strain.pieces import cylinder, split_pieces, voxel_strain
 from mbirtorch.hsnt.strain.several_metals import link, split
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
@@ -63,15 +64,37 @@ def test_pieces_keep_their_volumes_and_find_the_jump(monkeypatch):
 
 
 @needs_gpu
-def test_the_voxels_strain_is_the_mean_of_its_pieces(monkeypatch):
+def test_the_voxels_strain_is_the_mean_of_its_pieces_at_the_centers(monkeypatch):
+    """Each piece has a strain that grows evenly in space, in all components. A fit keeps the shears half a voxel away from the centers."""
     strain, _, whole = same_metal(monkeypatch)
-    fits = split_pieces(whole, torch.cat([tf.V for tf in strain.fits], -1))
-    for tf, value in zip(fits, (1e-4, 3e-4)):
-        tf.E = torch.full_like(tf.E, value)
-    mean, share = voxel_strain(fits)[..., 0], fits[1].V[..., 0] / whole.V[..., 0].clamp_min(1e-9)
-    body = whole.V[..., 0] > 0.01
-    assert torch.allclose(mean[body], (1e-4 + 2e-4 * share)[body].double(), atol=1e-9)
-    assert float(mean[~body & (whole.V[..., 0] == 0)].abs().max()) == 0
+    n, share = metals.N, strain.fits[1].V[..., 0] / whole.V[..., 0].clamp_min(1e-9)
+    index = torch.stack(torch.meshgrid(*[torch.arange(n, dtype=torch.float64, device='cuda')] * 3, indexing='ij'), -1)
+    slopes = torch.tensor([3e-6, -2e-6, 5e-6], dtype=torch.float64, device='cuda')
+    at = lambda shift: (index + torch.tensor(shift, dtype=torch.float64, device='cuda')) @ slopes
+    half = [(0, 0, 0)] * 3 + [tuple(0.5 * (a in SHEAR_AXES[c]) for a in range(3)) for c in (3, 4, 5)]
+    for part, factor in zip(strain.parts, (1.0, -2.0)):
+        part._set(torch.stack([factor * at(h) for h in half])[(slice(None), *part.box)] * part.held)
+    mean, right = voxel_strain(strain), (1 - 3 * share.double()) * at((0, 0, 0))
+    inside = (torch.nn.functional.avg_pool3d(whole.V[None, None, ..., 0], 3, stride=1, padding=1)[0, 0] > 0.999) & ((share < 1e-6) | (share > 0.3) & (share < 0.7) | (share > 1 - 1e-6))
+    near_joint = (torch.nn.functional.max_pool3d(share[None, None], 3, stride=1, padding=1) + torch.nn.functional.max_pool3d(-share[None, None], 3, stride=1, padding=1))[0, 0] > 1e-6
+    for c in range(6):
+        assert torch.allclose(mean[..., c][inside & ~near_joint], right[inside & ~near_joint], atol=1e-9)
+        assert float((mean[..., c] - right)[inside & near_joint].abs().max()) < (1e-9 if c < 3 else 3 * float(slopes.abs().sum()))
+
+
+@needs_gpu
+def test_wrong_pieces_and_free_volumes_are_refused(monkeypatch):
+    strain, _, whole = same_metal(monkeypatch)
+    given = torch.cat([tf.V for tf in strain.fits], -1)
+    with pytest.raises(ValueError, match='sum'):
+        split_pieces(whole, 1.1 * given)
+    fits = split_pieces(whole, given)
+    for tf, old in zip(fits, strain.fits):
+        tf.proj, tf.edge_spread, tf.edge_skew = old.proj, True, True
+        tf.sync()
+    link(fits)
+    with pytest.raises(ValueError, match='hold_volumes'):
+        SeveralMetalsFit(fits, metals.MODULI)
 
 
 @needs_gpu
