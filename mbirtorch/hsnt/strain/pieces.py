@@ -78,7 +78,7 @@ def _continued(share, body):
 
 
 def piece_cuts(pieces, full):
-    """Returns, for each of the pieces (n, n, n, pieces), the cut and the planes (indices, normals, offsets) of its projector (RayTraced.give_planes). full is the
+    """Returns, for each of the pieces (n, n, n, pieces), the cut of its projector and the arguments of RayTraced.give_planes. full is the
     volume fraction of a full voxel. With these planes the path lengths of the pieces add up to those of the whole sample for every ray. They do not when each
     projector finds its own planes, because a voxel where the joint meets the sample's surface has two planes."""
     V = pieces.double()
@@ -101,7 +101,7 @@ def piece_cuts(pieces, full):
             n[use], o[use] = side * theirs[use[mask]], side * off[use[mask]]
             cut, on = torch.where(use, share, cut), on | use
         index = torch.nonzero(on.reshape(-1))[:, 0]
-        out.append((cut, (index, n.reshape(-1, 3)[index], o.reshape(-1)[index])))
+        out.append((cut, (index, n.reshape(-1, 3)[index], o.reshape(-1)[index], surface)))
     return out
 
 

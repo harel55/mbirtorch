@@ -691,10 +691,18 @@ class JoinedGroups:
 def join_groups(projectors, weights):
     """Makes the FastTraced projectors of one sample's metals join the same point rays to a ray. Call it before their first projection. weights holds what a length of
     each metal takes out of the beam. A ray's transmission is the product of what the metals transmit, so its paths in the metals must belong to the same point rays.
-    Each metal's own groups would join the point rays with a short path in one metal to those with a short path in another."""
-    if projectors[0].group_paths:
+    Each metal's own groups would join the point rays with a short path in one metal to those with a short path in another. The pieces of one metal
+    (RayTraced.give_planes) take the groups of their whole sample."""
+    first = projectors[0]
+    if first.group_paths:
+        if all(p._sample_cut is not None for p in projectors):
+            sample = type(first)(first.base, first.points, first._sample_cut, None, first.move, group_paths=True)
+            sample._mp.chip_moves = first._mp.chip_moves
+            projectors, weights, pieces = [sample], [1.0], projectors
+        else:
+            pieces = projectors
         shared = JoinedGroups(projectors, weights)
-        for p in projectors:
+        for p in pieces:
             p._leader = shared
 
 
@@ -732,7 +740,7 @@ class FastTraced(RayTraced):
             return self
         other = type(self)(base, self.points, self.cut, self.support, self.move, self.with_tangent, False, self.group_paths, self.slope_fill, self.even)
         other._mp.chip_moves = self._mp.chip_moves
-        other._given_planes = self._given_planes
+        other._given_planes, other._sample_cut = self._given_planes, self._sample_cut
         return other
 
     def with_q(self, Q):

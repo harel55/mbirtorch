@@ -524,6 +524,7 @@ class RayTraced:
         self._mats = {}               # series -> (geometry, A, A^T, D, D^T), shared with the copies that with_q makes
         self._planes = {}             # device -> the cut's planes (_cut_planes), shared with the copies
         self._given_planes = None     # the planes that give_planes has set
+        self._sample_cut = None       # the cut of the whole sample that give_planes has set
         self._token = object()        # names this object's cut, support and move in geometry_key
         self.with_tangent = bool(with_tangent)
         self.on_the_fly = bool(on_the_fly)
@@ -555,7 +556,7 @@ class RayTraced:
         other = RayTraced(base, self.points, self.cut, self.support, self.move, self.with_tangent,
                           self.on_the_fly, self.group_paths, self.slope_fill, self.even)
         other._mp.chip_moves = self._mp.chip_moves
-        other._given_planes = self._given_planes
+        other._given_planes, other._sample_cut = self._given_planes, self._sample_cut
         return other
 
     def with_q(self, Q):
@@ -793,13 +794,14 @@ class RayTraced:
             hit = self._planes[key] = (torch.nonzero(mask.reshape(-1))[:, 0], nrm, off)
         return hit
 
-    def give_planes(self, index, normals, offsets):
+    def give_planes(self, index, normals, offsets, sample_cut=None):
         """Sets the planes of the cut voxels, which the projector otherwise finds from its cut. index holds the flat indices of the voxels, normals (k, 3) the
         planes' unit normals out of the material, and offsets (k,) their offsets, as plane_cuts gives them. The cut must hold each voxel's volume fraction on
-        that side of its plane. Call it before the first projection. The projector keeps the planes when the scans move."""
+        that side of its plane. Call it before the first projection. The projector keeps the planes when the scans move. When the volume is a piece of a sample,
+        sample_cut (n, n, n) is the cut of the whole sample, and nvrtc_trace.join_groups sorts the point rays by their paths through that."""
         if self.cut is None or self._planes:
             raise RuntimeError('RayTraced.give_planes needs a projector with a cut that has not projected yet')
-        self._given_planes = index, normals, offsets
+        self._given_planes, self._sample_cut = (index, normals, offsets), sample_cut
 
     def hold_planes(self, other):
         """Gives the planes of this projector's cut the directions that they have in the traced projector other, whose cut is a

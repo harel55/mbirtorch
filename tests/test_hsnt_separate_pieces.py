@@ -6,7 +6,7 @@ import torch
 
 from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES
 from mbirtorch.hsnt.strain.pieces import cylinder, piece_cuts, split_pieces, trace_pieces, voxel_strain
-from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
+from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced, join_groups
 from mbirtorch.hsnt.strain.raytrace import boundary_voxels
 from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
 from mbirtorch.hsnt.strain.several_metals import JointStrain, link, split
@@ -73,6 +73,14 @@ def test_the_paths_of_the_pieces_add_up_to_the_samples():
     assert off(tight) < 1e-3
     sample = FastTraced(DetectorSubRays(n, [(m, metals.ANGLES) for m in metals.MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=False), cut=own(fill))
     assert off([p._rewrap(sample.base) for p in tight]) < 1e-3
+    # the point rays of a pixel join the same rays as in the whole sample
+    base = DetectorSubRays(n, [(m, metals.ANGLES) for m in metals.MOUNTS], 1, [0.4, -0.3, 0.1], False, 2, sub_rays=True)
+    sample, tight = FastTraced(base, cut=own(fill), group_paths=True), []
+    for cut, planes in piece_cuts(pieces, 1.0):
+        tight.append(FastTraced(base, cut=cut, group_paths=True))
+        tight[-1].give_planes(*planes)
+    join_groups(tight, [1.0, 1.0])
+    assert off(tight) < 1e-3
 
 
 @needs_gpu
