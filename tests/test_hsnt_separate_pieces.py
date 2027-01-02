@@ -8,7 +8,8 @@ from mbirtorch.hsnt.strain.offset_grid import SHEAR_AXES
 from mbirtorch.hsnt.strain.pieces import cylinder, piece_cuts, split_pieces, trace_pieces, voxel_strain
 from mbirtorch.hsnt.strain.nvrtc_trace import FastTraced
 from mbirtorch.hsnt.strain.raytrace import boundary_voxels
-from mbirtorch.hsnt.strain.several_metals import link, split
+from mbirtorch.hsnt.strain.scatter_term import ScatterTerm
+from mbirtorch.hsnt.strain.several_metals import JointStrain, link, split
 from mbirtorch.hsnt.strain.several_metals_fit import SeveralMetalsFit
 from mbirtorch.hsnt.strain.tomo import DetectorSubRays
 from tests import test_hsnt_several_metals as metals
@@ -133,3 +134,32 @@ def test_pieces_of_another_grid_are_refused(monkeypatch):
     _, _, whole = same_metal(monkeypatch)
     with pytest.raises(ValueError, match='shape'):
         split_pieces(whole, torch.ones(4, 4, 4, 2))
+
+
+@needs_gpu
+def test_pieces_with_the_same_strain_match_the_data_as_the_whole_sample_does(monkeypatch):
+    """The division into pieces changes neither the model of the transmission nor the scattered light."""
+    strain, _, whole = same_metal(monkeypatch)
+    given = torch.cat([tf.V for tf in strain.fits], -1)
+    groups = [split_pieces(whole, given, texture={}), split_pieces(whole, whole.V.contiguous(), texture={})]
+    n = metals.N
+    at = torch.stack(torch.meshgrid(*[torch.arange(n, dtype=torch.float64, device='cuda') / n] * 3, indexing='ij'), -1)
+    waves = 5e-4 * torch.stack([torch.sin(4 * at @ torch.tensor([1.0, c, -0.5 * c], dtype=torch.float64, device='cuda') + c) for c in range(6)], -1)
+    seen = []
+    for fits in groups:
+        for tf in fits:
+            tf.proj = strain.fits[0].proj.base
+        trace_pieces(fits)
+        link(fits)
+        for tf in fits:
+            tf.E = waves[..., None, :].to(tf.E.dtype).contiguous()
+            tf.Tx = tf.Tx + 0.05
+            tf.sync()
+        joint = JointStrain(fits, 4e-5, metals.MODULI[:len(fits)], microstrain=[8e-4] * len(fits), crystallites=[None] * len(fits))
+        dark = fits[0].data_loss()
+        light = ScatterTerm(joint, distances=[1.0], voxel=0.05, flight=1500.0, absorption=[0.121] * len(fits))
+        light.refresh(1)
+        seen.append((dark, fits[0].data_loss(), light.light))
+    (dark, lit, light), (dark_whole, lit_whole, light_whole) = seen
+    assert dark == pytest.approx(dark_whole, rel=1e-6) and lit == pytest.approx(lit_whole, rel=1e-6)
+    assert abs(lit - dark) > 1e-3 * dark and float((light - light_whole).abs().max()) < 1e-3 * float(light_whole.max())

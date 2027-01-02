@@ -298,6 +298,17 @@ class ScatterTerm:
             first += count
         return torch.cat(lights), torch.cat(slopes)
 
+    @staticmethod
+    def _joined(V, strain, metals, spreads, textures):
+        """Returns the sample that the pieces of one metal (pieces.split_pieces) form together, as one metal: its volume fractions, strain, metal, spread and mean
+        texture. Every value is the mean over the pieces, weighted by their metal. CellLight divides each metal into cells of its own, so the light would otherwise
+        depend on how the sample is divided into pieces."""
+        whole, each = V.sum(-1, keepdims=True), V.sum((0, 1, 2)) / V.sum()
+        share = torch.as_tensor(V / np.maximum(whole, FILL_LEAST), device=strain.device, dtype=strain.dtype)
+        mean = lambda values: sum(float(w) * x for w, x in zip(each, values))
+        metal = {name: mean([one[name] for one in metals]) for name in metals[0]}
+        return whole, (strain * share[..., None]).sum(-2, keepdim=True), [metal], [mean(spreads)], [None if textures[0] is None else mean(textures)]
+
     @torch.no_grad()
     def refresh(self, it):
         """Computes the light from the fit's present state and puts it into the fit's model. Returns a dictionary with what changed, for the log."""
@@ -307,12 +318,16 @@ class ScatterTerm:
         V = np.concatenate([one.V.detach().double().cpu().numpy() / f for one, f in zip(self.fits, full)], -1)
         strain, textures, _ = self.state_now()
         metals = [self.metal(one, f, a) for one, f, a in zip(self.fits, full, self.absorption)]
-        light = CellLight(np.where(V > FILL_LEAST, V, 0), strain, M.lamf.cpu().numpy(), self.voxel, self.flight, metals, [part.one_spread() for part in self.parts],
-                          self.rows, device=fit.device)
+        spreads, seen = [part.one_spread() for part in self.parts], textures
+        if all(getattr(one, 'is_piece', False) for one in self.fits):
+            V, joined, metals, spreads, seen = self._joined(V, strain, metals, spreads, textures)
+        else:
+            joined = strain
+        light = CellLight(np.where(V > FILL_LEAST, V, 0), joined, M.lamf.cpu().numpy(), self.voxel, self.flight, metals, spreads, self.rows, device=fit.device)
         self._clear(light)
         now = strain, textures, self.added.at.clone()
         moved, old = self.moved(self.state), self.light
-        self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), textures)      # the matrix has (the data's bins, the fine wavelengths)
+        self.light, slope = self._views(light, M.band_matrix(M.band(fit.g), torch.float32), seen)      # the matrix has (the data's bins, the fine wavelengths)
         self.state, self.at = (now[0].cpu(), *now[1:]), it         # the strain is as large as the fit's own, and it is read once per iteration
         self.added.put(self.light, slope if self.added.free else None)
         for one in self.fits:
