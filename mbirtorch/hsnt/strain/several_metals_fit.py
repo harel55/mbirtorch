@@ -33,12 +33,15 @@ class SeveralMetalsFit:
     that has no such strain. light holds the arguments of scatter_term.ScatterTerm after the strain, with the metals' absorptions as a list, and None leaves the
     scattered neutrons out of the model. each_scan is an option of outline.OutlineMask. smooth_sd, microstrain and crystallites are as in BalancedStrain.
 
+    hold_volumes keeps the volume fractions as they are. Pieces of one metal need it (pieces.split_pieces), because the rays do not tell them apart.
+
     The attributes strain, volume, placement, pulse, light, families and outline hold the parts of the fit, and rows holds a dictionary for each iteration."""
 
-    def __init__(self, fits, moduli, places=True, chips=None, families=False, light=None, each_scan=True, smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES):
+    def __init__(self, fits, moduli, places=True, chips=None, families=False, light=None, each_scan=True, smooth_sd=SMOOTH_SD, microstrain=MICROSTRAIN, crystallites=CRYSTALLITES, hold_volumes=False):
         if not all(tf.edge_spread for tf in fits):
             raise ValueError('SeveralMetalsFit needs fits with the spread of the strain along the rays. Set edge_spread of each TomoFit to True first')
         self.fits, self.rows, self._damping, self._settled_for = fits, [], [GLOBAL_DAMPING] * len(fits), 0
+        self.hold_volumes = hold_volumes
         self.strain = JointStrain(fits, smooth_sd, moduli, microstrain=[microstrain] * len(fits), crystallites=[None if crystallites is None else Crystallites(crystallites) for _ in fits])
         self.placement = JointPlacement(self.strain, chips=chips) if places else None
         self.volume, self.pulse = JointVolume(self.strain, placement=self.placement), JointPulse(self.strain)
@@ -93,7 +96,8 @@ class SeveralMetalsFit:
         if moving:
             if it == STRAIN_FROM:
                 strain.start()
-            self.volume.step()
+            if not self.hold_volumes:
+                self.volume.step()
             strain.refresh_body()
             took('volume')
             strain.step(STRAIN_ITERS)
